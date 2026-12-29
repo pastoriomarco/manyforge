@@ -12047,6 +12047,11 @@
             "minimum": 0,
             "type": "integer"
           },
+          "checked_sample_index": {
+            "maximum": 9223372036854775807,
+            "minimum": -9223372036854775808,
+            "type": "integer"
+          },
           "classification": {
             "type": "string"
           },
@@ -12055,6 +12060,12 @@
           },
           "collision_body_b": {
             "type": "string"
+          },
+          "collision_rule_id": {
+            "type": "string"
+          },
+          "contact_rule_violation": {
+            "$ref": "#/components/schemas/manyforge_link_ErrorReason"
           },
           "failure_stage": {
             "type": "string"
@@ -12081,6 +12092,9 @@
             "type": "integer"
           },
           "required_clearance_m": {
+            "type": "number"
+          },
+          "sample_fraction": {
             "type": "number"
           },
           "sequence_id": {

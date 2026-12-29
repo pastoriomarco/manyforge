@@ -3,7 +3,7 @@
   Regenerate with:
     cd <repository-root>
     python3 scripts/regen-public-contracts.py mcp
-  Last regenerated: 2026-12-28 22:59:08 UTC
+  Last regenerated: 2026-12-29 08:23:48 UTC
   Generator source: scripts/regen-public-contracts.py:gen_mcp_api
 -->
 
@@ -29209,6 +29209,11 @@ Each definition is written once here; a tool's `#/$defs/<name>` or `#/definition
       "minimum": 0,
       "type": "integer"
     },
+    "checked_sample_index": {
+      "maximum": 9223372036854775807,
+      "minimum": -9223372036854775808,
+      "type": "integer"
+    },
     "classification": {
       "type": "string"
     },
@@ -29217,6 +29222,12 @@ Each definition is written once here; a tool's `#/$defs/<name>` or `#/definition
     },
     "collision_body_b": {
       "type": "string"
+    },
+    "collision_rule_id": {
+      "type": "string"
+    },
+    "contact_rule_violation": {
+      "$ref": "#/definitions/manyforge_link_ErrorReason"
     },
     "failure_stage": {
       "type": "string"
@@ -29243,6 +29254,9 @@ Each definition is written once here; a tool's `#/$defs/<name>` or `#/definition
       "type": "integer"
     },
     "required_clearance_m": {
+      "type": "number"
+    },
+    "sample_fraction": {
       "type": "number"
     },
     "sequence_id": {
