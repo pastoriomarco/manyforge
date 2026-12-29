@@ -14419,6 +14419,10 @@ codes:
     - classification
     - candidate_index
     - failure_stage
+    - contact_rule_violation
+    - collision_rule_id
+    - checked_sample_index
+    - sample_fraction
     producers:
     - manyforge_program_engine/src/node_actions.cpp:5699
     note: E arm; NoFeasibleMessage(reports) text goes, typed reports already in arm
@@ -24727,6 +24731,36 @@ arms:
         presence: omittable
       planning_budget_ns:
         type: integer
+        presence: omittable
+      contact_rule_violation:
+        ref: ErrorReason
+        presence: omittable
+        reasons:
+        - missing_grasp_contact_clearance
+        - initial_sample_in_contact
+        - grasp_contact_before_terminal_window
+        - missing_signed_clearance
+        - contact_before_terminal_window
+        - contact_penetration_exceeded
+        - contact_compression_step_exceeded
+        - final_sample_not_separated
+        - initial_penetration_exceeds_policy
+        - missing_contact_release_clearance
+        - penetration_increased
+        - insufficient_release_progress
+        - new_active_contact_after_clear_start
+        - recontact_after_release
+        - recontact_penetration_exceeds_policy
+        - collision_validation_inconclusive
+      collision_rule_id:
+        type: string
+        capacity: identity
+        presence: omittable
+      checked_sample_index:
+        type: integer
+        presence: omittable
+      sample_fraction:
+        type: number
         presence: omittable
   owner_state:
     members:

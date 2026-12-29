@@ -852,6 +852,28 @@ TEST(HistoryRecords, FlightRecorderKeepsLast200) {
   EXPECT_EQ(rig.history.refused(), 0U);
 }
 
+TEST(HistoryRecords, FailedPlacePreservesTheRuleAndPathPositionOnTheExistingAttempt) {
+  Recorder rig;
+  auto facts = Facts(Outcome::failed);
+  facts.attempt = NodeAttempt{7U, "place_1", 1U};
+  facts.node_id = "planning.plan_place_sequence";
+  link::ErrorDetailsOperationStopIn details;
+  details.contact_rule_violation = link::ErrorReason::contact_before_terminal_window;
+  details.collision_rule_id = "pads";
+  details.checked_sample_index = 0;
+  details.sample_fraction = 0.625;
+  facts.error = TypedError::Encode("no_feasible_candidate", details);
+  rig.history.OpenRun(7U, {{"place_1", facts.node_id}});
+  rig.history.AttemptStarted(facts.attempt);
+  rig.history.AttemptFinished(std::move(facts), false);
+  ASSERT_EQ(rig.sink.attempts.size(), 1U);
+  const auto &saved = At(At(rig.sink.attempts.front(), "error"), "details");
+  EXPECT_EQ(At(saved, "contact_rule_violation"), CanonicalValue("contact_before_terminal_window"));
+  EXPECT_EQ(At(saved, "collision_rule_id"), CanonicalValue("pads"));
+  EXPECT_EQ(At(saved, "checked_sample_index"), CanonicalValue(0.0));
+  EXPECT_EQ(At(saved, "sample_fraction"), CanonicalValue(0.625));
+}
+
 TEST(HistoryRecords, FailedPickKeepsItsEvidenceAfterThePlanningFrameIsGone) {
   Recorder rig;
   auto facts = Facts(Outcome::failed);

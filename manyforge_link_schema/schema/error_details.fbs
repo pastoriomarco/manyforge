@@ -4466,6 +4466,10 @@ table ErrorDetailsOperationStop {
   failure_stage:string (omittable, capacity: "identity");
   planning_elapsed_ns:long = null (omittable);
   planning_budget_ns:long = null (omittable);
+  contact_rule_violation:ErrorReason = null (omittable, error_reasons: "missing_grasp_contact_clearance initial_sample_in_contact grasp_contact_before_terminal_window missing_signed_clearance contact_before_terminal_window contact_penetration_exceeded contact_compression_step_exceeded final_sample_not_separated initial_penetration_exceeds_policy missing_contact_release_clearance penetration_increased insufficient_release_progress new_active_contact_after_clear_start recontact_after_release recontact_penetration_exceeds_policy collision_validation_inconclusive");
+  collision_rule_id:string (omittable, capacity: "identity");
+  checked_sample_index:long = null (omittable);
+  sample_fraction:double = null (omittable);
 }
 
 /// error_details.arms.owner_state.

@@ -107,6 +107,36 @@ describe('failed motion detail', () => {
     payload: { outcome: 'failed', subject, attempt: { node_instance_id: 'pick.plan', ...attempt } },
   });
 
+  it('uses the same recorded rule and path position in the warning and History', () => {
+    const move = event({}, 'planning.plan_pick_sequence');
+    const render = (details: Record<string, unknown>) => {
+      const error = { code: 'no_feasible_candidate', details };
+      const row = { component: 'manyforge.program_runner', ...move, payload: { ...move.payload, error } };
+      expect(historyRecordLines(row)).toEqual([typedErrorText(error)]);
+      return typedErrorText(error);
+    };
+    const contact = { classification: 'contact', collision_body_a: 'pad', collision_body_b: 'bin' };
+    expect(render({ ...contact, contact_rule_violation: 'contact_before_terminal_window',
+      collision_rule_id: 'pads_on_scene', checked_sample_index: '0', sample_fraction: 0.6187 }))
+      .toBe('pad touches bin · contact before the allowed window · at 62% of the move · rule pads_on_scene');
+    expect(render({ ...contact, contact_rule_violation: 'new_active_contact_after_clear_start' }))
+      .toBe('pad touches bin · new contact during release');
+    expect(render({ ...contact, contact_rule_violation: 'final_sample_not_separated', sample_fraction: 1 }))
+      .toBe('pad touches bin · still touching at the end · at 100% of the move');
+    expect(render({ contact_rule_violation: 'collision_validation_inconclusive', checked_sample_index: 2 }))
+      .toBe('Collision check incomplete');
+    for (const [reason, description] of [
+      ['missing_signed_clearance', 'signed'], ['missing_contact_release_clearance', 'release'],
+      ['missing_grasp_contact_clearance', 'grasp'],
+    ]) {
+      expect(render({ ...contact, contact_rule_violation: reason }))
+        .toBe(`Collision check incomplete · ${description} clearance unavailable`);
+    }
+    expect(render({ ...contact, classification: 'clearance', checked_sample_index: 4 }))
+      .toBe('pad is too close to bin');
+    expect(render(contact)).toBe('pad touches bin');
+  });
+
   it('explains the timed-out stage separately from the whole attempt and keeps pick numbering', () => {
     const timeout = (subject: string, details: Record<string, unknown>) => {
       const move = event({ duration_ms: 7500 }, subject);

@@ -6385,6 +6385,34 @@ class PlanningAction final : public ActionBase {
   /// `no_feasible_plan_policy` for the failure pause, OD-411 R4). Its cause:
   /// first concrete collision in search order, otherwise the last failure.
   [[nodiscard]] LeafStep NoFeasible(const link::PickPlacePlanningResult &result) {
+    // Copy diagnostics from the same checked sample as the selected pair.
+    // Inconclusive checks are diagnostic only and never establish a blocker.
+    const auto keep_check = [](link::ErrorDetailsOperationStopIn &out, const link::LinkError &error,
+                               const link::BlockingPair *pair) {
+      const auto *path = error.details_as_collision();
+      if (!pair) out.contact_rule_violation = ErrorReason::collision_validation_inconclusive;
+      if (!path) return;
+      const auto *result = path->collision_result();
+      const auto sample = path->first_failing_waypoint();
+      if (sample && *sample >= 0) out.checked_sample_index = *sample;
+      if (result && result->waypoint_index() && sample && *result->waypoint_index() != *sample)
+        return;
+      const auto *rule = path->contact_rule();
+      if (!rule) return;
+      if (pair) {
+        const auto a = View(rule->contact_body_a());
+        const auto b = View(rule->contact_body_b());
+        if (!((a == pair->a && b == pair->b) || (a == pair->b && b == pair->a))) return;
+      }
+      const auto reason = rule->contact_rule_violation();
+      if (reason && (pair || *reason == ErrorReason::missing_signed_clearance ||
+                     *reason == ErrorReason::missing_contact_release_clearance ||
+                     *reason == ErrorReason::missing_grasp_contact_clearance))
+        out.contact_rule_violation = *reason;
+      if (rule->collision_rule_id()) out.collision_rule_id = rule->collision_rule_id()->string_view();
+      if (const auto fraction = rule->sample_fraction(); fraction && *fraction >= 0 && *fraction <= 1)
+        out.sample_fraction = *fraction;
+    };
     if (const auto *evidence = result.pick_evidence())
       history_facts_.pick_evidence = KeepPickEvidence(*evidence);
     if (const auto *pose = result.rejected_pose())
@@ -6413,6 +6441,7 @@ class PlanningAction final : public ActionBase {
         const auto pair = link::FirstBlockingPair(*error);
         if (!pair) continue;
         // The lean cause omits these fields. Keep them on the owning error.
+        keep_check(details, *error, &*pair);
         details.collision_body_a = pair->a;
         details.collision_body_b = pair->b;
         details.classification = pair->classification;
@@ -6424,6 +6453,12 @@ class PlanningAction final : public ActionBase {
         details.failure_stage = link::EnumNamePickCandidateStage(stage->stage());
         break;
       }
+    }
+    if (!details.candidate_index && last_stage && cause.error == last_stage->error() &&
+        cause.error->reason() == ErrorReason::collision_validation_inconclusive) {
+      keep_check(details, *cause.error, nullptr);
+      details.failure_stage = link::EnumNamePickCandidateStage(last_stage->stage());
+      if (kind_ == link::PickPlaceKind::pick) details.candidate_index = last_index;
     }
     // A later timeout must never overwrite an earlier blocking pair.
     if (!details.candidate_index && last_stage && cause.error == last_stage->error() &&

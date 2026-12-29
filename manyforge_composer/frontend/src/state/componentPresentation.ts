@@ -297,6 +297,42 @@ function planningTimeoutText(error: TypedErrorSource): string | null {
   return `Planning ${step} ${message}` + (time && time !== limit ? ` (${time} elapsed)` : '');
 }
 
+const contactConditions = new Map<string, string>([
+  ['initial_sample_in_contact', 'already touching at the start'],
+  ['contact_before_terminal_window', 'contact before the allowed window'],
+  ['grasp_contact_before_terminal_window', 'grasp contact before the allowed window'],
+  ['contact_penetration_exceeded', 'overlap exceeded the limit'],
+  ['contact_compression_step_exceeded', 'compression increased too quickly'],
+  ['initial_penetration_exceeds_policy', 'initial overlap exceeded the limit'],
+  ['final_sample_not_separated', 'still touching at the end'],
+  ['penetration_increased', 'overlap increased during release'],
+  ['insufficient_release_progress', 'overlap decreased too little during release'],
+  ['new_active_contact_after_clear_start', 'new contact during release'],
+  ['recontact_after_release', 'contact resumed after separation'],
+  ['recontact_penetration_exceeds_policy', 'overlap exceeded the limit on recontact'],
+]);
+
+const incompleteChecks = new Map<string, string>([
+  ['collision_validation_inconclusive', ''],
+  ['missing_contact_release_clearance', 'release clearance unavailable'],
+  ['missing_grasp_contact_clearance', 'grasp clearance unavailable'],
+  ['missing_signed_clearance', 'signed clearance unavailable'],
+]);
+
+function planningCheckText(error: TypedErrorSource) {
+  const d = error.details;
+  if (error.code !== 'no_feasible_candidate' || !d) return { text: '', incomplete: false };
+  const key = typeof d.contact_rule_violation === 'string' ? d.contact_rule_violation : '';
+  const incomplete = incompleteChecks.has(key);
+  const fraction = d.sample_fraction;
+  const text = [incomplete && 'Collision check incomplete',
+    incomplete ? incompleteChecks.get(key) : contactConditions.get(key),
+    typeof fraction === 'number' && fraction >= 0 && fraction <= 1 && `at ${Math.round(fraction * 100)}% of the move`,
+    typeof d.collision_rule_id === 'string' && d.collision_rule_id && `rule ${d.collision_rule_id}`]
+    .filter(Boolean).join(' · ');
+  return { text, incomplete };
+}
+
 function planningFailureText(error: TypedErrorSource, label?: CollisionBodyLabel): string | null {
   if (!hasPlanningPairCode(error.code)) return null;
   // A prior grasp's collision remains inspectable even when a later
@@ -304,6 +340,8 @@ function planningFailureText(error: TypedErrorSource, label?: CollisionBodyLabel
   if (error.code === 'no_feasible_candidate' && error.cause?.code === 'invariant_violation') {
     return error.cause.reason ? compactText(error.cause.reason) : compactText(error.cause.code);
   }
+  const { text: check, incomplete } = planningCheckText(error);
+  if (incomplete) return check;
   const { a, b, classification, depth } = blockingPair(error);
   if (typeof a === 'string' && a !== '' && typeof b === 'string' && b !== '') {
     const start = error.reason === 'native_start_state_collision';
@@ -314,9 +352,11 @@ function planningFailureText(error: TypedErrorSource, label?: CollisionBodyLabel
       : classification === 'contact' || (classification == null && (start || goal)) ? 'touches' : null;
     const metric = action === 'touches' && typeof depth === 'number' && Number.isFinite(depth) && depth >= 0
       ? ` · overlap ${depth < 0.0001 ? 'under 0.1' : (depth * 1000).toFixed(1)} mm` : '';
-    if (action !== null) return `${where}${label?.(a) ?? a} ${action} ${label?.(b) ?? b}${metric}`;
+    if (action !== null) return [`${where}${label?.(a) ?? a} ${action} ${label?.(b) ?? b}${metric}`, check]
+      .filter(Boolean).join(' · ');
   }
   if (error.code !== 'no_feasible_candidate') return null;
+  if (check) return check;
   const timeout = planningTimeoutText(error);
   if (timeout) return timeout;
   if (error.cause?.reason === 'native_ik_collision') return 'The collision check blocked this arm position';

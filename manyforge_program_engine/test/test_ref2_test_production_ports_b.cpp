@@ -1229,6 +1229,50 @@ static Object PlaceParameters() {
   return parameters;
 }
 
+TEST(PlanningNode, KeepsOnlyTheSelectedCheckAndNeverInventsAContactForAnIncompleteCheck) {
+  for (const auto reason : {link::ErrorReason::contact_before_terminal_window,
+                            link::ErrorReason::new_active_contact_after_clear_start,
+                            link::ErrorReason::final_sample_not_separated,
+                            link::ErrorReason::collision_validation_inconclusive}) {
+    const bool incomplete = reason == link::ErrorReason::collision_validation_inconclusive;
+    const bool descend = reason == link::ErrorReason::contact_before_terminal_window;
+    const bool pick = descend || incomplete;
+    Bench bench({Key(pick ? "plan" : "place_plan", "pick_planning_result")},
+                Targets(Descriptor("linear_m"), Identity()));
+    auto action = bench.rig.Make(pick ? "planning.plan_pick_sequence" : "planning.plan_place_sequence",
+                                 pick ? PickParams() : PlaceParameters());
+    auto context = bench.rig.Context();
+    ASSERT_TRUE(action->Enter(context).running());
+    const std::string sequence = Member(M(context.Last(), "intent").as_object(), "sequence_id").as_string();
+    Object rule{{"contact_body_a", Text("pad")}, {"contact_body_b", Text("bin")},
+                {"collision_rule_id", Text("pads")},
+                {"contact_rule_violation", Text(std::string(link::EnumNameErrorReason(
+                    incomplete ? link::ErrorReason::missing_signed_clearance : reason)))}};
+    if (descend) rule.emplace_back("sample_fraction", Num(0.625));
+    Object error{{"code", Text("contact_rule_violation")}, {"producer", Text("kernel")},
+                 {"details", Obj({{"first_failing_waypoint", Int(3)}, {"contact_rule", Obj(std::move(rule))}})}};
+    if (incomplete) error.emplace_back("reason", Text("collision_validation_inconclusive"));
+    const auto stage = Obj({{"stage", Text(descend ? "descend" : "retreat")}, {"succeeded", Flag(false)},
+                            {"error", Obj(std::move(error))}, {"trajectory_duration_s", Num(0.0)},
+                            {"trajectory_waypoint_count", Int(0)}});
+    CanonicalValue::Array reports{Obj({{"candidate_index", Int(1)}, {"stages", Arr({stage})}})};
+    const auto step = JudgeAct(*action, context, ResultOf(context, context.LastRef(),
+        PlanningJob(pick ? "pick" : "place", sequence, "no_feasible_candidate", std::move(reports))));
+    ASSERT_TRUE(step.failed());
+    const auto *details = step.failure()->error().details_as_operation_stop();
+    ASSERT_NE(details, nullptr);
+    EXPECT_EQ(details->contact_rule_violation(),
+              incomplete ? link::ErrorReason::missing_signed_clearance : reason);
+    EXPECT_EQ(details->checked_sample_index(), 3);
+    ASSERT_NE(details->collision_rule_id(), nullptr);
+    EXPECT_EQ(details->collision_rule_id()->str(), "pads");
+    EXPECT_EQ(details->collision_body_a() == nullptr, incomplete);
+    EXPECT_EQ(details->collision_body_b() == nullptr, incomplete);
+    if (descend) EXPECT_EQ(details->sample_fraction(), 0.625);
+    else EXPECT_FALSE(details->sample_fraction().has_value());
+  }
+}
+
 TEST(PlanningNode, TimeoutKeepsChosenLegAndItsBudget) {
   for (const bool pick : {false, true}) {
     Bench bench({Key(pick ? "plan" : "place_plan", "pick_planning_result")},

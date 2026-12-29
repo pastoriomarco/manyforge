@@ -11,6 +11,15 @@ formats; such changes are listed explicitly.
 
 ### Added
 
+- Failed pick and place plans show the contact rule, failed condition, sample
+  index and progress along the move when recorded. Warnings and History
+  distinguish an incomplete check from a confirmed collision.
+
+- Relative moves can keep their reference vertical. In Move to pose, Follow
+  Cartesian path and Move To, choose the part's length axis and match its
+  slope or point straight down, with an optional fixed roll. See
+  [Align a relative reference](docs/authoring/BIN_PICKING.md#align-a-relative-reference).
+
 - Each PincOpen instance can use custom fingers and optional pads on either
   jaw. Choose visual and collision meshes and set each pad's mounting pose
   in [Jaw geometry](docs/authoring/GRIPPERS.md#change-pincopen-fingers-or-add-pads).
@@ -20,7 +29,8 @@ formats; such changes are listed explicitly.
 
 - Place planning checks the retreat with the commanded gripper opening.
   Approach and descent still use the observed grip. The opening stroke itself
-  is not checked.
+  is not checked. Pneumatic tools have no commanded opening and are checked
+  as before.
 
 - The Workbench shows failed moves, pick and place plans and gripper commands
   even when the Program handles the failure. Automatic retries include the
