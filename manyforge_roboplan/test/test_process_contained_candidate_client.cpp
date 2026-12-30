@@ -2050,6 +2050,54 @@ TEST(ProcessContainedCandidateClientTest,
   return pids;
 }
 
+TEST(ProcessContainedCandidateClientTest,
+     RealWorkerCancelsCartesianAndRetainsScene) {
+  auto fixture = make_fixture();
+  ProcessContainedRoboPlanCandidateClient client(
+      fixture.model, fixture.binding, {0x1234U, 65'536U, 0.01},
+      config(MANYFORGE_ROBOPLAN_CANDIDATE_WORKER_PATH));
+  const auto warm = request(fixture);
+  ASSERT_TRUE(client.compute(warm, {}).ok());
+  const auto workers = child_pids();
+  ASSERT_EQ(workers.size(), 1U);
+
+  // 199 strokes of 2 mm at half the 10 micrometre tolerance give about
+  // 79,600 iterative solves near the known start. Finishing before the cancel
+  // would require less than 1.26 microseconds per solve, including the QPs.
+  auto input = warm;
+  input.planning_timeout_s = 5.0;
+  input.speed_profile.max_tcp_linear_speed_mps = 0.05;
+  input.tolerances.translation_tol_m = 1.0e-5;
+  CartesianPathDTO line;
+  line.speed_mode = core::CartesianSpeedModeDTO::kConstantSpeed;
+  const auto start = pose(fixture.reference_scene->forwardKinematics(
+      fixture.start, "tool0", "base"));
+  auto end = start;
+  // The start is near a singularity for sideways motion; vertical strokes solve.
+  end.position_m.z_m += 0.002;
+  for (int i = 0; i < 200; ++i)
+    line.waypoints.push_back(i % 2 == 0 ? start : end);
+  input.motion = line;
+  std::stop_source stop;
+  auto planning = std::async(std::launch::async, [&] {
+    return client.compute(input, stop.get_token());
+  });
+  const auto early = planning.wait_for(100ms);
+  stop.request_stop();
+  ASSERT_EQ(planning.wait_for(5s), std::future_status::ready);
+  const auto result = planning.get();
+  ASSERT_EQ(early, std::future_status::timeout)
+      << (result.ok() ? std::string("planned") : core::ErrorJson(result.error()));
+  ASSERT_FALSE(result.ok());
+  ASSERT_TRUE(result.error().cause != nullptr);
+  EXPECT_TRUE(result.error().cause->reason ==
+              core::ErrorReason::planning_cancelled_by_interrupt);
+  EXPECT_EQ(child_pids(), workers);
+  const auto next = client.compute(warm, {});
+  ASSERT_TRUE(next.ok()) << core::ErrorJson(next.error());
+  EXPECT_EQ(child_pids(), workers);
+}
+
 // How a planner worker ended is History's: a crash under a request with its own
 // exit status and the refusal it caused, one that died between requests at the
 // next one; a worker asked to stop is no event.

@@ -1,0 +1,366 @@
+diff --git a/roboplan_cartesian_planning/include/roboplan_cartesian_planning/cartesian_path_planner.hpp b/roboplan_cartesian_planning/include/roboplan_cartesian_planning/cartesian_path_planner.hpp
+--- a/roboplan_cartesian_planning/include/roboplan_cartesian_planning/cartesian_path_planner.hpp
++++ b/roboplan_cartesian_planning/include/roboplan_cartesian_planning/cartesian_path_planner.hpp
+@@ -121,6 +121,9 @@
+   /// @details Only used in TimeOptimal speed mode.
+   std::function<double(const Eigen::VectorXd& q, const Eigen::VectorXd& dq_ds)>
+       toppra_max_path_velocity;
++
++  /// @brief Optional cooperative stop check. Once true, stay true until the call returns.
++  std::function<bool()> stop_requested{};
+
+   /// @brief Validates the mode-independent option values (dt, tolerances, scales).
+   /// @details Mode-specific options (e.g. the Bounded mode's commanded speeds/accelerations) are
+@@ -216,6 +219,8 @@
+                                    const CartesianPath& path) const;
+
+ private:
++  bool stopRequested() const { return options_.stop_requested && options_.stop_requested(); }
++
+   /// @brief Per-end-effector geometric reference for one frame of the path: the base-relative
+   /// waypoints plus the world transform, tip frame, and task used to resolve it.
+   /// @details Parameterized by a normalized path parameter `s` in [0, 1] that carries no timing.
+diff --git a/roboplan_cartesian_planning/src/cartesian_path_planner.cpp b/roboplan_cartesian_planning/src/cartesian_path_planner.cpp
+--- a/roboplan_cartesian_planning/src/cartesian_path_planner.cpp
++++ b/roboplan_cartesian_planning/src/cartesian_path_planner.cpp
+@@ -183,6 +183,9 @@
+
+ tl::expected<JointTrajectory, std::string>
+ CartesianPathPlanner::plan(const CartesianPath& path, const JointConfiguration& q_start) {
++  if (stopRequested()) {
++    return tl::make_unexpected("Cartesian planning was stopped.");
++  }
+   if (const auto valid = options_.validate(); !valid) {
+     return tl::make_unexpected(valid.error());
+   }
+@@ -449,6 +452,7 @@
+     tracking_tasks.push_back(reference.task);
+   }
+   IterativeSolveOptions ik_options;
++  ik_options.stop_requested = options_.stop_requested;
+   ik_options.max_iters = kMaxIkConvergenceIters;
+   ik_options.max_time = std::numeric_limits<double>::infinity();
+   ik_options.max_restarts = 0;
+@@ -459,6 +463,9 @@
+   for (const double s : resolved.parameters) {
+     for (const auto& reference : resolved.references) {
+       reference.task->setTargetFrameTransform(reference.target(s));
++    }
++    if (stopRequested()) {
++      return tl::make_unexpected("Cartesian planning was stopped.");
+     }
+     const auto solution = oink_->solveIterativeIk(q, tracking_tasks, extra_tasks_, constraints_,
+                                                   barriers_, ik_options);
+@@ -500,6 +507,9 @@
+   keep.back() = true;
+   std::vector<std::pair<size_t, size_t>> pending{{0, walked.size() - 1}};
+   while (!pending.empty()) {
++    if (stopRequested()) {
++      return tl::make_unexpected("Cartesian planning was stopped.");
++    }
+     const auto [lo, hi] = pending.back();
+     pending.pop_back();
+     if (hi <= lo + 1) {
+@@ -508,6 +518,9 @@
+     double worst = 0.0;
+     size_t worst_index = lo;
+     for (size_t i = lo + 1; i < hi; ++i) {
++      if (stopRequested()) {
++        return tl::make_unexpected("Cartesian planning was stopped.");
++      }
+       const double fraction = static_cast<double>(i - lo) / static_cast<double>(hi - lo);
+       const Eigen::VectorXd q_interp = scene_->interpolate(walked.at(lo), walked.at(hi), fraction);
+       for (const auto& reference : resolved.references) {
+@@ -544,6 +557,7 @@
+   }
+
+   TOPPRAOptions toppra_options;
++  toppra_options.stop_requested = options_.stop_requested;
+   toppra_options.dt = options_.dt;
+   toppra_options.mode = SplineFittingMode::LinearBlend;
+   toppra_options.velocity_scale = options_.velocity_scale;
+@@ -561,6 +575,9 @@
+   std::string last_error;
+   double blend_deviation = options_.toppra_blend_deviation;
+   for (int attempt = 0; attempt < kMaxBlendAttempts; ++attempt) {
++    if (stopRequested()) {
++      return tl::make_unexpected("Cartesian planning was stopped.");
++    }
+     toppra_options.max_blend_deviation = blend_deviation;
+     auto maybe_trajectory = toppra_.generate(joint_path, toppra_options);
+     if (maybe_trajectory) {
+@@ -593,6 +610,9 @@
+   double start_time = 0.0;
+   size_t i = 0;
+   for (size_t r = 0; r + 1 < resolved.stops.size(); ++r) {
++    if (stopRequested()) {
++      return tl::make_unexpected("Cartesian planning was stopped.");
++    }
+     const size_t first = resolved.stops.at(r);
+     const size_t last = resolved.stops.at(r + 1);
+     const size_t count = last - first + 1;
+diff --git a/roboplan_cartesian_planning/test/test_cartesian_path_planner.cpp b/roboplan_cartesian_planning/test/test_cartesian_path_planner.cpp
+--- a/roboplan_cartesian_planning/test/test_cartesian_path_planner.cpp
++++ b/roboplan_cartesian_planning/test/test_cartesian_path_planner.cpp
+@@ -84,6 +84,102 @@
+   std::shared_ptr<Scene> scene_;
+ };
+
++TEST_F(CartesianPlannerTest, StopsBeforeStartAndPreservesUninterruptedSamples) {
++  JointConfiguration start;
++  start.positions = scene_->getCurrentJointPositions();
++  const auto line = makeLinePath(start.positions, 3, 0.025);
++  CartesianPlannerOptions options;
++  options.group_name = kGroup;
++  options.max_linear_speed = 0.05;
++  options.position_tolerance = 0.005;
++  options.orientation_tolerance = 0.01;
++  for (auto mode : {CartesianSpeedMode::Bounded, CartesianSpeedMode::TimeOptimal}) {
++    options.speed_mode = mode;
++    options.stop_requested = [] { return true; };
++    const auto stopped = CartesianPathPlanner(scene_, options).plan(line, start);
++    ASSERT_FALSE(stopped.has_value());
++    EXPECT_EQ(stopped.error(), "Cartesian planning was stopped.");
++
++    options.stop_requested = {};
++    const auto reference = CartesianPathPlanner(scene_, options).plan(line, start);
++    ASSERT_TRUE(reference.has_value()) << reference.error();
++    size_t polls = 0;
++    options.stop_requested = [&] {
++      ++polls;
++      return false;
++    };
++    const auto result = CartesianPathPlanner(scene_, options).plan(line, start);
++    ASSERT_TRUE(result.has_value()) << result.error();
++    EXPECT_GT(polls, 1u);
++    EXPECT_EQ(result->joint_names, reference->joint_names);
++    EXPECT_EQ(result->times, reference->times);
++    EXPECT_EQ(result->positions, reference->positions);
++    EXPECT_EQ(result->velocities, reference->velocities);
++    EXPECT_EQ(result->accelerations, reference->accelerations);
++    // Stop at the last timing poll after the path has been resolved.
++    options.stop_requested = [&] { return polls == 0 || --polls == 0; };
++    EXPECT_FALSE(CartesianPathPlanner(scene_, options).plan(line, start).has_value());
++  }
++}
++
++TEST_F(CartesianPlannerTest, StopsDuringVelocityBoundsWithoutRetry) {
++  JointConfiguration start;
++  start.positions = scene_->getCurrentJointPositions();
++  const auto line = makeLinePath(start.positions, 4, 0.05);
++  CartesianPlannerOptions options;
++  options.group_name = kGroup;
++  options.speed_mode = CartesianSpeedMode::TimeOptimal;
++  size_t bounds = 0;
++  options.toppra_max_path_velocity = [&](const auto&, const auto&) {
++    ++bounds;
++    return 1.0;
++  };
++  options.stop_requested = [&] { return bounds > 0; };
++  const auto stopped = CartesianPathPlanner(scene_, options).plan(line, start);
++  ASSERT_FALSE(stopped.has_value());
++  EXPECT_EQ(bounds, 1u);
++  EXPECT_EQ(stopped.error(), "Cartesian planning was stopped.");
++}
++
++TEST_F(CartesianPlannerTest, StopsInsideSolveAndBeforeSolvingNextSample) {
++  struct TrackingTask : FrameTask {
++    using FrameTask::FrameTask;
++    mutable size_t evaluations = 0;
++    double normalizedError() const override {
++      ++evaluations;
++      return FrameTask::normalizedError();
++    }
++  };
++  JointConfiguration start;
++  start.positions = scene_->getCurrentJointPositions();
++  const auto line = makeLinePath(start.positions, 3, 0.025);
++  CartesianPlannerOptions options;
++  options.group_name = kGroup;
++  CartesianPlannerComponents components;
++  components.oink = std::make_shared<Oink>(*scene_, kGroup);
++  CartesianConfiguration target;
++  target.base_frame = "";
++  target.tip_frame = kTipFrame;
++  target.tform = scene_->forwardKinematics(start.positions, kTipFrame);
++  auto task = std::make_shared<TrackingTask>(*components.oink, *scene_, target, FrameTaskOptions{});
++  components.tracking_tasks = {task};
++
++  options.stop_requested = [&] { return task->evaluations > 0; };
++  const auto inside = CartesianPathPlanner(scene_, options, components).plan(line, start);
++  ASSERT_FALSE(inside.has_value());
++  EXPECT_NE(inside.error().find("Iterative IK solve was stopped"), std::string::npos);
++  EXPECT_EQ(task->evaluations, 1u);
++
++  task->evaluations = 0;
++  options.stop_requested = [&] {
++    return task->evaluations > 0 && !task->target_pose.tform.isApprox(target.tform, 1e-10);
++  };
++  const auto between = CartesianPathPlanner(scene_, options, components).plan(line, start);
++  ASSERT_FALSE(between.has_value());
++  EXPECT_EQ(between.error(), "Cartesian planning was stopped.");
++  EXPECT_GT(task->evaluations, 0u);
++}
++
+ TEST_F(CartesianPlannerTest, TracesStraightLineWithinTolerance) {
+   CartesianPlannerOptions options;
+   options.group_name = kGroup;
+diff --git a/roboplan_oink/include/roboplan_oink/optimal_ik.hpp b/roboplan_oink/include/roboplan_oink/optimal_ik.hpp
+--- a/roboplan_oink/include/roboplan_oink/optimal_ik.hpp
++++ b/roboplan_oink/include/roboplan_oink/optimal_ik.hpp
+@@ -1,5 +1,6 @@
+ #pragma once
+
++#include <functional>
+ #include <limits>
+ #include <memory>
+ #include <string>
+@@ -53,6 +54,9 @@
+   /// @details Otherwise keeps iterating while the error still improves, so the result is as
+   /// accurate as the solver can make it.
+   bool fast_return = true;
++
++  /// @brief Optional cooperative stop check. Once true, stay true until the call returns.
++  std::function<bool()> stop_requested{};
+ };
+
+ /// @brief Abstract base class for IK tasks.
+diff --git a/roboplan_oink/src/optimal_ik.cpp b/roboplan_oink/src/optimal_ik.cpp
+--- a/roboplan_oink/src/optimal_ik.cpp
++++ b/roboplan_oink/src/optimal_ik.cpp
+@@ -640,6 +640,9 @@
+     double error = kInfinity;
+     size_t stagnant = 0;
+     for (size_t iter = 0; iter < options.max_iters; ++iter) {
++      if (options.stop_requested && options.stop_requested()) {
++        return tl::make_unexpected("Iterative IK solve was stopped.");
++      }
+       if (std::chrono::steady_clock::now() - start_time > timeout) {
+         return tl::make_unexpected("Iterative IK solve timed out");
+       }
+diff --git a/roboplan_toppra/include/roboplan_toppra/toppra.hpp b/roboplan_toppra/include/roboplan_toppra/toppra.hpp
+--- a/roboplan_toppra/include/roboplan_toppra/toppra.hpp
++++ b/roboplan_toppra/include/roboplan_toppra/toppra.hpp
+@@ -77,6 +77,9 @@
+   /// with the joint velocity limits, e.g. to cap a frame's Cartesian speed with
+   /// ds/dt <= v_max / ||J(q) dq/ds||. Not enforced between grid points.
+   std::function<double(const Eigen::VectorXd& q, const Eigen::VectorXd& dq_ds)> max_path_velocity;
++
++  /// @brief Optional cooperative stop check. Once true, stay true until the call returns.
++  std::function<bool()> stop_requested{};
+ };
+
+ /// @brief Trajectory time parameterizer using the TOPP-RA algorithm.
+diff --git a/roboplan_toppra/src/toppra.cpp b/roboplan_toppra/src/toppra.cpp
+--- a/roboplan_toppra/src/toppra.cpp
++++ b/roboplan_toppra/src/toppra.cpp
+@@ -15,6 +15,15 @@
+ #include <roboplan_toppra/toppra.hpp>
+
+ namespace {
++// The grid constraint has a void callback. Unwind to generate() rather than leave
++// a partly populated velocity bound for the parameterizer to consume.
++struct TimingStopped {};
++void checkStop(const std::function<bool()>& stop_requested) {
++  if (stop_requested && stop_requested()) {
++    throw TimingStopped{};
++  }
++}
++
+ /// @brief Configuration-space step size for resampling edges with planar joints for spline fitting.
+ /// @details This is necessary to ensure that the spline fitting doesn't produce large deviations
+ /// from the original path that could lead to collisions, since the cubic spline treats (x, y,
+@@ -67,15 +76,17 @@
+ class PathVelocityBound : public toppra::LinearConstraint {
+ public:
+   PathVelocityBound(const roboplan::Scene& scene, const std::string& group_name,
+-                    std::function<double(const Eigen::VectorXd&, const Eigen::VectorXd&)> bound)
++                    std::function<double(const Eigen::VectorXd&, const Eigen::VectorXd&)> bound,
++                    std::function<bool()> stop_requested)
+       : toppra::LinearConstraint(0, 0, true, false, true), scene_{scene}, group_name_{group_name},
+-        bound_{std::move(bound)} {}
++        bound_{std::move(bound)}, stop_requested_{std::move(stop_requested)} {}
+
+ private:
+   void computeParams_impl(const toppra::GeometricPath& path, const toppra::Vector& gridpoints,
+                           toppra::Vectors&, toppra::Vectors&, toppra::Vectors&, toppra::Matrices&,
+                           toppra::Vectors&, toppra::Bounds&, toppra::Bounds& xbound) override {
+     for (Eigen::Index i = 0; i < gridpoints.size(); ++i) {
++      checkStop(stop_requested_);
+       const auto q = roboplan::expandContinuousJointPositions(
+                          scene_, group_name_, path.eval_single(gridpoints[i], 0))
+                          .value();
+@@ -89,6 +100,7 @@
+   const roboplan::Scene& scene_;
+   std::string group_name_;
+   std::function<double(const Eigen::VectorXd&, const Eigen::VectorXd&)> bound_;
++  std::function<bool()> stop_requested_;
+ };
+ }  // namespace
+
+@@ -236,7 +248,8 @@
+ }
+
+ tl::expected<JointTrajectory, std::string>
+-PathParameterizerTOPPRA::generate(const JointPath& path, const TOPPRAOptions& options) {
++PathParameterizerTOPPRA::generate(const JointPath& path, const TOPPRAOptions& options) try {
++  checkStop(options.stop_requested);
+   if (path.positions.size() < 2) {
+     return tl::make_unexpected("Path must have at least 2 points.");
+   }
+@@ -270,8 +283,8 @@
+       acc_upper_limits_ * options.acceleration_scale);
+   toppra::LinearConstraintPtrs constraints = {vel_constraint, acc_constraint};
+   if (options.max_path_velocity) {
+-    constraints.push_back(
+-        std::make_shared<PathVelocityBound>(*scene_, group_name_, options.max_path_velocity));
++    constraints.push_back(std::make_shared<PathVelocityBound>(
++        *scene_, group_name_, options.max_path_velocity, options.stop_requested));
+   }
+
+   auto maybe_path_pos_vecs = getPathPositionVectors(path);
+@@ -311,6 +324,7 @@
+   toppra::GeometricPathPtr geom_path;
+   bool found_collision_free_path = false;
+   for (int idx = 0; idx < max_collision_iterations; ++idx) {
++    checkStop(options.stop_requested);
+     // Create the geometric path for this iteration.
+     if (using_blend_path) {
+       geom_path = std::make_shared<LinearBlendPath>(path_pos_vecs, options.max_blend_deviation);
+@@ -327,6 +341,7 @@
+     const auto time_points = geom_path->proposeGridpoints(
+         /* max_segment_error */ 1.0e-4, /* max_iteration */ 100, options.max_adaptive_step_size);
+     for (const auto t : time_points) {
++      checkStop(options.stop_requested);
+       // If the current point has already been added, can skip to the next time point.
+       const auto t_idx = static_cast<int>(t);
+       if (last_collision_index == t_idx) {
+@@ -392,7 +407,9 @@
+   toppra::PathParametrizationAlgorithmPtr algo =
+       std::make_shared<toppra::algorithm::TOPPRA>(constraints, geom_path);
+   algo->setGridpoints(gridpoints);
++  checkStop(options.stop_requested);
+   auto rc = algo->computePathParametrization();
++  checkStop(options.stop_requested);
+
+   // Interpolation can fail the forward pass numerically where the profile rides the acceleration
+   // limit along a blend arc. Collocation avoids that but enforces the limit more loosely, so it is
+@@ -401,7 +418,9 @@
+     acc_constraint->discretizationType(toppra::DiscretizationType::Collocation);
+     algo = std::make_shared<toppra::algorithm::TOPPRA>(constraints, geom_path);
+     algo->setGridpoints(gridpoints);
++    checkStop(options.stop_requested);
+     rc = algo->computePathParametrization();
++    checkStop(options.stop_requested);
+   }
+   if (rc != toppra::ReturnCode::OK) {
+     return tl::make_unexpected("TOPPRA failed with return code " +
+@@ -452,6 +471,8 @@
+   }
+
+   return traj;
++} catch (const TimingStopped&) {
++  return tl::make_unexpected("TOPPRA timing was stopped.");
+ }
+
+ }  // namespace roboplan

@@ -87,9 +87,8 @@ dependency-internal changes are carried:
 2. `0011-bound-roboplan-080-toppra-output-samples.patch`
    rejects non-finite solver output and proves the output cardinality bound
    before integer conversion or allocation. It bounds TOPP-RA only: RoboPlan
-   0.8's Bounded Cartesian timing samples its own trajectory and is not
-   patched: the planning deadline bounds it (the worker process is killed)
-   and ManyForge rejects any result above `maximum_trajectory_samples`. Remove after an upstream release supplies the
+   Bounded Cartesian timing samples its own trajectory.
+   Patch 0023 polls for a stop there. ManyForge still rejects any result above `maximum_trajectory_samples`. Remove after an upstream release supplies the
    same derived-output guard and the finite/extreme-input, allocation, TOPPRA,
    binding, sanitizer, and containment evidence passes without it.
 3. `0013-direct-initialize-roboplan-080-pose-constraint-scratch.patch`
@@ -183,8 +182,13 @@ dependency-internal changes are carried:
    and the blocked pose tests pass. See
    `upstream/roboplan-080-simple-ik-first-collision.md`.
 
+13. `0023-cartesian-stop-request.patch` extends the optional check in 0020
+   to Cartesian resolution, iterative IK, Bounded timing and TOPPRA. Remove
+   after equivalent upstream support passes the cancellation and unchanged
+   trajectory tests in `upstream/roboplan-080-cartesian-stop-request.md`.
+
 Patches 0010, 0011, 0013, 0015, 0016, 0017, 0018 and 0019 are offered upstream.
-Patches 0020 and 0022 are carried locally. Patch 0021 has not been offered yet.
+Patches 0020, 0022 and 0023 are carried locally. Patch 0021 has not been offered yet.
 The 0.7 series
 (same numbers, `070` names) and the retired 0012 DynoTree initialization patch
 (RoboPlan 0.8 replaced DynoTree with nanoflann) are bound to their exact Git

@@ -287,7 +287,7 @@
       "identity": {
         "commit": "2a6b447e648b1a3337f10cbab995cda0c0a71d55",
         "source_content_sha256": "0c9037719c4b4b82d7f44f0fce846235248d8dc6f5cbe68b7e15a785c640d750",
-        "build_content_sha256": "c6018fc7ee2f7aca33c45b63aee3cb9b819627acd69da771ea73407702f94d20",
+        "build_content_sha256": "64a66905fffe038af579dc3aa0bb51396a1465dd3401d5dc748f3376aedeaf95",
         "git_archive_sha256": "24fca37e25bfd5c57a69b23777873ce62f1a2db8daba84f000b3e3801b3a8c92",
         "tree": "56319fede36b09817b343eefdf43215ee0173f95",
         "version": "0.8.0"
@@ -1662,6 +1662,49 @@
         "selection": "defer_to_owner_gate",
         "rationale": "Only the solver sees which converged candidate it rejected. A separate solve can find a different configuration and consume additional planning time.",
         "upstream_dossier": "third_party/roboplan/upstream/roboplan-080-simple-ik-first-collision.md",
+        "dossier_fields": [
+          "exact_upstream_source",
+          "dependency_closure",
+          "minimal_reproduction",
+          "impact",
+          "smallest_patch",
+          "focused_regression",
+          "sanitizer_evidence",
+          "compatibility_risk",
+          "intended_upstream_contract",
+          "removal_predicate"
+        ]
+      }
+    },
+    {
+      "id": "roboplan_patch_0023_cartesian_stop_request",
+      "dependency": "RoboPlan",
+      "source_identity_refs": [
+        "roboplan_0_8_0_foundation"
+      ],
+      "local_sources": [
+        {
+          "kind": "repository_path",
+          "path": "third_party/roboplan/patches/0023-cartesian-stop-request.patch",
+          "sha256": "97c605159dc5a5f59a2e2cacf4c088892021c972a7a9b7aea03f5382116fb9c7"
+        }
+      ],
+      "guarantee": "Cartesian resolution, iterative IK and timing check the optional stop predicate. No polling changes sample spacing or timing formulas. Existing cancellation and deadline outcomes take priority over backend errors.",
+      "consuming_surfaces": [
+        "RoboPlan CartesianPathPlanner, Oink iterative IK and TOPPRA time parameterization",
+        "ManyForge straight-line candidate computation and stationary Cartesian timing"
+      ],
+      "owner_gate": "RoboPlan 0.8 upgrade and worker cancellation",
+      "acceptance_evidence": [
+        "Patch applies with zero fuzz after 0022. The native regression tests pass. The target cancellation latency is not measured."
+      ],
+      "rollback_source": "RoboPlan 0.8.0 through 0022. Drop the Cartesian and stationary timing stop bindings before removing this patch.",
+      "removal_condition": "Remove after equivalent upstream support passes the Cartesian stop, timing identity and warm worker regressions.",
+      "disposition": {
+        "state": "frozen",
+        "selection": "defer_to_owner_gate",
+        "rationale": "Only the solver can poll within one sample. Worker termination otherwise discards the loaded scene.",
+        "upstream_dossier": "third_party/roboplan/upstream/roboplan-080-cartesian-stop-request.md",
         "dossier_fields": [
           "exact_upstream_source",
           "dependency_closure",

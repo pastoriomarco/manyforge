@@ -1527,6 +1527,12 @@ plan_cartesian_candidate(const std::shared_ptr<roboplan::Scene> &scene,
       *timed.speed_mode == core::CartesianSpeedModeDTO::kTimeOptimal;
 
   roboplan::CartesianPlannerOptions options;
+  if (control.cancellation_requested || control.deadline_expired) {
+    options.stop_requested = [&control] {
+      return (control.cancellation_requested && control.cancellation_requested()) ||
+             (control.deadline_expired && control.deadline_expired());
+    };
+  }
   options.group_name = binding.compiled_group_name;
   options.dt = config.trajectory_sample_period_s;
   options.speed_mode = time_optimal ? roboplan::CartesianSpeedMode::TimeOptimal
@@ -1598,6 +1604,7 @@ plan_cartesian_candidate(const std::shared_ptr<roboplan::Scene> &scene,
       roboplan::PathParameterizerTOPPRA parameterizer(
           scene, binding.compiled_group_name);
       roboplan::TOPPRAOptions timing;
+      timing.stop_requested = options.stop_requested;
       timing.dt = config.trajectory_sample_period_s;
       timing.mode = roboplan::SplineFittingMode::Hermite;
       timing.velocity_scale = options.velocity_scale;

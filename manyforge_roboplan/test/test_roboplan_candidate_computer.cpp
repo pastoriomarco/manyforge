@@ -2772,6 +2772,43 @@ TEST(RoboPlanCandidateComputerTest,
   }
 }
 
+TEST(RoboPlanCandidateComputerTest, CartesianTrackingPreservesStopReason) {
+  auto fixture = make_fixture();
+  fixture.start = fixture.goal;
+  const auto start =
+      fixture.scene->forwardKinematics(fixture.start, "tool0", "base");
+  Eigen::Matrix4d end = start;
+  end(0, 3) += 0.01;
+  CartesianPathDTO line;
+  line.waypoints = {pose(start), pose(end)};
+  const auto input = request(fixture, line);
+  RoboPlanCandidateComputer computer(fixture.scene, fixture.binding,
+                                     {0x4321U, 65'536U, 0.01});
+  for (const bool cancel : {true, false}) {
+    // Past densification and into RoboPlan, before the trajectory is timed.
+    std::size_t polls = 0;
+    const auto stop = [&] { return ++polls >= 30U; };
+    const auto result = computer.compute(
+        input, cancel ? RoboPlanCandidateControl{stop, {}}
+                      : RoboPlanCandidateControl{{}, stop});
+    ASSERT_FALSE(result.ok());
+    if (cancel) {
+      EXPECT_TRUE(core::HasReason(
+          result.error(), core::ErrorReason::planning_cancelled_by_interrupt));
+      const auto *details =
+          core::DetailsOf<link::ErrorDetailsPlanningFailureT>(result.error());
+      ASSERT_NE(details, nullptr);
+      EXPECT_EQ(details->failure_stage, "cartesian_tracking");
+    } else {
+      EXPECT_TRUE(core::HasReason(result.error(), core::ErrorReason::planning_timeout));
+      const auto *details =
+          core::DetailsOf<link::ErrorDetailsPlanningJobT>(result.error());
+      ASSERT_NE(details, nullptr);
+      EXPECT_EQ(details->failure_stage, "cartesian_tracking");
+    }
+  }
+}
+
 TEST(RoboPlanCandidateComputerTest,
      PoseGoalRefinementNeverStartsAfterCancellationOrDeadline) {
   // A Stop or deadline that arrives while the first IK solve runs is seen
