@@ -190,6 +190,7 @@ struct PickCandidatePlanningRequestDTO final {
   ResolvedSceneCandidatePreviewRequestDTO attach_preview_request;
   TargetCarrierSceneFrameRefDTO carrier_frame_selector;
   std::string candidate_lease_scope;
+  std::optional<PreviewToolPosition> preview_tool_position{};
 };
 
 /// Owner-private pick candidate loop. It shares Kernel planning and

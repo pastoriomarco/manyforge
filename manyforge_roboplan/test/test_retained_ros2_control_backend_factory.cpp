@@ -1590,6 +1590,7 @@ TEST(RetainedRos2ControlBackendFactoryTest, StockGripperTargetsBindTheirOwnContr
   const auto physical_config = [&](const core::RuntimeParticipantBinding &binding, std::size_t index) {
     auto config = gripper_only_factory_config("tool_1");
     configure_retained_mock_gripper_action(config, binding, row, artifacts, node_namespace, index);
+    EXPECT_TRUE(config.gripper->simulate_part_held);
     // The host binds it to the started launch's manager.
     EXPECT_TRUE(config.arm.gripper_controller->controller_manager.empty());
     bind_started_controller_manager(config, controller_manager);

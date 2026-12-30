@@ -1,3 +1,4 @@
+import { parseTypedError } from './components';
 import { parseNanoseconds } from '../../types/nanoseconds';
 import { isRequestKey } from '../applicationIdentity';
 import type {
@@ -1153,7 +1154,7 @@ export function parseSceneRuntimeProjection(value: unknown): SceneRuntimeProject
             const row = objectAt(item, path);
             allowedKeysAt(row, [
               'carried_object_attachment_id', 'code', 'command_target_id', 'controllable_component_id',
-              'event_id', 'full_text', 'on_grasp_lost', 'scene_resource_id',
+              'event_id', 'error', 'on_grasp_lost', 'scene_resource_id',
             ], ['signal', 'signal_error', 'stop_error'], path);
             if (row.code !== 'scene.carried_object_lost') {
               return fail(`${path}.code`, 'scene.carried_object_lost');
@@ -1196,7 +1197,7 @@ export function parseSceneRuntimeProjection(value: unknown): SceneRuntimeProject
                 `${path}.controllable_component_id`,
               ),
               event_id: nonEmptyStringAt(row.event_id, `${path}.event_id`),
-              full_text: nonEmptyStringAt(row.full_text, `${path}.full_text`),
+              error: parseTypedError(row.error, `${path}.error`),
               on_grasp_lost: {
                 detach: booleanAt(policy.detach, `${policyPath}.detach`),
                 raise_alarm: raiseAlarm,

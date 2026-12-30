@@ -238,6 +238,13 @@ template <class In, class T>
     at->value_m = std::get<intent::LinearPosition>(gripper.position).value_m;
     in->position = {link::CoordinatePosition::linear_m, at};
   }
+  if (const auto &range = gripper.part_held) {
+    auto *at = b.arena.Make<link::PartHeldRangeIn>(1U);
+    at->min_position = range->min_position;
+    at->max_position = range->max_position;
+    at->expected_position = range->expected_position;
+    in->part_held = at;
+  }
   if (gripper.max_effort.has_value()) {
     if (const auto *angular = std::get_if<intent::AngularEffort>(&*gripper.max_effort)) {
       auto *at = b.arena.Make<link::AngularEffortIn>(1U);

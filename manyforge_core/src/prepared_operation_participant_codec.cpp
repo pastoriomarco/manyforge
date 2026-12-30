@@ -233,6 +233,12 @@ template <class Id>
 
 [[nodiscard]] CanonicalValue command_value(const GripperPositionCommandValueDTO& command) {
   CanonicalValue::Object fields{{"position", position_value(command.position)}};
+  if (const auto& range = command.part_held) {
+    fields.emplace_back("part_held", CanonicalValue(CanonicalValue::Object{
+        {"min_position", CanonicalValue(range->min_position)},
+        {"max_position", CanonicalValue(range->max_position)},
+        {"expected_position", CanonicalValue(range->expected_position)}}));
+  }
   if (command.max_effort) fields.emplace_back("max_effort", effort_value(*command.max_effort));
   return CanonicalValue(
       CanonicalValue::Object{{"gripper_position", CanonicalValue(std::move(fields))}});

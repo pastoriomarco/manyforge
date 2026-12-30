@@ -336,9 +336,16 @@ struct LinearEffort {
   bool operator==(const LinearEffort &) const = default;
 };
 using CoordinateEffort = std::variant<AngularEffort, LinearEffort>;
+struct PartHeldRange {
+  double min_position;
+  double max_position;
+  double expected_position;
+  bool operator==(const PartHeldRange &) const = default;
+};
 struct GripperPositionCommandValue {
   CoordinatePosition position;
   std::optional<CoordinateEffort> max_effort;
+  std::optional<PartHeldRange> part_held{};
   bool operator==(const GripperPositionCommandValue &) const = default;
 };
 using CapabilityCommandValue = std::variant<GripperPositionCommandValue>;

@@ -3,7 +3,7 @@
 //
 // catalog_id: manyforge_builtin
 // content_version: 5.3.0
-// catalog_digest: sha256:faf12b8c5e46337e2622e11427e960c00c360f19eb7b41f1bdecd68013a8e506
+// catalog_digest: sha256:b42c4bc3d1ebcdbf135622b90ab6d5b357d8b57fecb61574ee8f448d4d56e1fa
 //
 // The authored parameters of a Program node, per catalog node kind (OD-470 (y)).
 // Producer: the Manager's L2 encoder, from the stored Program's node
@@ -315,6 +315,13 @@ union CoordinatePositionParameter {
 table GripperCommandPositionRequiredInputsItem {
   input:PneumaticInputKind;
   value:bool;
+}
+
+/// schema_types.part_held.
+table PartHeld {
+  min_position:double;
+  max_position:double;
+  expected_position:double;
 }
 
 /// schema_types.pose_offset.
@@ -1452,6 +1459,7 @@ table GripperCommandPositionParameters {
   dwell_while_held:WhileHeldTime = null (omittable);
   /// Catalog default: 5.0.
   completion_timeout_s:double = null (omittable);
+  part_held:PartHeld (omittable);
 }
 
 /// gripper.check_status (entries[gripper.check_status]).
@@ -1652,6 +1660,7 @@ table PlanningPlanPickSequenceParameters {
   collision_rules:[SequenceCollisionRule] (omittable, capacity: 64);
   /// Catalog default: "pause_for_operator".
   no_feasible_plan_policy:ConditionFailurePolicy = null (omittable);
+  tool_part_held:PartHeld (omittable);
 }
 
 /// planning.plan_place_sequence (entries[planning.plan_place_sequence]).

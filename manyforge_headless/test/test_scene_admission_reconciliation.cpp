@@ -220,6 +220,17 @@ TEST(SceneOwnerRead, ClosedProjectionGateRefusesWithTheOwnersTypedCode) {
   }
 }
 
+TEST(SceneOwnerRead, LossCheckDefersThroughApplyAndReadsTheNewProjection) {
+  ReadOwner owner;
+  owner.leases_open = false;
+  EXPECT_FALSE(detail::LiveSceneOwnerView(owner));
+  owner.leases_open = true;
+  const auto current = detail::LiveSceneOwnerView(owner);
+  ASSERT_TRUE(current);
+  EXPECT_EQ(current->first, owner.projection);
+  EXPECT_EQ(owner.reads, 2U);
+}
+
 TEST(SceneOwnerRead, ProjectionAndSnapshotComeFromOneOwnerRead) {
   ReadOwner owner;
   const auto [projection, snapshot] = detail::ReadSceneOwnerView(owner);

@@ -50,7 +50,8 @@ struct MockBooleanInputProvider::State final {
     for (auto &input : supplied.inputs) {
       initial_values.push_back(input.initial_value);
       acquisition.updates.push_back({std::move(input.descriptor.signal_id),
-                                     core::IoSampleValidity::kValid,
+                                     input.initial_value ? core::IoSampleValidity::kValid
+                                                         : core::IoSampleValidity::kUnavailable,
                                      input.initial_value, std::nullopt});
     }
   }
@@ -64,7 +65,7 @@ struct MockBooleanInputProvider::State final {
   std::shared_ptr<core::IIoSignalIngress> ingress;
   core::IClock &clock;
   core::IoSourceAcquisitionDTO acquisition;
-  std::vector<bool> initial_values;
+  std::vector<std::optional<bool>> initial_values;
   mutable std::mutex mutex;
   bool accepting = true;
   bool driver_enabled = true;
@@ -157,7 +158,7 @@ core::Result<std::uint64_t> MockBooleanInputProvider::PublishInitial() {
 }
 
 core::Result<MockBooleanInputSetReceipt>
-MockBooleanInputProvider::SetValue(const core::IoSignalId &signal, bool value) {
+MockBooleanInputProvider::SetValue(const core::IoSignalId &signal, std::optional<bool> level) {
   using Reply = core::Result<MockBooleanInputSetReceipt>;
   std::lock_guard lock(state_->mutex);
   if (state_->retired)
@@ -170,7 +171,10 @@ MockBooleanInputProvider::SetValue(const core::IoSignalId &signal, bool value) {
   // Synthetic input acquisition linearizes at this model mutation, not at
   // request arrival. Concurrent manual/timer callers keep sequence/time order.
   const auto received_at_ns = state_->clock.now();
-  found->value = value;
+  found->validity = level ? core::IoSampleValidity::kValid
+                          : core::IoSampleValidity::kUnavailable;
+  found->value = level;
+  const bool value = level.value_or(false);
   if (!state_->accepting || !state_->initial_attempted)
     return Reply::Ok({value, std::nullopt, std::nullopt});
   const auto published = state_->Publish(received_at_ns);
@@ -271,8 +275,12 @@ MockBooleanInputProvider::RebindIngress(
   state_->rebound = true;
   const auto acquired_at = state_->clock.now();
   for (std::size_t index = 0U; index < state_->acquisition.updates.size();
-       ++index)
+       ++index) {
+    state_->acquisition.updates[index].validity =
+        state_->initial_values[index] ? core::IoSampleValidity::kValid
+                                      : core::IoSampleValidity::kUnavailable;
     state_->acquisition.updates[index].value = state_->initial_values[index];
+  }
   if (!state_->accepting)
     return Reply::Ok(std::nullopt);
   state_->initial_attempted = true;

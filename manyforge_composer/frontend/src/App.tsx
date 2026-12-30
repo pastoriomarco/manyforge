@@ -87,7 +87,7 @@ import { useStructuralResource } from './state/structuralResource';
 import { deriveProgramMotionConfiguration, programBlackboardKeys } from './utils/programAuthoring';
 import { globalRuleIds } from './utils/interruptAuthoring';
 import { isRuleHoldsRefusal, programRuntimeErrorTitle } from './state/commandRefusal';
-import { CARRIED_OBJECT_LOST_SIGNAL_PREFIX } from './utils/systemSignalAuthoring';
+import { isGripperSystemSignal } from './utils/systemSignalAuthoring';
 import {
   useOperationalErrorMirror,
   useOperationalErrors,
@@ -635,7 +635,7 @@ export default function App() {
   );
   const systemSignalChoices = useMemo(() => (referenceValidation.selectorFacts?.signals ?? [])
     .filter((row) => !row.ambiguous && row.target !== null && row.value_type === 'bool'
-      && row.direction === 'input' && row.reference.signal_name.startsWith(CARRIED_OBJECT_LOST_SIGNAL_PREFIX))
+      && row.direction === 'input' && isGripperSystemSignal(row.reference.signal_name, row.target.command_target_id))
     .map((row) => ({ controllableComponentId: row.target!.component_id,
       commandTargetId: row.target!.command_target_id, signalName: row.reference.signal_name,
       direction: 'input' as const, valueType: 'bool' as const })), [referenceValidation.selectorFacts]);

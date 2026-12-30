@@ -1802,6 +1802,32 @@ TEST(ElementTable, AnErrorOutsideItsSchemaIsSentByItsCode) {
             "manyforge_typed_error_schema_mismatch code=planning_failed reason=io_rule_generation_stale\n");
 }
 
+TEST(ElementTable, SimulationNotPlayingRetainsComponentAndReasonWhenPresent) {
+  link::ErrorDetailsComponentReferenceT details;
+  details.component_id = "pincopen";
+  const auto code = "simulation_not_playing";
+  const auto reason = core::ErrorReason::simulation_not_playing;
+  const auto check = [](core::ErrorDTO error, const bool component) {
+    error.producer = "kernel";
+    flatbuffers::FlatBufferBuilder fbb;
+    fbb.Finish(typed_values::WriteLinkError(fbb, error));
+    core::ErrorDTO decoded;
+    flatbuffers::GetRoot<link::LinkError>(fbb.GetBufferPointer())->UnPackTo(&decoded);
+    EXPECT_EQ(decoded.code, error.code);
+    EXPECT_EQ(decoded.reason, error.reason);
+    const auto *received = core::DetailsOf<link::ErrorDetailsComponentReferenceT>(decoded);
+    if (component) {
+      ASSERT_NE(received, nullptr);
+      EXPECT_EQ(received->component_id, "pincopen");
+    } else {
+      EXPECT_TRUE(received == nullptr || received->component_id.empty());
+    }
+  };
+  check(core::MakeError(code, reason, link::ErrorDetailsComponentReferenceT(details)), true);
+  check(core::MakeError(code, std::move(details)), true);
+  check(core::MakeError(code, reason), false);
+}
+
 TEST(ElementCatalog, UnservedRowsAreNotInTheSchema) {
   using catalog::L1Element;
   const auto has_row = [](const L1Element element, const std::string_view command) {

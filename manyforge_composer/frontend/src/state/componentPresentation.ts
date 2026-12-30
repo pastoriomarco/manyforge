@@ -367,6 +367,13 @@ function planningFailureText(error: TypedErrorSource, label?: CollisionBodyLabel
 /** One typed error, naming a blocked candidate's pair or a stopped component's fault
  * when known. Preserve marked outside text on both the cause and the error. */
 export function typedErrorText(error: TypedErrorSource, label?: CollisionBodyLabel): string {
+  if (error.code === 'carried_object_lost' && error.reason === 'gripper_left_held_range') {
+    const { actual_position: actual, min_position: min, max_position: max } = error.details ?? {};
+    const values = [actual, min, max].every(Number.isFinite)
+      ? ` (${actual}, expected ${min} to ${max})` : '';
+    return `Gripper position left the held range${values}. Check the part before detaching it.`
+      + externalTextSuffix(error.external_text);
+  }
   const candidate = planningFailureText(error, label);
   if (candidate !== null) {
     return candidate + externalTextSuffix(error.cause?.external_text) + externalTextSuffix(error.external_text);

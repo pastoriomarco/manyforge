@@ -3143,7 +3143,12 @@ enum ErrorReason : ushort {
   pick_vertical_plane_axis_undefined (error_codes: "invalid_request"),
   carried_object_physical_parent_ambiguous (error_codes: "invariant_violation"),
   motion_reference_axis_upright (error_codes: "invalid_request"),
-  pick_offset_candidate_alignment (error_codes: "invalid_request")
+  pick_offset_candidate_alignment (error_codes: "invalid_request"),
+  gripper_stopped_short (error_codes: "gripper_part_not_held"),
+  gripper_opening_below_range (error_codes: "gripper_part_not_held"),
+  gripper_opening_above_range (error_codes: "gripper_part_not_held"),
+  gripper_no_contact (error_codes: "gripper_part_not_held"),
+  gripper_left_held_range (error_codes: "carried_object_lost")
 }
 
 /// error_details.arms.apply.outcome.
@@ -5043,6 +5048,9 @@ table ErrorDetailsScenePose {
   limit:ulong = null (omittable);
   /// OD-541 (4), carried_object_tcp_limit_reached
   current_count:ulong = null (omittable);
+  actual_position:double = null (omittable);
+  min_position:double = null (omittable);
+  max_position:double = null (omittable);
 }
 
 /// error_details.arms.scene_selection.
@@ -5421,6 +5429,15 @@ table ErrorDetailsHostEvent {
   period_ns:ulong = null (omittable);
 }
 
+/// error_details.arms.gripper_opening.
+table ErrorDetailsGripperOpening {
+  target_position:double = null (omittable);
+  actual_position:double = null (omittable);
+  min_position:double = null (omittable);
+  max_position:double = null (omittable);
+  angular:bool = null (omittable);
+}
+
 /// The details of a code without members.
 table ErrorDetailsNone {
 }
@@ -5437,7 +5454,7 @@ union ErrorDetails {
   collision:ErrorDetailsCollision (json: "collision_rule_id_duplicate collision_rule_id_invalid collision_rule_selection_invalid collision_rule_selection_unresolved collision_rule_spring_slider_unresolved collision_rule_value_invalid collision_rules_bound_exceeded contact_rule_violation invalid_collision_rule validation_collision"),
   component_action:ErrorDetailsComponentAction (json: "active_tcp_reset_failed component_action_in_progress component_action_refused component_action_result_not_observed component_action_unsupported component_driver_restart_failed component_group_action_ended component_not_enabled component_not_ready component_recovery_confirmation_changed data_exchange_description_incompatible data_exchange_server_conflict gripper_status_not_matched invalid_selection_outcome invalid_selection_response manager_command_rejected perception_camera_unavailable ros_transport_executor_failed"),
   component_fault:ErrorDetailsComponentFault (json: "component_fault component_process_stop_failed fault_process_exited io_provider_lifecycle_unavailable simulated_plc_exited"),
-  component_reference:ErrorDetailsComponentReference (json: "capability_missing capability_not_offered cell_capability_missing collision_body_not_mounted command_target_missing component_attachments component_not_found component_reference_missing component_route_unavailable component_unhealthy configured_robot_measured_state_unavailable custom_tcp_contact_body_unknown default_tcp_unavailable default_tcp_unknown deployment_frame_collision end_effector_tcp_unavailable frame_not_mounted grasp_confirmation_invalid grasp_confirmation_source_missing grip_body_missing grip_body_unknown gripper_status_unavailable perception_configuration_invalid real_gripper_not_pneumatic real_pneumatic_io_not_wired robot_flange_tcp_missing sensor_configuration_invalid tool_lane_required tool_pneumatic_io_required"),
+  component_reference:ErrorDetailsComponentReference (json: "capability_missing capability_not_offered cell_capability_missing collision_body_not_mounted command_target_missing component_attachments component_not_found component_reference_missing component_route_unavailable component_unhealthy configured_robot_measured_state_unavailable custom_tcp_contact_body_unknown default_tcp_unavailable default_tcp_unknown deployment_frame_collision end_effector_tcp_unavailable frame_not_mounted grasp_confirmation_invalid grasp_confirmation_source_missing grip_body_missing grip_body_unknown gripper_status_unavailable perception_configuration_invalid real_gripper_not_pneumatic real_pneumatic_io_not_wired robot_flange_tcp_missing sensor_configuration_invalid simulation_not_playing tool_lane_required tool_pneumatic_io_required"),
   component_stream:ErrorDetailsComponentStream (json: "component_adapter_load_failed component_adapter_unknown component_instance_graph_unsettled component_stream_absent component_stream_declaration_invalid component_stream_override_invalid component_stream_stale duplicate_component_instance fault_stream_stale process_identity_unavailable"),
   control_link:ErrorDetailsControlLink (json: "control_link_closed"),
   controller_call:ErrorDetailsControllerCall (json: "component_action_interrupted_by_stop component_lifecycle_deadline_expired io_output_acceptance_unknown io_output_write_failed robot_controller_call_failed robot_controller_unresponsive tcp_offset_not_applied tool_context_not_applied"),
@@ -5487,6 +5504,7 @@ union ErrorDetails {
   part_key:ErrorDetailsPartKey (json: "part_not_listed"),
   observation_failure:ErrorDetailsObservationFailure (json: "observation_failed"),
   host_event:ErrorDetailsHostEvent (json: "automatic_goal_cancel_not_sent automatic_goal_cancel_sent component_driver_restarted component_process_killed controller_cycle_late execution_host_condition_ended execution_host_planned_stop_overrun execution_host_shutdown_step_incomplete planner_worker_exited retired_composition_not_released runtime_collision_checks_late"),
+  gripper_opening:ErrorDetailsGripperOpening (json: "gripper_part_not_held"),
   none:ErrorDetailsNone (json: "")
 }
 

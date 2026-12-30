@@ -1072,6 +1072,7 @@ struct StopStaticFacts final {
   request.duration_s = command_duration_s;
   request.wait_for_duration = wait_for_duration;
   request.max_effort = max_effort;
+  request.part_held = value.part_held;
   request.commanded_state = "position";
   request.actuation_kind = kind == CoordinateKind::kAngular ? "angular" : "linear";
   request.state_authority = binding.control_path->state_authority_id.value();

@@ -1168,6 +1168,103 @@ struct SignalRecorder final {
   }
 };
 
+TEST(SceneRuntimePoseProjector, OpeningLossKeepsObjectWithAndWithoutPoseTracking) {
+  for (const bool tracked : {false, true}) {
+    FakeSceneAuthority scene;
+    auto check = GraspCheck();
+    check.on_grasp_lost = core::GraspLostResponseDTO{false, false, "lost", true};
+    if (tracked)
+      AttachInSnapshot(scene, {}, check);
+    else
+      AttachInSnapshot(scene);
+    StopRecorder stops;
+    SignalRecorder signals;
+    SceneRuntimePoseProjector projector(scene, core::CellId("cell.1"), Keys(), {},
+                                        stops.Requester(scene), signals.Publisher());
+    const auto lost = projector.GripperOpeningLost(
+        scene.snapshot->carried_object_attachments.front(), scene.projection, 1U, .18, .11, .17);
+    ASSERT_FALSE(lost.ok());
+    const auto json = core::ErrorJson(lost.error());
+    EXPECT_NE(json.find("gripper_left_held_range"), std::string::npos);
+    EXPECT_NE(json.find("actual_position"), std::string::npos);
+    EXPECT_EQ(json.find("translation_m"), std::string::npos);
+    EXPECT_FALSE(scene.detached_at);
+    EXPECT_EQ(stops.requests.size(), tracked ? 0U : 1U);
+    ASSERT_EQ(signals.published.size(), 1U);
+    const auto event = projector.TakeLastCarriedObjectLoss();
+    ASSERT_TRUE(event);
+    EXPECT_FALSE(event->detach);
+    EXPECT_EQ(event->raise_alarm, !tracked);
+    EXPECT_EQ(event->set_key.has_value(), tracked);
+  }
+}
+
+TEST(SceneRuntimePoseProjector, NewGripOnSameAttachmentCanReportAnotherLoss) {
+  for (const bool detach : {false, true}) {
+    FakeSceneAuthority scene;
+    auto check = GraspCheck();
+    check.on_grasp_lost = core::GraspLostResponseDTO{true, true, "lost", detach};
+    AttachInSnapshot(scene, {}, check);
+    StopRecorder stops;
+    SignalRecorder signals;
+    SceneRuntimePoseProjector projector(scene, core::CellId("cell.1"), Keys(), {},
+                                        stops.Requester(scene), signals.Publisher());
+    const auto lose = [&](std::uint64_t command) {
+      return projector.GripperOpeningLost(
+          scene.snapshot->carried_object_attachments.front(), scene.projection,
+          command, .18, .11, .17);
+    };
+    ASSERT_FALSE(lose(1U).ok());
+    const auto first = projector.TakeLastCarriedObjectLoss();
+    ASSERT_TRUE(first);
+    EXPECT_TRUE(lose(1U).ok());
+    EXPECT_FALSE(projector.TakeLastCarriedObjectLoss());
+    ASSERT_FALSE(lose(2U).ok());
+    const auto second = projector.TakeLastCarriedObjectLoss();
+    ASSERT_TRUE(second);
+    EXPECT_NE(first->loss_event_id, second->loss_event_id);
+    EXPECT_TRUE(second->raise_alarm);
+    EXPECT_EQ(signals.published.size(), 2U);
+    EXPECT_EQ(stops.requests.size(), 2U);
+    EXPECT_FALSE(scene.detached_at);
+  }
+}
+
+TEST(SceneRuntimePoseProjector, OpeningThenPoseUsesDetachSettingWithoutSecondResponse) {
+  for (const bool detach : {false, true}) {
+    const core::CellId cell_id("cell.1");
+    FakeSceneAuthority scene;
+    scene.pose = core::Pose3DTO{{0.25, -0.5, 0.75}, {}};
+    auto check = GraspCheck();
+    check.on_grasp_lost = core::GraspLostResponseDTO{true, true, "lost", detach};
+    AttachInSnapshot(scene, {}, check);
+    StopRecorder stops;
+    SignalRecorder signals;
+    SceneRuntimePoseProjector projector(scene, cell_id, Keys(), {},
+                                        stops.Requester(scene), signals.Publisher());
+    const auto apply = [&](const std::uint64_t sequence, const double x) {
+      return projector.Apply(
+          std::vector{Provider(cell_id)}, scene.projection.retained_bundle_id,
+          scene.projection.graph_revision,
+          Newer(Observation(PosePayload(x)), sequence), std::nullopt, "continuous");
+    };
+    ASSERT_TRUE(apply(2U, 0.30).ok());
+    AttachInSnapshot(scene, core::Pose3DTO{{0.05, 0.0, 0.0}, {}}, check);
+    const auto lost = projector.GripperOpeningLost(
+        scene.snapshot->carried_object_attachments.front(), scene.projection,
+        1U, .18, .11, .17);
+    ASSERT_FALSE(lost.ok());
+    ASSERT_TRUE(projector.TakeLastCarriedObjectLoss());
+    EXPECT_FALSE(scene.detached_at);
+    const auto later = apply(3U, 0.40);
+    ASSERT_TRUE(later.ok()) << core::ErrorJson(later.error());
+    EXPECT_EQ(scene.detached_at.has_value(), detach);
+    EXPECT_EQ(stops.requests.size(), 1U);
+    EXPECT_EQ(signals.published.size(), 1U);
+    EXPECT_FALSE(projector.TakeLastCarriedObjectLoss());
+  }
+}
+
 TEST(SceneRuntimePoseProjector, OnGraspLostFlagsDriveSignalStopDetachAndAlarm) {
   // Every combination the attach node allows (an alarm forces the Stop): the
   // signal is always published; Stop and detach follow their flags; the
@@ -1220,6 +1317,12 @@ TEST(SceneRuntimePoseProjector, OnGraspLostFlagsDriveSignalStopDetachAndAlarm) {
     if (!response.detach) {
       // Kept attached: the loss fires once for this attachment.
       AttachInSnapshot(scene, core::Pose3DTO{{0.05, 0.0, 0.0}, {}}, check);
+      ASSERT_TRUE(projector.TakeLastCarriedObjectLoss());
+      const auto later_opening = projector.GripperOpeningLost(
+          scene.snapshot->carried_object_attachments.front(), scene.projection,
+          1U, .18, .11, .17);
+      EXPECT_TRUE(later_opening.ok());
+      EXPECT_FALSE(projector.TakeLastCarriedObjectLoss());
       const auto again = apply(4U, 0.45);
       ASSERT_TRUE(again.ok()) << core::ErrorJson(again.error());
       EXPECT_EQ(signals.published.size(), 1U);

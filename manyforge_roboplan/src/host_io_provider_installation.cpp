@@ -5,6 +5,10 @@
 #include "io_provider_lifecycle_product.hpp"
 
 #include <algorithm>
+#include <manyforge_core/execution_event_change_signal.hpp>
+#include <manyforge_roboplan/retained_gripper_runtime.hpp>
+#include <manyforge_roboplan/retained_ros2_control_runtime_handle.hpp>
+#include <manyforge_ros2_control_execution/ros2_gripper_command_backend.hpp>
 #include <manyforge_core/types/typed_error.hpp>
 #include <map>
 #include <manyforge_roboplan/host_component_stream_health.hpp>
@@ -342,6 +346,91 @@ core::ErrorDTO failure(const std::exception &error) {
   return core::CauseOf(error, "io_provider_installation_failed", "kernel");
 }
 } // namespace
+
+void HostIoSignalRuntime::BindGripSignals(const std::shared_ptr<RetainedGripperRuntime> &owner,
+                                         const std::string &bundle) {
+  if (!owner || grasp_signals_.empty()) return;
+  grip_bundle_ = bundle;
+  const auto binding = owner->binding();
+  const auto &target = binding.value().command_target_id.value();
+  const core::IoSignalId id{binding.value().controllable_component_id,
+                           std::string(deployment::kWorkpieceGraspedResourceRole) + "." + target};
+  if (std::find(grasp_signals_.begin(), grasp_signals_.end(), id) != grasp_signals_.end())
+    grip_inputs_.push_back({id, target, owner, std::nullopt});
+}
+
+std::optional<core::ErrorDTO> HostIoSignalRuntime::RefreshGripSignals(
+    std::optional<std::chrono::steady_clock::time_point> &next_change) {
+  std::optional<core::ErrorDTO> error;
+  for (auto &input : grip_inputs_) {
+    // A transient read cannot withdraw a measured loss. Only a new
+    // command, invalidation or retirement of this owner clears the row.
+    auto lost = input.reported;
+    std::optional<LostGrip> departure;
+    const auto level = [&]() -> std::optional<bool> {
+      auto owner = input.owner.lock();
+      if (!owner) {
+        lost = 0;
+        return std::nullopt;
+      }
+      auto *backend = dynamic_cast<ros2_control_execution::Ros2GripperCommandBackend *>(
+          owner->backend());
+      if (!backend) return std::nullopt;
+      const auto command = backend->held_command(input.target);
+      if (!command || *command != lost) lost = 0;
+      if (!command) return std::nullopt;
+      const auto sources = owner->SnapshotPreparedMeasuredSources();
+      if (!sources || !sources->ros_sources) return std::nullopt;
+      const auto now = std::chrono::steady_clock::now();
+      const auto opening = sources->ros_sources->ReadOpening(*command);
+      if (opening.until_expiry) {
+        const auto expires = now + *opening.until_expiry;
+        if (!next_change || expires < *next_change) next_change = expires;
+      }
+      if (!owner->MatchesPreparedMeasuredSources(sources) ||
+          command != backend->held_command(input.target)) return std::nullopt;
+      if (!*command) return opening.position ? std::optional<bool>{false} : std::nullopt;
+      const auto band = backend->opening_band(input.target);
+      if (!band) return std::nullopt;
+      const auto bounds = band->Bounds(*command);
+      if (!bounds) return std::nullopt;
+      const bool current = opening.position && band->ForSample(opening.received) == *command;
+      // Only a valid departure can set the latch. A later feedback gap
+      // temporarily invalidates the live level but cannot retract the fact.
+      auto outside = opening.first_outside;
+      if (!outside && current && (*opening.position < bounds->first ||
+                                  *opening.position > bounds->second))
+        outside = opening.position;
+      if (outside) {
+        lost = *command;
+        if (input.reported != lost)
+          departure = LostGrip{grip_bundle_, input.signal.controllable_component_id.value(),
+                               input.target, lost, *outside, bounds->first, bounds->second};
+      }
+      if (!current) return std::nullopt;
+      return lost == 0;
+    }();
+    if (lost != input.reported) {
+      {
+        std::lock_guard lock(lost_grips_mutex_);
+        std::erase_if(lost_grips_, [&](const auto &row) {
+          return row.component == input.signal.controllable_component_id.value() &&
+                 row.target == input.target;
+        });
+        if (departure) lost_grips_.push_back(std::move(*departure));
+        input.reported = lost;
+      }
+      core::NotifyExecutionEventChange();
+    }
+    if (level == input.published) continue;
+    if (auto failure = PublishSystemSignal(input.signal, level)) {
+      if (!error) error = std::move(failure);
+    } else {
+      input.published = level;
+    }
+  }
+  return error;
+}
 
 std::vector<CompositionIoResourcePredecessor>
 CaptureCompositionIoResourcePredecessors(
@@ -804,6 +893,9 @@ core::Result<void> PrepareCompositionIoProviderResources(
                   cell.clock(), cell.scheduler(), key_capacity.value(),
                   std::move(system_rows), std::move(adapter_rows),
                   std::move(signal_recorder), rates);
+    if (runtime)
+      for (const auto *view : views(candidate))
+        runtime->BindGripSignals(view->gripper_runtime, candidate.bundle->retained_bundle_id().value());
     for (const auto &[resource, rows] : aliases) {
       static_cast<void>(rows);
       const auto old = existing.find(resource);

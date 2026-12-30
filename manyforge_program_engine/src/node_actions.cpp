@@ -199,7 +199,8 @@ template <class AuthoredPose>
                                                             const std::optional<params::CoordinateEffort> &effort,
                                                             const double completion_timeout_s,
                                                             const double command_duration_s,
-                                                            const bool wait_for_duration) {
+                                                            const bool wait_for_duration,
+                                                            const params::PartHeld *range = nullptr) {
   std::optional<intent::CoordinateEffort> max_effort;
   if (effort.has_value()) {
     if (const auto *angular = std::get_if<params::AngularEffort>(&effort->value))
@@ -207,12 +208,15 @@ template <class AuthoredPose>
     else
       max_effort = intent::LinearEffort{std::get<params::LinearEffort>(effort->value).value_n};
   }
+  std::optional<intent::PartHeldRange> held;
+  if (range)
+    held = intent::PartHeldRange{range->min_position, range->max_position, range->expected_position};
   std::vector<intent::CommandOption> caller_options{{"command_duration_s", std::nullopt, command_duration_s}};
   if (wait_for_duration)
     caller_options.push_back({"wait_for_duration", true, std::nullopt});
   return intent::CapabilityCommandPayload{gripper.command_schema_id,
                                           gripper.command_schema_revision,
-                                          intent::GripperPositionCommandValue{std::move(position), max_effort},
+                                          intent::GripperPositionCommandValue{std::move(position), max_effort, held},
                                           completion_timeout_s,
                                           std::move(caller_options)};
 }
@@ -5189,7 +5193,8 @@ struct ServoViews {
   views.operation.emplace(NodeOperation(
       binding, attempt, request_key, bound, "tool.gripper.command",
       ServoPayload(gripper, position, parameters.max_effort, parameters.completion_timeout_s.value_or(5.0),
-                   parameters.command_duration_s.value_or(0.0), parameters.wait_for_duration.value_or(false))));
+                   parameters.command_duration_s.value_or(0.0), parameters.wait_for_duration.value_or(false),
+                   parameters.part_held ? &*parameters.part_held : nullptr)));
   views.submit = link::SubmitCommandIn{};
   views.submit.attribution = AttributionOf(link::L1Request::target_submit);
   views.submit.operation = &OperationIntentInOf(arena, *views.operation);
@@ -5313,6 +5318,8 @@ class GripperCommandAction final : public ActionBase {
   /// production_ports.py `pneumatic_plan` (PneumaticCloses, PneumaticCommand).
   LeafStep Pneumatic(LeafContext &context, const TargetBinding &bound, const GripperBinding &gripper,
                      const params::GripperCommandPositionParameters &parameters) {
+    if (parameters.part_held)
+      return Fail(Unbound("part_held", ProblemKind::unsupported));
     auto close = PneumaticCloses(gripper, parameters);
     if (auto *failure = std::get_if<NodeFailure>(&close))
       return Fail(std::move(*failure));
@@ -6362,6 +6369,10 @@ class PlanningAction final : public ActionBase {
       return std::move(*failure);
     const intent::CoordinatePosition &resolved = std::get<intent::CoordinatePosition>(position);
     tool_position_ = intent::CoordinatePositionJson(resolved);
+    const params::PartHeld *range = nullptr;
+    if constexpr (kPick<P>) {
+      if (p.tool_part_held) range = &*p.tool_part_held;
+    }
     const auto &arm_target = std::get<TargetBinding>(arm);
     carrier_ = p.carrier_frame_ref.value_or(params::FrameReference{});
     operations_ = {
@@ -6371,7 +6382,7 @@ class PlanningAction final : public ActionBase {
                        std::move(std::get<intent::MotionPayload>(descend_payload))),
         PhaseOperation("tool", KeyPhase::kPickPlaceTool, std::get<TargetBinding>(tool), "tool.gripper.command",
                        ServoPayload(descriptor, resolved, p.tool_max_effort, p.tool_completion_timeout_s.value_or(5.0),
-                                    p.tool_command_duration_s.value_or(0.0), false)),
+                                    p.tool_command_duration_s.value_or(0.0), false, range)),
         PhaseOperation("retreat", KeyPhase::kPickPlaceRetreat, arm_target, "execution.trajectory.execute",
                        std::move(std::get<intent::MotionPayload>(retreat_payload)))};
     if constexpr (kPick<P>)

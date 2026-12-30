@@ -218,6 +218,70 @@ target has its own joint and stock gripper controller. These controllers
 share one controller manager and switch together. The parameterized tool
 described above uses pneumatic wiring.
 
+## PincOpen stall detection
+
+PincOpen uses a 0.5 s stall timeout in both Mock and Isaac. The stock Mock
+controller starts its timer at goal acceptance and resets it on movement.
+Isaac starts only after the drive joint moves toward the target. It counts
+simulation time from fresh, advancing joint samples. The drive joint must stay
+within a total spread of 0.001 rad for the full interval. All six joints must
+be present. Normal completion checks each joint against its target. A retry
+of the same target immediately after a confirmed cancel or stall may start
+stationary if the measured opening has stayed within 0.001 rad of the hold. A missing joint, a repeated timestamp or stale feedback interrupts
+the check. If motion never starts, the overall command timeout still applies.
+
+The timeout is set in the tool's `mock_controllers.yaml` (`stall_timeout`)
+and in the Isaac lane's `gripper_bridges/pincopen.yaml` (`stall_timeout_s`).
+In Isaac, 0 disables stall detection. Other tools keep their controller settings.
+A stall reports the measured position and keeps the original drive target.
+The Program step decides whether that stop is acceptable. Cancellation
+holds the measured opening when available.
+
+## Part held range
+
+For a position gripper, the optional `part_held` step setting uses the joint's
+unit (rad or m). `min_position` and `max_position` are inclusive.
+`expected_position` is the opening for planning the retreat with the part.
+It must lie in the range. The drive target must be outside the range.
+Use `tool_part_held` in the pick
+template to set the plan and the close together.
+
+In Mock the controller moves to `expected_position` instead of the drive
+target. Arrival with measured feedback inside the range gives a simulated
+hold (`mock_part_held_simulated`). This checks withdrawal at the planned
+opening. It does not check whether a part is present or simulate contact.
+Steps without a range keep their commanded position.
+
+In Isaac and Real a range requires the controller to report a stall with a measured position
+inside the range. Reaching the target without contact fails. So do missing
+measurements, a timeout and an abort. A stalled jaw can be jammed against
+another object. Acceptance alone cannot prove which object is held.
+The range replaces the deployment stall window for this step only.
+Without a step range, an existing deployment stall window still checks a
+completed Close as before. With neither setting, an early stall now fails
+even if an external controller reports success under `driver_result`.
+
+### Monitoring the grip
+
+Read the position tool's system input `workpiece_grasped.<command_target_id>`
+in a node or rule. For example, a target named `gripper` exposes
+`workpiece_grasped.gripper`. The signal becomes true after an accepted
+range step with fresh feedback. Passing through the range during a move
+does not confirm a grip.
+
+An arm Stop, pause or Resume preserves a completed grip. Missing feedback
+makes the reading unavailable. When fresh feedback returns, monitoring
+continues. A canceled close cannot establish a grip. Disable, Reset and
+replacement of the gripper owner invalidate the watch without reporting a drop.
+
+The first measured position outside the range clears the signal. Returning
+inside the range cannot restore it. Run a new range step to confirm a new
+grip. If the part is attached, the configured grasp loss response applies.
+The fingers alone cannot locate a dropped part, so their report leaves the
+part attached in the Scene. For manual recovery, open the gripper before
+detaching the part. A deliberate release command ends monitoring of the
+previous grip.
+
 ## Grasp confirmation
 
 By default a successful Close does not confirm that a part is held. The tool

@@ -1122,6 +1122,10 @@ template <class Types, class Values>
     default:
       throw UnknownUnion("position", static_cast<unsigned>(gripper.position_type()), "CoordinatePosition");
   }
+  if (const auto *range = gripper.part_held()) {
+    value.part_held = intent::PartHeldRange{Real(range->min_position()), Real(range->max_position()),
+                                            Real(range->expected_position())};
+  }
   if (gripper.max_effort() != nullptr) {
     switch (gripper.max_effort_type()) {
       case link::CoordinateEffort::angular_newton_meter:

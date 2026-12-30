@@ -174,7 +174,7 @@ ResolveRetainedIoSignalCatalog(
     const core::CellGraphDTO &graph,
     const std::optional<core::RuntimeUnitId> &runtime_unit_id = std::nullopt);
 
-/// System signals (grasp lost as a signal): one compiled input
+/// System signals: a latched loss and a live grasp level
 /// per gripper target, never authored. A gripper target is a command target
 /// with a `tool.gripper.command` control binding; the signal lives on that
 /// target's component (the robot carrying the object).
@@ -186,6 +186,8 @@ inline constexpr std::string_view kCarriedObjectLostSignalPrefix =
 /// check input nodes); component types do not declare it.
 inline constexpr std::string_view kCarriedObjectLostResourceRole =
     "carried_object_lost";
+inline constexpr std::string_view kWorkpieceGraspedResourceRole =
+    "workpiece_grasped";
 /// One in-process source for every system signal of the execution host.
 inline constexpr std::string_view kCarriedObjectLostSourceId =
     "system.carried_object_lost";

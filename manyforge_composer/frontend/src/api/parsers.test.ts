@@ -3320,24 +3320,82 @@ describe('headless projection parsers', () => {
     const lostRuntime = structuredClone(runtimeWire);
     const lostState = ((lostRuntime.sections as Record<string, Record<string, unknown>>)
       .scene_runtime.payload as Record<string, unknown>).state as Record<string, unknown>;
+    // SceneRuntimeStateValue from the projector's pose and finger loss tests.
     const loss = {
-      carried_object_attachment_id: 'attachment.1',
-      code: 'scene.carried_object_lost',
-      command_target_id: 'left_gripper',
-      controllable_component_id: 'robot',
-      event_id: 'scene-runtime-pose-1',
-      full_text: 'isaac_cheese_box moved 52.0 mm / 3.0° from its grasp pose (bound 30.0 mm / 14.9°); it was detached and the motion stopped.',
-      on_grasp_lost: { detach: true, raise_alarm: true, set_key: null, stop_motion: true },
-      scene_resource_id: 'isaac_cheese_box',
+      'carried_object_attachment_id': 'attachment.1',
+      'code': 'scene.carried_object_lost',
+      'command_target_id': 'arm',
+      'controllable_component_id': 'robot',
+      'error': {
+        'code': 'carried_object_lost',
+        'details': {
+          'bound_rotation_rad': 0.26,
+          'bound_translation_m': 0.03,
+          'carried_object_attachment_id': 'attachment.1',
+          'command_target_id': 'arm',
+          'controllable_component_id': 'robot',
+          'detach': true,
+          'rotation_rad': 0,
+          'scene_resource_id': 'box',
+          'stop_motion': true,
+          'translation_m': 0.10000000000000003
+        },
+        'producer': 'component_manager',
+        'reason': 'carried_object_lost'
+      },
+      'event_id': '40000000000000010000000000000002',
+      'on_grasp_lost': {
+        'detach': true,
+        'raise_alarm': true,
+        'set_key': null,
+        'stop_motion': true
+      },
+      'scene_resource_id': 'box',
+      'signal': 'sent'
     };
-    lostState.carried_object_losses = [loss];
+    const openingLoss = {
+      'carried_object_attachment_id': 'attachment.1',
+      'code': 'scene.carried_object_lost',
+      'command_target_id': 'arm',
+      'controllable_component_id': 'robot',
+      'error': {
+        'code': 'carried_object_lost',
+        'details': {
+          'actual_position': 0.18,
+          'carried_object_attachment_id': 'attachment.1',
+          'command_target_id': 'arm',
+          'controllable_component_id': 'robot',
+          'detach': false,
+          'max_position': 0.17,
+          'min_position': 0.11,
+          'scene_resource_id': 'box',
+          'stop_motion': true
+        },
+        'producer': 'component_manager',
+        'reason': 'gripper_left_held_range'
+      },
+      'event_id': '40000000000000010000000000000001',
+      'on_grasp_lost': {
+        'detach': false,
+        'raise_alarm': true,
+        'set_key': null,
+        'stop_motion': true
+      },
+      'scene_resource_id': 'box',
+      'signal': 'sent'
+    };
+    lostState.carried_object_losses = [loss, openingLoss];
     const lost = sceneOwnerFacts(
       parseHeadlessRuntimeSnapshot(lostRuntime),
       parseSourceModelProjection(sourceModel),
       environment,
     );
     expect(lost.available, lost.available ? undefined : lost.reason).toBe(true);
-    if (lost.available) expect(lost.facts.sceneRuntime.state.carried_object_losses).toEqual([loss]);
+    if (lost.available) expect(lost.facts.sceneRuntime.state.carried_object_losses).toEqual([loss, openingLoss]);
+    lostState.carried_object_losses = [{ ...loss, error: 'untyped' }];
+    expect(sceneOwnerFacts(
+      parseHeadlessRuntimeSnapshot(lostRuntime), parseSourceModelProjection(sourceModel), environment,
+    ).available).toBe(false);
     lostState.carried_object_losses = [{ ...loss, code: 'carried_object_lost' }];
     const wrongCode = sceneOwnerFacts(
       parseHeadlessRuntimeSnapshot(lostRuntime),

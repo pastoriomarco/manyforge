@@ -1050,7 +1050,7 @@ std::optional<engine_elements::ServoGraspCheck> ExecutionCommandSurface::EngineH
     if (!decoded.operation || decoded.operation->participants.size() != 1U) return std::nullopt;
     const auto &participant = decoded.operation->participants.front();
     const auto *command = std::get_if<core::CapabilityCommandIntentDTO>(&participant.payload);
-    if (command == nullptr) return std::nullopt;
+    if (command == nullptr || command->command_value.part_held) return std::nullopt;
     const auto &component = participant.target.component_id.value();
     const auto &target = participant.target.command_target_id.value();
     const auto policy = GripperDescriptor(component, target);

@@ -37,7 +37,7 @@ BUILTIN_CATALOG_ID = "manyforge_builtin"
 # The one engine key of `runners` (catalog v4; `py_trees` in v3, OD-412).
 RUNNER_ENGINE_ID = "program_engine"
 EXPECTED_BUILTIN_CATALOG_DIGEST = (
-    "sha256:faf12b8c5e46337e2622e11427e960c00c360f19eb7b41f1bdecd68013a8e506"
+    "sha256:b42c4bc3d1ebcdbf135622b90ab6d5b357d8b57fecb61574ee8f448d4d56e1fa"
 )
 SEMVER_RE = re.compile(r"^\d+\.\d+\.\d+$")
 _PROGRAM_PROFILE_RE = re.compile(r"^manyforge-cell-v(\d+)$")

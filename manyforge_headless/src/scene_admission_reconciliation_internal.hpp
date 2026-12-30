@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <atomic>
 #include <memory>
+#include <optional>
 #include <utility>
 #include <variant>
 #include <vector>
@@ -79,6 +80,19 @@ ReadSceneOwnerView(const SceneOwner &owner) {
     throw scene::LogicalSceneOwnerConflictError(
         "live logical-scene snapshot is unavailable");
   return {*read.access.active_projection, read.snapshot->shared()};
+}
+
+// A pending Apply defers the Scene lane's work until PublishLogicalScene
+// wakes it. Keep all other failures visible to the lane.
+template <class SceneOwner>
+auto LiveSceneOwnerView(const SceneOwner &owner)
+    -> std::optional<decltype(ReadSceneOwnerView(owner))> {
+  try {
+    return ReadSceneOwnerView(owner);
+  } catch (const core::TypedError &error) {
+    if (error.code() != kActiveProjectionPendingCode) throw;
+    return std::nullopt;
+  }
 }
 
 // A `scene_owner_read` naming `scene_resource_ids` (sorted, unique): the

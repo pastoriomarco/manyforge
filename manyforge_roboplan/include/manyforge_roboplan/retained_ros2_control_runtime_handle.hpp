@@ -27,6 +27,7 @@
 #include <manyforge_core/types/component_state.hpp>
 #include <manyforge_core/types/tcp_entry.hpp>
 #include <manyforge_core/types/tool_context.hpp>
+#include <manyforge_core/types/tolerances.hpp>
 #include <manyforge_core/types/logical_scene_snapshot.hpp>
 #include <manyforge_roboplan/active_tcp.hpp>
 #include <manyforge_roboplan/controller_launch_artifacts.hpp>
@@ -211,6 +212,14 @@ public:
   /// The route owner calls this only after positive exact readback and its
   /// coherent no-throw association commit. No sample is copied or minted.
   void EnablePublication() noexcept;
+  struct Opening {
+    std::optional<double> position;
+    std::optional<std::chrono::nanoseconds> until_expiry;
+    std::optional<double> first_outside;
+    core::TimePoint received{};
+  };
+  /// Only the reconciliation lane, on a dedicated scalar gripper source.
+  [[nodiscard]] Opening ReadOpening(std::uint64_t generation) const;
   /// First publication sequence eligible after the last owner rebuild for
   /// this exact reader, if that source participated in such a rebuild.
   [[nodiscard]] std::optional<std::uint64_t> OwnerRebuildNextSequence(std::size_t reader_index) const;

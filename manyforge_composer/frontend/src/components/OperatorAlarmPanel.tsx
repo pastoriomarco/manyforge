@@ -47,10 +47,11 @@ export function operatorAlarmCause(
   if (alarm.definitionId === PROGRAM_RUNNER_LOSS) {
     return programRunnerFaultCause(alarm.details) ?? alarm.message;
   }
-  const failure = alarm.details.failure;
+  const field = alarm.definitionId === 'scene.carried_object_lost' ? 'error' : 'failure';
+  const failure = alarm.details[field];
   if (failure !== null && typeof failure === 'object' && !Array.isArray(failure)
     && 'producer' in failure) {
-    return typedErrorText(parseTypedError(failure, 'alarm.details.failure'), bodyLabel);
+    return typedErrorText(parseTypedError(failure, `alarm.details.${field}`), bodyLabel);
   }
   const message = failure !== null && typeof failure === 'object' && !Array.isArray(failure)
     ? (failure as Record<string, unknown>).message

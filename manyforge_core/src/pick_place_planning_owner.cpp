@@ -201,6 +201,8 @@ template <typename T>
   };
   const auto selects_object = [&](const std::vector<CollisionRuleSelectionDTO>& side) {
     return std::any_of(side.begin(), side.end(), [&](const CollisionRuleSelectionDTO& selection) {
+      // The selected part is a detached Scene object during descent.
+      if (std::holds_alternative<CollisionRuleSceneObjectsSelection>(selection)) return true;
       const auto* object = std::get_if<CollisionRuleSceneObjectSelection>(&selection);
       return object != nullptr && object->scene_resource_id == selected_object_id;
     });
@@ -516,7 +518,8 @@ Result<PickPlacePlanningResultDTO> AddressedPickPlacePlanningOwner::PlanPick(
   }
   auto prepared = session.value()->prepare_motion(intent.approach_operation);
   auto arm = session.value()->resolve_binding(intent.approach_operation);
-  auto carrier = session.value()->resolve_binding(intent.tool_operation);
+  bool pneumatic = false;
+  auto carrier = session.value()->resolve_binding(intent.tool_operation, &pneumatic);
   if (!prepared.ok()) {
     return Result<PickPlacePlanningResultDTO>::Err(prepared.error());
   }
@@ -627,6 +630,18 @@ Result<PickPlacePlanningResultDTO> AddressedPickPlacePlanningOwner::PlanPick(
   auto attach = attach_request(
       intent, planning_projection, carrier.value(), std::move(roles.value()),
       carrier_frame.value().component_attachment_revisions);
+  std::optional<PreviewToolPosition> opening;
+  const auto& tool = std::get<CapabilityCommandIntentDTO>(
+      intent.tool_operation.participants.front().payload).command_value;
+  if (tool.part_held) {
+    const auto& resources = carrier.value().resources;
+    if (pneumatic || resources.size() != 1U || !resources.front().source_joint_name ||
+        coordinate_kind(tool.position) != resources.front().coordinate_kind)
+      return planning_error<PickPlacePlanningResultDTO>(
+          ErrorReason::gripper_command_coordinate_kind_mismatch);
+    opening = PreviewToolPosition{carrier.value().controllable_component_id,
+                                  resources.front().compiled_resource_name, tool.part_held->expected_position};
+  }
   AddressedPickCandidatePlanner planner(*session.value(), scene_candidates_, projection_);
   const auto scene = predecessor.value().logical_scene;
   const auto candidate_count = grid.value().size();
@@ -635,7 +650,7 @@ Result<PickPlacePlanningResultDTO> AddressedPickPlacePlanningOwner::PlanPick(
           std::move(grid.value()), intent.approach_operation, intent.descend_operation,
           intent.retreat_operation, std::move(state.value()), std::move(predecessor.value()),
           ResolvedSceneCandidatePreviewRequestDTO{std::move(attach), std::nullopt},
-          carrier_selector, "pick-place:" + intent.sequence_id + ":candidate"},
+          carrier_selector, "pick-place:" + intent.sequence_id + ":candidate", opening},
       stop_token);
   if (!outcome.ok()) {
     return Result<PickPlacePlanningResultDTO>::Err(outcome.error());

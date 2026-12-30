@@ -948,11 +948,18 @@ template <typename Motion>
 }
 
 [[nodiscard]] CanonicalValue CapabilityPayloadValue(const CapabilityCommandIntentDTO& command) {
-  CanonicalValue command_value(CanonicalValue::Object{
+  CanonicalValue::Object fields{
       {"kind", CanonicalValue("gripper_position")},
       {"max_effort", CoordinateEffortValue(command.command_value.max_effort)},
       {"position", CoordinatePositionValue(command.command_value.position)},
-  });
+  };
+  if (const auto& range = command.command_value.part_held) {
+    fields.emplace_back("part_held", CanonicalValue(CanonicalValue::Object{
+        {"min_position", CanonicalValue(range->min_position)},
+        {"max_position", CanonicalValue(range->max_position)},
+        {"expected_position", CanonicalValue(range->expected_position)}}));
+  }
+  CanonicalValue command_value(std::move(fields));
   CanonicalValue::Array options;
   options.reserve(command.caller_options.size());
   for (const auto& option : command.caller_options) {

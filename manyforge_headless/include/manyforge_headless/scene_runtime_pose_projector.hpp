@@ -19,6 +19,8 @@
 #include <variant>
 #include <vector>
 
+namespace manyforge::link { struct ErrorDetailsScenePoseT; }
+
 namespace manyforge::headless {
 
 /// Exact existing provider origin shared by projection and pose-source admission.
@@ -175,6 +177,13 @@ public:
         std::string_view apply_policy = {},
         SceneRuntimePoseDeadband deadband = {});
 
+  /// Called on the Scene lane for the first departure of an attached grip.
+  /// No observed object pose exists, so never detach or change pose tracking.
+  [[nodiscard]] manyforge::core::Result<SceneRuntimePoseApplicationResult>
+  GripperOpeningLost(const manyforge::core::CarriedObjectAttachmentDTO &attachment,
+                     const manyforge::core::ProjectionRevisionDTO &projection,
+                     std::uint64_t command, double opening, double minimum, double maximum);
+
   [[nodiscard]] std::optional<SceneRuntimeCarriedObjectLoss>
   TakeLastCarriedObjectLoss() {
     auto out = std::move(last_carried_object_loss_);
@@ -195,6 +204,14 @@ private:
                     const manyforge::core::Pose3DTO &observed_in_cell,
                     std::optional<SceneRuntimePoseMeasurement> pose_measurement);
 
+  [[nodiscard]] manyforge::core::Result<SceneRuntimePoseApplicationResult>
+  RespondToLoss(const manyforge::core::CarriedObjectAttachmentDTO &attachment,
+                const manyforge::core::ProjectionRevisionDTO &projection,
+                manyforge::core::RequestKey request_key,
+                const manyforge::core::Pose3DTO *observed_in_cell,
+                manyforge::link::ErrorDetailsScenePoseT details,
+                std::uint64_t opening_command = 0);
+
   struct GraspMeasurement final {
     manyforge::core::Pose3DTO baseline_offset;
     SceneRuntimePoseDistance drift;
@@ -210,7 +227,9 @@ private:
 
   struct GraspBaseline final {
     manyforge::core::CarriedObjectAttachmentId carried_object_attachment_id;
-    manyforge::core::Pose3DTO measured_in_carrier;
+    // Finger feedback can arrive before the first paired pose.
+    std::optional<manyforge::core::Pose3DTO> measured_in_carrier;
+    std::uint64_t lost_command{};
     /// Lost but kept attached (`detach` false): never fires again.
     bool lost{};
   };

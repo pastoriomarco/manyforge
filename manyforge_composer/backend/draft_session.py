@@ -2199,6 +2199,7 @@ class ComposerDraftSession:
         if macro_id == "pick_subtree":
             operation = "pick"
             specific = {"touch_bodies"}
+            optional.add("tool_part_held")
         elif macro_id == "place_subtree":
             operation = "place"
             specific = {"place_pose", "approach_offset_m"}
@@ -2334,6 +2335,8 @@ class ComposerDraftSession:
             template_parameters["planner"] = deepcopy(arguments["planner"])
         if "collision_rules" in arguments:
             template_parameters["collision_rules"] = deepcopy(arguments["collision_rules"])
+        if operation == "pick" and "tool_part_held" in arguments:
+            template_parameters["tool_part_held"] = deepcopy(arguments["tool_part_held"])
         if operation == "place":
             template_parameters["place_pose"] = deepcopy(arguments["place_pose"])
             template_parameters["approach_offset_m"] = deepcopy(

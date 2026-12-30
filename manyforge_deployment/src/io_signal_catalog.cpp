@@ -1,3 +1,5 @@
+#include "ros2_control_execution_runtime_unit_internal.hpp"
+#include <manyforge_deployment/ros2_control_execution_runtime_contract.hpp>
 #include <manyforge_deployment/io_signal_catalog.hpp>
 #include <manyforge_deployment/perception_component.hpp>
 
@@ -658,6 +660,21 @@ ResolveCompiledIoSignalCatalog(const core::CellGraphDTO &graph) {
   if (!authored.ok())
     return authored;
   auto result = std::move(authored.value());
+  std::set<std::pair<core::ControllableComponentId, core::CommandTargetId>> position_targets;
+  try {
+    for (const auto &unit : graph.runtime_units) {
+      if (unit.runtime_profile_id.value() != ros2_control_execution_runtime_contract::kRuntimeProfileId)
+        continue;
+      const auto rows = unit.configuration.find("gripper_target_configurations");
+      if (rows == unit.configuration.end()) continue;
+      for (const auto &row : detail::decode_ros2_control_execution_gripper_target_configurations(
+               value<Array>(rows->second)))
+        if (row.actuation_kind == "position_commanded")
+          position_targets.emplace(row.controllable_component_id, row.command_target_id);
+    }
+  } catch (const core::TypedError &error) {
+    return Reply::Err(error.error());
+  }
   // Only authored rows can collide with a system row; the generated rows
   // share the reserved source by design.
   const auto authored_count = static_cast<std::ptrdiff_t>(result.size());
@@ -669,37 +686,41 @@ ResolveCompiledIoSignalCatalog(const core::CellGraphDTO &graph) {
                           binding.command_target_id)
              .second)
       continue;
-    core::IoSignalDescriptorDTO descriptor{
-        {binding.controllable_component_id,
-         CarriedObjectLostSignalName(binding.command_target_id.value())},
-        core::InterruptSourceId(std::string(kCarriedObjectLostSourceId)),
-        core::IoSignalValueType::kBoolean,
-        core::IoSignalDirection::kInput,
-        core::IoSignalUpdateMode::kChangeOnly,
-        core::IoTransitionCapability::kSampledOnly,
-        {core::IoFreshnessMode::kProviderValidity, {}},
-        {}};
-    descriptor.liveness = core::IoSignalLivenessMode::kInProcess;
-    const bool conflict = std::any_of(
-        result.begin(), result.begin() + authored_count, [&](const auto &row) {
-          return row.descriptor.signal_id == descriptor.signal_id ||
-                 row.descriptor.source_id == descriptor.source_id ||
-                 (row.descriptor.signal_id.controllable_component_id ==
-                      binding.controllable_component_id &&
-                  row.command_target_id == binding.command_target_id &&
-                  row.resource_role_id.value() ==
-                      kCarriedObjectLostResourceRole);
-        });
-    if (conflict || !core::ComputeIoSignalDescriptorDigest(descriptor).ok())
-      return Reply::Err(core::MakeError("invalid_request",
-                                        core::ErrorReason::io_system_signal_conflict));
-    result.push_back(
-        {binding.provider_runtime_unit_id, binding.command_target_id,
-         core::ResourceRoleId(std::string(kCarriedObjectLostResourceRole)),
-         std::move(descriptor),
-         IoSignalProviderConfiguration{
-             std::string(kSystemCarriedObjectProfile), {}, {}, {},
-             kCarriedObjectLostIngressDepth}});
+    for (const auto role : {kCarriedObjectLostResourceRole, kWorkpieceGraspedResourceRole}) {
+      if (role == kWorkpieceGraspedResourceRole &&
+          !position_targets.contains({binding.controllable_component_id, binding.command_target_id}))
+        continue;
+      core::IoSignalDescriptorDTO descriptor{
+          {binding.controllable_component_id,
+           std::string(role) + "." + binding.command_target_id.value()},
+          core::InterruptSourceId(std::string(kCarriedObjectLostSourceId)),
+          core::IoSignalValueType::kBoolean,
+          core::IoSignalDirection::kInput,
+          core::IoSignalUpdateMode::kChangeOnly,
+          core::IoTransitionCapability::kSampledOnly,
+          {core::IoFreshnessMode::kProviderValidity, {}},
+          {}};
+      descriptor.liveness = core::IoSignalLivenessMode::kInProcess;
+      const bool conflict = std::any_of(
+          result.begin(), result.begin() + authored_count, [&](const auto &row) {
+            return row.descriptor.signal_id == descriptor.signal_id ||
+                   row.descriptor.source_id == descriptor.source_id ||
+                   (row.descriptor.signal_id.controllable_component_id ==
+                        binding.controllable_component_id &&
+                    row.command_target_id == binding.command_target_id &&
+                    row.resource_role_id.value() == role);
+          });
+      if (conflict || !core::ComputeIoSignalDescriptorDigest(descriptor).ok())
+        return Reply::Err(core::MakeError("invalid_request",
+                                          core::ErrorReason::io_system_signal_conflict));
+      result.push_back(
+          {binding.provider_runtime_unit_id, binding.command_target_id,
+           core::ResourceRoleId(std::string(role)),
+           std::move(descriptor),
+           IoSignalProviderConfiguration{
+               std::string(kSystemCarriedObjectProfile), {}, {}, {},
+               kCarriedObjectLostIngressDepth}});
+    }
   }
   std::sort(result.begin(), result.end(), [](const auto &a, const auto &b) {
     return std::tie(a.descriptor.signal_id.controllable_component_id,

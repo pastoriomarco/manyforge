@@ -632,6 +632,7 @@ GRIPPER_GOAL_DISPATCH_FAILED: Final = "gripper_goal_dispatch_failed"
 GRIPPER_GOAL_REJECTED: Final = "gripper_goal_rejected"
 GRIPPER_INVALID_COMMAND: Final = "gripper_invalid_command"
 GRIPPER_NOT_CONFIGURED: Final = "gripper_not_configured"
+GRIPPER_PART_NOT_HELD: Final = "gripper_part_not_held"
 GRIPPER_PROJECTION_FAILED: Final = "gripper_projection_failed"
 GRIPPER_REQUEST_ACK_TIMEOUT: Final = "gripper_request_ack_timeout"
 GRIPPER_REQUEST_FAILED: Final = "gripper_request_failed"
@@ -3256,6 +3257,7 @@ ERROR_TEXT: Final[Mapping[str, tuple[str, str]]] = MappingProxyType({
     "gripper_observer_activation_failed": ("Gripper connection not started", "The gripper's ROS connection could not be started while the robot connection was rebuilt, so the component is not ready. Recover the component; if it persists, collect the logs and report it."),
     "gripper_output_mode_invalid": ("Gripper output mode invalid", "No output is only supported for a strict pneumatic gripper target, so the command was refused. Choose a valid output mode for this gripper."),
     "gripper_owner_lost_outcome_unknown": ("Gripper outcome unknown", "The gripper's owner was lost and the result of the command is unknown. Check the gripper and the robot by hand before continuing."),
+    "gripper_part_not_held": ("Gripper opening outside command requirements", "The gripper did not reach the requested position or confirm contact in the required opening range."),
     "gripper_preset_invalid": ("Gripper configuration invalid", "The configuration of the gripper target could not be used, for example its Deployment differs or its limits, units or durations are invalid. Check the gripper in the Deployment and Apply again."),
     "gripper_projection_failed": ("Gripper scene projection failed", "The gripper's final position could not be shown in the Scene, so the gripper command failed. Reset the gripper before retrying."),
     "gripper_request_ack_timeout": ("Gripper request not acknowledged", "The gripper controller did not acknowledge the gripper request in time, so the gripper command was aborted."),
@@ -7151,7 +7153,7 @@ REASONS: Final[Mapping[str, frozenset[str]]] = MappingProxyType({
     "bb_source_not_ready": frozenset({"program_bb_cycle_not_observed", "program_bb_cycle_status_closed", "program_bb_named_apply_pending"}),
     "blackboard_write_failed": frozenset({"group_state_invalid", "interrupt_state_invalid", "key_computed", "key_not_persistent", "key_not_writable", "key_undeclared", "not_node_outcome", "reset_key_missing", "value_refused", "write_incomplete"}),
     "cache_miss": frozenset({"subordinate_terminal_error"}),
-    "carried_object_lost": frozenset({"carried_object_lost"}),
+    "carried_object_lost": frozenset({"carried_object_lost", "gripper_left_held_range"}),
     "cartesian_incomplete": frozenset({"cartesian_ik_failure", "cartesian_path_incomplete", "cartesian_path_parameter_invalid", "cartesian_path_tolerance_exceeded", "cartesian_resource_budget_exceeded", "cartesian_tracking_stalled", "cartesian_trajectory_interpolant_invalid", "cartesian_trajectory_interpolant_joint_mapping_invalid", "cartesian_waypoint_correspondence_invalid", "subordinate_terminal_error"}),
     "cell_latched": frozenset({"cell_latched"}),
     "collision_detected": frozenset({"subordinate_terminal_error"}),
@@ -7216,6 +7218,7 @@ REASONS: Final[Mapping[str, frozenset[str]]] = MappingProxyType({
     "gripper_command_not_authorized": frozenset({"gripper_lifecycle_authority_changed"}),
     "gripper_feedback_unavailable": frozenset({"feedback_owner_missing"}),
     "gripper_goal_dispatch_failed": frozenset({"owner_closing", "unknown_non_std_exception"}),
+    "gripper_part_not_held": frozenset({"gripper_no_contact", "gripper_opening_above_range", "gripper_opening_below_range", "gripper_stopped_short"}),
     "gripper_projection_failed": frozenset({"scene_projection_command_publish_failed", "scene_projection_publish_timeout", "scene_projection_queue_timeout"}),
     "gripper_request_failed": frozenset({"gripper_lifecycle_unscheduled"}),
     "gripper_result_failed": frozenset({"gripper_goal_not_reached", "gripper_result_code_unknown", "pneumatic_output_delivery_unconfirmed"}),

@@ -13,6 +13,7 @@
     completion_tolerance_rad: 0.012
     completion_settle_time_s: 0.1
     completion_min_samples: 3
+    stall_timeout_s: 0.5
     goal_timeout_s: 20.0
     publish_period_s: 0.05
     hold_last_target: true

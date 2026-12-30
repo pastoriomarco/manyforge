@@ -277,6 +277,7 @@ table HistJournalCapabilityPayloadCommandValue {
   max_effort:HistJournalCapabilityPayloadCommandValueMaxEffort (nullable);
   /// SOJ:725-736
   position:HistJournalCapabilityPayloadCommandValuePosition (required);
+  part_held:PartHeldRange (omittable);
 }
 
 /// journal_capability_payload.

@@ -639,6 +639,7 @@ HTTP_STATUS: Final[Mapping[str, int]] = MappingProxyType({
     "gripper_goal_rejected": 400,
     "gripper_invalid_command": 500,
     "gripper_not_configured": 500,
+    "gripper_part_not_held": 500,
     "gripper_projection_failed": 500,
     "gripper_request_ack_timeout": 500,
     "gripper_request_failed": 500,

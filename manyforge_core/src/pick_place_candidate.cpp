@@ -915,6 +915,7 @@ Result<PickCandidateSearchOutcomeDTO> AddressedPickCandidatePlanner::Search(
     }
     report.stages.push_back({PickCandidateStageDTO::kCandidateAttach, true, std::nullopt, 0.0, 0U});
 
+    candidate_projection.value().preview_tool_position = request.preview_tool_position;
     auto retreat_operation = request.retreat_operation;
     set_absolute_path(retreat_operation, candidate.retreat_path);
     retreat_operation.expected_scene_revision =

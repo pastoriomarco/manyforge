@@ -43,7 +43,7 @@ _COMMON_OPTIONAL = frozenset(
 _SPECIFIC = {
     "pick": (
         frozenset(),
-        frozenset({"synthesis", "no_feasible_plan_policy"}),
+        frozenset({"synthesis", "no_feasible_plan_policy", "tool_part_held"}),
     ),
     "place": (
         frozenset({"place_pose"}),
@@ -182,7 +182,7 @@ def build_pick_place_subtree(
     plan_sources: dict[str, dict[str, Any]] = {}
     planning_inputs = ["selected_object_id", "tool_position"]
     planning_inputs.extend(
-        ("synthesis", "no_feasible_plan_policy")
+        ("synthesis", "no_feasible_plan_policy", "tool_part_held")
         if kind == "pick"
         else ("place_pose", "approach_offset_m")
     )
@@ -230,6 +230,7 @@ def build_pick_place_subtree(
     }
     for source_name, destination in (
         ("tool_max_effort", "max_effort"),
+        ("tool_part_held", "part_held"),
         ("tool_command_duration_s", "command_duration_s"),
         ("tool_wait_for_duration", "wait_for_duration"),
         ("tool_completion_timeout_s", "completion_timeout_s"),

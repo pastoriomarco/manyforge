@@ -221,6 +221,8 @@ class FakeMotionPreview final : public IAddressedMotionPreviewSession {
         for (const auto& selection : *authored) {
           if (const auto* object = std::get_if<CollisionRuleSceneObjectSelection>(&selection)) {
             selections->push_back(*object);
+          } else if (std::holds_alternative<CollisionRuleSceneObjectsSelection>(selection)) {
+            selections->emplace_back(CollisionRuleSceneObjectsSelection{});
           } else {
             selections->push_back(
                 CollisionRuleResolvedBodiesSelection{{CollisionBodyId("body:tool")}});
@@ -1831,6 +1833,56 @@ TEST(AddressedPickPlacePlanningOwner, NamesAnUnresolvedCarrierFrameWithTheToolTa
             CartesianPathDTO{.waypoints = {Pose3DTO{{0.0, 0.0, 0.2}, {}}, Pose3DTO{{0.0, 0.0, 0.3}, {}}}})});
     ASSERT_FALSE(place.ok());
     expect_carrier_named(place.error(), ErrorReason::place_carrier_frame_unresolved);
+  }
+}
+
+TEST(AddressedPickPlacePlanningOwner, HeldRetreatUsesOnlyTheTcpPadsNamedBySceneContact) {
+  for (const bool contact : {false, true}) {
+    SCOPED_TRACE(contact);
+    auto predecessor = predecessor_projection();
+    FakeMotionPreviewOwner motion;
+    motion.motion_binding = arm_runtime_binding();
+    auto& arm = *motion.motion_binding;
+    arm.motion_endpoint->contact_body_bindings = arm.collision_rule_bodies;
+    const CollisionBodyRoleId pad("collision-body-role:tool");
+    arm.motion_endpoint->contact_body_role_ids = {pad};
+    motion.carrier_binding = carrier_runtime_binding();
+    auto& carrier = *motion.carrier_binding;
+    carrier.resources = {
+        {ResourceRoleId("drive"), ResourceId("drive"), "drive", "tool_drive", CoordinateKind::kLinear}};
+    // The carrier also owns a rigid jaw. The TCP does not name it.
+    auto jaw = carrier.collision_body_bindings.front();
+    jaw.reference.collision_body_id = CollisionBodyRoleId("collision-body-role:jaw");
+    carrier.collision_body_bindings.insert(carrier.collision_body_bindings.begin(), jaw);
+    auto close = tool_operation("held.tool", 0.0);
+    std::get<CapabilityCommandIntentDTO>(close.participants.front().payload)
+        .command_value.part_held = PartHeldRangeDTO{0.011, 0.017, 0.012};
+    std::vector<CollisionRuleDTO> rules;
+    if (contact) {
+      rules = pick_contact_rules(CollisionRuleActiveTcpContactBodiesSelection{});
+      rules.front().b = {CollisionRuleSceneObjectsSelection{}};
+    }
+    FakeSceneCandidatePreview scene(predecessor);
+    FakeSceneCandidateProjection projection(predecessor);
+    AddressedPickPlacePlanningOwner owner(motion, scene, scene, projection);
+    const auto result = owner.PlanPick(PickSequencePlanningIntentDTO{
+        "held", SceneResourceId("workpiece"), RuntimeObjectId(""),
+        ProgramFrameReferenceDTO{ControllableComponentId("component:test"),
+                                 FrameRoleId("frame-role:tcp")},
+        PickCandidateSynthesisIntentDTO{},
+        motion_operation("held.approach", "approach", PoseGoalDTO{Pose3DTO{}}),
+        motion_operation("held.descend", "descend", CartesianPathDTO{}, std::move(rules)),
+        std::move(close), motion_operation("held.retreat", "retreat", CartesianPathDTO{})});
+    ASSERT_TRUE(result.ok()) << result.error().code;
+    ASSERT_TRUE(scene.last_request);
+    const auto& attach = std::get<AttachCarriedObjectRequestDTO>(scene.last_request->request.operation);
+    EXPECT_EQ(attach.scene_resource_id, SceneResourceId("workpiece"));
+    std::vector<CollisionBodyRoleId> allowed;
+    if (contact) allowed.push_back(pad);
+    EXPECT_EQ(attach.touch_body_roles, allowed);
+    ASSERT_EQ(motion.openings.size(), 3U);
+    ASSERT_TRUE(motion.openings.back());
+    EXPECT_DOUBLE_EQ(motion.openings.back()->position_si, 0.012);
   }
 }
 

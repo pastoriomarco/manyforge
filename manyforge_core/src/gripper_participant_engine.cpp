@@ -59,7 +59,7 @@ namespace {
          request.joint_name == resource.compiled_resource_name &&
          request.target_position == target && request.duration_s == duration &&
          request.wait_for_duration == wait_for_duration &&
-         request.max_effort == effort && request.commanded_state == "position" &&
+         request.part_held == value.part_held && request.max_effort == effort && request.commanded_state == "position" &&
          request.actuation_kind == (kind == CoordinateKind::kAngular ? "angular" : "linear") &&
          request.state_authority == binding.control_path->state_authority_id.value() &&
          request.completion_policy == (actuation == GripperActuationKind::kPneumatic

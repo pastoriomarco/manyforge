@@ -2,8 +2,28 @@
 api_version: manyforge.node_catalog.v4
 content_version: 5.3.0
 catalog_id: manyforge_builtin
-catalog_digest: sha256:faf12b8c5e46337e2622e11427e960c00c360f19eb7b41f1bdecd68013a8e506
+catalog_digest: sha256:b42c4bc3d1ebcdbf135622b90ab6d5b357d8b57fecb61574ee8f448d4d56e1fa
 schema_types:
+  part_held:
+    type: object
+    description: Joint positions at which the gripper holds the part. The command
+      target must be outside this range. A measured stall in the range confirms a
+      grip. Mock simulates the grip at the expected position.
+    additional_properties: false
+    required:
+    - min_position
+    - max_position
+    - expected_position
+    properties:
+      min_position:
+        type: float
+        description: Lowest accepted joint position, in the commanded unit.
+      max_position:
+        type: float
+        description: Highest accepted joint position, in the commanded unit.
+      expected_position:
+        type: float
+        description: Position to use for planning with the part held.
   tcp_selector:
     type: object
     description: 'Selects the TCP a motion uses: the active TCP held on the blackboard,
@@ -4695,6 +4715,11 @@ entries:
       type: float
       constraints:
         min_exclusive: 0.0
+  - id: part_held
+    required: false
+    description: Accept a measured stop in this opening range instead of reaching
+      the target. Use radians or meters to match the joint.
+    schema_ref: '#/schema_types/part_held'
   required_capabilities:
   - capability_id: tool.gripper.command
     scope: target_binding
@@ -5973,6 +5998,11 @@ entries:
       values:
       - pause_for_operator
       - condition_failure
+  - id: tool_part_held
+    required: false
+    description: Accept a measured stop in this opening range instead of reaching
+      the target. Use radians or meters to match the joint.
+    schema_ref: '#/schema_types/part_held'
   required_capabilities:
   - capability_id: planning.motion.pose_goal
     scope: target_binding

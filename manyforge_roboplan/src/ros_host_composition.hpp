@@ -516,6 +516,7 @@ struct ExecutionCompositionAccess final {
   // stable Kernel and kept across Apply. The urgent links and the host tick read
   // it without the composition lock.
   std::shared_ptr<HostComponentRuntime> component_runtime{};
+  std::atomic<std::weak_ptr<HostIoSignalRuntime>> applied_grip_signals{};
   // The I/O devices whose engine-link line counts as stalled (O10): set by
   // the command surface's router, read by the component runtime's
   // shared-transport fault hook without a lock.

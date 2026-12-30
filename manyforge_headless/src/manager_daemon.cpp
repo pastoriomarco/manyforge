@@ -101,6 +101,7 @@
 #include <cctype>
 #include <cerrno>
 #include <chrono>
+#include <cmath>
 #include <condition_variable>
 #include <deque>
 #include <cstdint>
@@ -4630,6 +4631,7 @@ public:
           state = message.message_as_state()->state();
         else
           continue;
+        UpdateLostGrips(*state);
         const auto health = state->staging_projection()->health_revision();
         if (revision.has_value() && health > *revision) RequestApplyProgress();
         revision = health;
@@ -4901,6 +4903,7 @@ public:
         //    carried-object-lost Stops whose reply came.
         SettlePendingReplies(scene_pending_replies_, descriptors.data() + first_pending);
         SettleCarrierStops(descriptors.data() + first_stop);
+        CheckLostGrips();
         // 1. L2's scene element: every request the link thread handed over,
         //    in arrival order (the revision precedes each answer).
         PushSceneRevisionFact();
@@ -8801,6 +8804,13 @@ private:
             &transaction.operation)) {
       ClearCarriedObjectLost(attach->controllable_component_id,
                              attach->command_target_id);
+      // A departure can precede this commit by one host publication.
+      {
+        std::lock_guard lock(grip_mutex_);
+        if (lost_grips_.empty()) return;
+        check_grips_ = true;
+      }
+      WakeSceneLane();
     } else if (detached) {
       ClearCarriedObjectLost(detached->first, detached->second);
     }
@@ -8849,7 +8859,8 @@ private:
       if (!catalog.ok())
         return;
       for (const auto &row : catalog.value())
-        if (row.provider.profile == deployment::kSystemCarriedObjectProfile)
+        if (row.provider.profile == deployment::kSystemCarriedObjectProfile &&
+            row.resource_role_id.value() == deployment::kCarriedObjectLostResourceRole)
           ClearCarriedObjectLost(row.descriptor.signal_id.controllable_component_id,
                                  row.command_target_id);
     } catch (...) {
@@ -10072,6 +10083,78 @@ private:
   // link held, a carried-object-lost Stop sent. Created in Run before the
   // lanes start.
   FileDescriptor scene_lane_wake_fd_;
+
+  struct LostGrip {
+    std::string bundle, component, target;
+    std::uint64_t command;
+    double opening, minimum, maximum;
+    bool operator==(const LostGrip &) const = default;
+  };
+  std::mutex grip_mutex_;
+  std::vector<LostGrip> lost_grips_;
+  bool check_grips_{};
+  // Scene lane only. Keep at most one entry per matching current attachment.
+  using ReportedGrip = std::tuple<std::string, std::string, std::uint64_t>;
+  std::set<ReportedGrip> reported_grips_;
+
+  void UpdateLostGrips(const link::ExecutionEventState &state) {
+    std::vector<LostGrip> next;
+    if (const auto *rows = state.lost_grips()) {
+      for (const auto *row : *rows) {
+        Require(row->command_id() && std::isfinite(row->opening()) &&
+                    std::isfinite(row->minimum()) && std::isfinite(row->maximum()) &&
+                    row->minimum() < row->maximum() &&
+                    (row->opening() < row->minimum() || row->opening() > row->maximum()),
+                "lost_grips", core::ProblemKind::invalid_value);
+        next.push_back({row->retained_bundle_id()->str(), row->component()->str(),
+                        row->target()->str(), row->command_id(), row->opening(),
+                        row->minimum(), row->maximum()});
+      }
+    }
+    {
+      std::lock_guard lock(grip_mutex_);
+      if (next == lost_grips_) return;
+      lost_grips_.swap(next);
+      check_grips_ = true;
+    }
+    WakeSceneLane();
+  }
+
+  void CheckLostGrips() {
+    std::vector<LostGrip> current;
+    {
+      std::lock_guard lock(grip_mutex_);
+      if (!check_grips_) return;
+      check_grips_ = false;
+      current = lost_grips_;
+    }
+    if (current.empty()) {
+      reported_grips_.clear();
+      return;
+    }
+    const auto view = detail::LiveSceneOwnerView(scene_owner_);
+    if (!view) {
+      std::lock_guard lock(grip_mutex_);
+      check_grips_ = true;
+      return;
+    }
+    const auto &[projection, scene] = *view;
+    std::set<ReportedGrip> reported;
+    for (const auto &row : current) {
+      if (row.bundle != projection.retained_bundle_id.value()) continue;
+      for (const auto &attachment : scene->carried_object_attachments) {
+        if (attachment.controllable_component_id.value() != row.component ||
+            attachment.command_target_id.value() != row.target) continue;
+        const auto [key, inserted] = reported.emplace(
+            row.bundle, attachment.carried_object_attachment_id.value(), row.command);
+        if (!inserted || reported_grips_.contains(*key)) continue;
+        auto result = scene_runtime_pose_projector_.GripperOpeningLost(
+            attachment, projection, row.command, row.opening, row.minimum, row.maximum);
+        RecordCarriedObjectLoss(result, attachment.scene_resource_id.value());
+      }
+    }
+    reported_grips_.swap(reported);
+  }
   // The command lane's wake (WakeCommandLane): a one-shot request handed
   // over, a run-start answer handed back.
   FileDescriptor command_lane_wake_fd_;

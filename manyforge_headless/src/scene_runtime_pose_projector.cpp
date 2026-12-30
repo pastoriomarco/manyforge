@@ -946,11 +946,12 @@ SceneRuntimePoseProjector::MeasureGrasp(
   if (found->second.lost) {
     return std::nullopt;
   }
+  auto &baseline = found->second.measured_in_carrier;
+  if (!baseline) baseline = measured_in_carrier;
   const auto &bound = attachment.grasp_lost_check->bound;
-  const auto distance = SceneRuntimePoseDistanceBetween(
-      found->second.measured_in_carrier, measured_in_carrier);
+  const auto distance = SceneRuntimePoseDistanceBetween(*baseline, measured_in_carrier);
   return GraspMeasurement{
-      found->second.measured_in_carrier, distance,
+      *baseline, distance,
       distance.translation_m > bound.translation_m ||
           distance.rotation_rad > bound.rotation_rad};
 }
@@ -979,7 +980,77 @@ SceneRuntimePoseProjector::CarriedObjectLost(
     const core::Pose3DTO &observed_in_cell,
     std::optional<SceneRuntimePoseMeasurement> pose_measurement) {
   const auto &bound = attachment.grasp_lost_check->bound;
-  auto response = attachment.grasp_lost_check->response();
+  link::ErrorDetailsScenePoseT details;
+  details.translation_m = distance.translation_m;
+  details.rotation_rad = distance.rotation_rad;
+  details.bound_translation_m = bound.translation_m;
+  details.bound_rotation_rad = bound.rotation_rad;
+  const auto *measured_body =
+      pose_measurement
+          ? std::get_if<SceneRuntimeMeasuredBody>(
+                &pose_measurement->measured_against)
+          : nullptr;
+  if (pose_measurement && pose_measurement->holder && measured_body) {
+    details.holder_component_id =
+        pose_measurement->holder->controllable_component_id.value();
+    details.holder_command_target_id =
+        pose_measurement->holder->command_target_id.value();
+    details.gripper_link = pose_measurement->holder->gripper_link;
+    details.measured_entity = measured_body->entity;
+    details.measured_link = measured_body->link;
+  }
+  return RespondToLoss(attachment, projection, request_key, &observed_in_cell,
+                       std::move(details));
+}
+
+core::Result<SceneRuntimePoseApplicationResult>
+SceneRuntimePoseProjector::GripperOpeningLost(
+    const core::CarriedObjectAttachmentDTO &attachment,
+    const core::ProjectionRevisionDTO &projection,
+    std::uint64_t command, double opening, double minimum, double maximum) {
+  link::ErrorDetailsScenePoseT details;
+  details.actual_position = opening;
+  details.min_position = minimum;
+  details.max_position = maximum;
+  return RespondToLoss(attachment, projection, mint_request_key_(), nullptr,
+                       std::move(details), command);
+}
+
+core::Result<SceneRuntimePoseApplicationResult>
+SceneRuntimePoseProjector::RespondToLoss(
+    const core::CarriedObjectAttachmentDTO &attachment,
+    const core::ProjectionRevisionDTO &projection,
+    const core::RequestKey request_key,
+    const core::Pose3DTO *observed_in_cell,
+    link::ErrorDetailsScenePoseT details, std::uint64_t opening_command) {
+  auto response = attachment.grasp_lost_check
+                      ? attachment.grasp_lost_check->response()
+                      : core::GraspLostResponseDTO{};
+  // A second sensor may supply the missing pose for a requested detach.
+  // A new accepted grip can fail again without a new attachment.
+  bool detach_only = false;
+  if (attachment.grasp_lost_check) {
+    std::lock_guard lock(grasp_baselines_mutex_);
+    auto &baseline = grasp_baselines_.try_emplace(
+        attachment.scene_resource_id.value(),
+        GraspBaseline{attachment.carried_object_attachment_id, std::nullopt}).first->second;
+    if (baseline.carried_object_attachment_id != attachment.carried_object_attachment_id)
+      baseline = GraspBaseline{attachment.carried_object_attachment_id, std::nullopt};
+    const bool regrip = opening_command && baseline.lost_command &&
+                        opening_command != baseline.lost_command;
+    if (!regrip && (baseline.lost || (opening_command && baseline.lost_command))) {
+      if (opening_command) baseline.lost_command = opening_command;
+      return core::Result<SceneRuntimePoseApplicationResult>::Ok(
+          {SceneRuntimePoseApplicationStatus::kUnchanged, request_key, projection,
+           std::nullopt, std::nullopt});
+    }
+    detach_only = observed_in_cell && baseline.lost_command;
+    if (opening_command) {
+      baseline.lost_command = opening_command;
+      baseline.lost = baseline.lost || !response.detach;
+    }
+  }
+  if (!observed_in_cell) response.detach = false;
   const SceneRuntimeCarriedObjectLoss loss{
       attachment.scene_resource_id, attachment.carried_object_attachment_id,
       attachment.controllable_component_id, attachment.command_target_id,
@@ -993,9 +1064,9 @@ SceneRuntimePoseProjector::CarriedObjectLost(
     if (const auto failed = carrier_stop_requester_(sent))
       sent.stop_error = failed->code;
   };
-  if (response.stop_motion) request_stop();
+  if (!detach_only && response.stop_motion) request_stop();
   // 2. The gripper's system signal, for every response, sent without waiting.
-  if (signal_publisher_) {
+  if (!detach_only && signal_publisher_) {
     sent.signal_attempted = true;
     sent.raise_alarm = response.raise_alarm;
     if (const auto refused = signal_publisher_(sent)) {
@@ -1015,8 +1086,14 @@ SceneRuntimePoseProjector::CarriedObjectLost(
           mint_request_key_(), projection,
           core::DetachCarriedObjectRequestDTO{
               attachment.carried_object_attachment_id,
-              attachment.carried_object_attachment_revision, observed_in_cell,
+              attachment.carried_object_attachment_revision, *observed_in_cell,
               core::CellSceneFrameRefDTO{cell_id_}});
+      if (detach_only && detached.success && detached.committed_projection_revision) {
+        ForgetGraspBaseline(attachment.scene_resource_id.value());
+        return core::Result<SceneRuntimePoseApplicationResult>::Ok(
+            {SceneRuntimePoseApplicationStatus::kCommitted, detached.request_key,
+             *detached.committed_projection_revision, detached.update_status, std::nullopt});
+      }
       detached_ok = detached.success;
       sent.detach_result = detached_ok ? "detached" : "refused";
     } catch (const std::exception &) {
@@ -1025,43 +1102,26 @@ SceneRuntimePoseProjector::CarriedObjectLost(
     if (detached_ok) {
       ForgetGraspBaseline(attachment.scene_resource_id.value());
     }
-  } else {
+  } else if (observed_in_cell) {
     MarkGraspLost(attachment.scene_resource_id.value());
+  } else {
+    sent.detach_result = "not_measured";
   }
   sent.raise_alarm = response.raise_alarm;
   sent.detach = response.detach;
-  last_carried_object_loss_ = std::move(sent);
+  if (!detach_only) last_carried_object_loss_ = std::move(sent);
 
-  // OD-525 (1): carried_object_lost uses the scene_pose arm with measured facts.
-  link::ErrorDetailsScenePoseT details;
   details.scene_resource_id = attachment.scene_resource_id.value();
   details.carried_object_attachment_id =
       attachment.carried_object_attachment_id.value();
   details.controllable_component_id =
       attachment.controllable_component_id.value();
   details.command_target_id = attachment.command_target_id.value();
-  details.translation_m = distance.translation_m;
-  details.rotation_rad = distance.rotation_rad;
-  details.bound_translation_m = bound.translation_m;
-  details.bound_rotation_rad = bound.rotation_rad;
-  details.stop_motion = response.stop_motion;
+  details.stop_motion = !detach_only && response.stop_motion;
   details.detach = response.detach;
-  const auto *measured_body =
-      pose_measurement
-          ? std::get_if<SceneRuntimeMeasuredBody>(
-                &pose_measurement->measured_against)
-          : nullptr;
-  if (pose_measurement && pose_measurement->holder && measured_body) {
-    details.holder_component_id =
-        pose_measurement->holder->controllable_component_id.value();
-    details.holder_command_target_id =
-        pose_measurement->holder->command_target_id.value();
-    details.gripper_link = pose_measurement->holder->gripper_link;
-    details.measured_entity = measured_body->entity;
-    details.measured_link = measured_body->link;
-  }
   auto error = core::MakeError(core::kCarriedObjectLostReason,
-                               link::ErrorReason::carried_object_lost,
+                               observed_in_cell ? link::ErrorReason::carried_object_lost
+                                                : link::ErrorReason::gripper_left_held_range,
                                std::move(details));
   error.producer = std::string(kPoseProducer);
   return core::Result<SceneRuntimePoseApplicationResult>::Err(std::move(error));

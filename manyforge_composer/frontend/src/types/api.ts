@@ -1845,7 +1845,7 @@ export interface SceneRuntimeCarriedObjectLoss {
   command_target_id: string;
   controllable_component_id: string;
   event_id: string;
-  full_text: string;
+  error: TypedError;
   on_grasp_lost: {
     detach: boolean;
     raise_alarm: boolean;

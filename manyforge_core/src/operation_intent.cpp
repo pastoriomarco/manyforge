@@ -220,7 +220,7 @@ namespace {
   const double position = position_kind == CoordinateKind::kAngular
                               ? std::get<AngularPositionDTO>(value.position).value_rad
                               : std::get<LinearPositionDTO>(value.position).value_m;
-  if (!std::isfinite(position)) {
+  if (!std::isfinite(position) || (value.part_held && !value.part_held->valid_for(position, 0.0))) {
     return invalid(ErrorReason::gripper_command_position_invalid);
   }
   if (value.max_effort.has_value()) {

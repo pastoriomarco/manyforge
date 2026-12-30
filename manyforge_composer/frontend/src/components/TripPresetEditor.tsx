@@ -45,7 +45,7 @@ export const TRIP_PRESET_LABELS: Record<TripPreset, string> = {
 };
 
 const TRIP_PRESET_HELP: Record<TripPreset, string> = {
-  stop_and_raise_alarm: "The carrying robot's motion stops, the scene.carried_object_lost alarm is raised and the object is detached at its observed pose.",
+  stop_and_raise_alarm: "The carrying robot stops and raises the scene.carried_object_lost alarm. Pose loss detaches the part at its observed pose. Finger feedback alone keeps it attached. For recovery, open the gripper before detaching the part.",
   keep_moving_set_key: 'Motion continues, with no Stop and no alarm. On loss the Runner writes true to the key once, for the tree or a global rule to catch; reset it with a Set value node before the next carry. Detach is unchanged.',
   stop_and_succeed: 'The move stops, then the node succeeds.',
   stop_and_fail: "The move stops, then the node fails and the tree's Fallback runs at once. The Run does not wait for the operator.",

@@ -8,6 +8,29 @@ import { OperatorAlarmPanel, operatorAlarmCause, operatorAlarmStatus } from './O
 import { typedErrorText } from '../state/componentPresentation';
 
 describe('operator alarm presentation', () => {
+  it('shows the reported joint position and limits on a finger loss', () => {
+    const error = {
+      'code': 'carried_object_lost',
+      'details': {
+        'actual_position': 0.18,
+        'carried_object_attachment_id': 'attachment.1',
+        'command_target_id': 'arm',
+        'controllable_component_id': 'robot',
+        'detach': false,
+        'max_position': 0.17,
+        'min_position': 0.11,
+        'scene_resource_id': 'box',
+        'stop_motion': true
+      },
+      'producer': 'component_manager',
+      'reason': 'gripper_left_held_range'
+    };
+    const text = operatorAlarmCause({
+      definitionId: 'scene.carried_object_lost', message: 'Lost', details: { error },
+    });
+    expect(text).toContain('0.18, expected 0.11 to 0.17');
+  });
+
   it('renders adapter-supplied lifecycle copy and exact-record action context', () => {
     const html = renderToStaticMarkup(createElement(OperatorAlarmPanel, {
       alarm: {

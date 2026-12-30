@@ -3,6 +3,7 @@ import { useMemo, useRef, useState } from 'react';
 import type { JsonValue, ProgramAuthoringDocument } from '../types/api';
 import { programTcpSelectorChoices } from '../utils/motionEndpointAuthoring';
 import type { ReferenceSelectorFacts } from '../utils/referenceValidation';
+import { WORKPIECE_GRASPED_PREFIX } from '../utils/systemSignalAuthoring';
 import { OverlayPanel } from './OverlayPanel';
 import { ProgramTemplateIcon } from './programNodeGlyphs';
 
@@ -49,6 +50,10 @@ export function ProgramAuthoringTemplate({
   const [touchBody, setTouchBody] = useState('');
   const [coordinateKind, setCoordinateKind] = useState<'linear_m' | 'angular_rad'>('linear_m');
   const [toolPosition, setToolPosition] = useState(0);
+  const [checkGrip, setCheckGrip] = useState(false);
+  const [minimum, setMinimum] = useState(Number.NaN);
+  const [expected, setExpected] = useState(Number.NaN);
+  const [maximum, setMaximum] = useState(Number.NaN);
   const [namespaceId, setNamespaceId] = useState('planning');
   const [blackboardKey, setBlackboardKey] = useState('planning.pick_plan');
   const [instancePrefix, setInstancePrefix] = useState('pick_sequence');
@@ -82,7 +87,17 @@ export function ProgramAuthoringTemplate({
   const effectiveBase = selectedBase === undefined ? '' : refKey(selectedBase.reference);
   const effectiveCarrier = selectedCarrier === undefined ? '' : refKey(selectedCarrier.reference);
   const effectiveTouch = selectedTouch === undefined ? '' : refKey(selectedTouch.reference);
+  const canCheckGrip = operation === 'pick' && tool !== undefined && selectorFacts?.signals.some(
+    (row) => !row.ambiguous && row.target !== null && sameTarget(row.target, tool.target)
+      && row.direction === 'input' && row.value_type === 'bool'
+      && row.reference.signal_name === WORKPIECE_GRASPED_PREFIX + tool.target.command_target_id,
+  );
+  const held = canCheckGrip && checkGrip;
+  const validRange = [minimum, expected, maximum].every(Number.isFinite)
+    && minimum < maximum && minimum <= expected && expected <= maximum
+    && (toolPosition < minimum || toolPosition > maximum);
   const available = scenes.length > 0
+    && (!checkGrip || (held && validRange))
     && arm !== undefined
     && tool !== undefined
     && effectiveBase !== ''
@@ -108,6 +123,7 @@ export function ProgramAuthoringTemplate({
   };
   const openTemplate = (kind: 'pick' | 'place') => {
     setOperation(kind);
+    setCheckGrip(false);
     setEndpointKey('');
     setShowOtherRobotTcps(false);
     setNamespaceId('planning');
@@ -183,6 +199,9 @@ export function ProgramAuthoringTemplate({
                 ? { kind: coordinateKind, value_m: toolPosition }
                 : { kind: coordinateKind, value_rad: toolPosition },
               ...(operation === 'pick' ? {
+                ...(held ? { tool_part_held: {
+                  min_position: minimum, expected_position: expected, max_position: maximum,
+                } } : {}),
                 touch_bodies: selectedTouch === undefined ? [] : [selectedTouch.reference],
               } : {
                 place_pose: {
@@ -215,7 +234,7 @@ export function ProgramAuthoringTemplate({
           )}
           <label><span>{operation === 'pick' ? 'Object to pick' : 'Carried object'}</span><select value={effectiveScene} onChange={(event) => setSceneId(event.target.value)}>{scenes.map((id) => <option key={id}>{id}</option>)}</select></label>
           <label><span>Arm target</span><select value={effectiveArm} onChange={(event) => setArmTargetId(event.target.value)}>{armTargets.map((row) => <option key={refKey(row.target)} value={refKey(row.target)} disabled={!row.capability?.available} title={row.capability?.reason ?? undefined}>{row.target.component_id} · {row.target.command_target_id}{row.capability?.available ? '' : ` · ${row.capability?.reason ?? 'Capability unavailable'}`}</option>)}</select></label>
-          <label><span>Tool target</span><select value={effectiveTool} onChange={(event) => setToolTargetId(event.target.value)}>{toolTargets.map((row) => <option key={refKey(row.target)} value={refKey(row.target)} disabled={!row.capability?.available} title={row.capability?.reason ?? undefined}>{row.target.component_id} · {row.target.command_target_id}{row.capability?.available ? '' : ` · ${row.capability?.reason ?? 'Capability unavailable'}`}</option>)}</select></label>
+          <label><span>Tool target</span><select value={effectiveTool} onChange={(event) => { setCheckGrip(false); setToolTargetId(event.target.value); }}>{toolTargets.map((row) => <option key={refKey(row.target)} value={refKey(row.target)} disabled={!row.capability?.available} title={row.capability?.reason ?? undefined}>{row.target.component_id} · {row.target.command_target_id}{row.capability?.available ? '' : ` · ${row.capability?.reason ?? 'Capability unavailable'}`}</option>)}</select></label>
           <div className="program-template-grid">
             <label><span>Base frame</span><select value={effectiveBase} onChange={(event) => setBaseFrame(event.target.value)}>{armFrameChoices.map((row) => <option key={refKey(row.reference)} value={refKey(row.reference)} disabled={!row.eligible} title={!row.eligible ? 'Not qualified for the selected target' : undefined}>{row.reference.component_id} · {row.reference.frame_id}{row.eligible ? '' : ' · Not qualified for the selected target'}</option>)}</select></label>
             <p className="program-form-hint">{`Moves: ${arm ? `${arm.target.component_id} · ${arm.target.command_target_id}` : '—'}`}</p>
@@ -246,11 +265,32 @@ export function ProgramAuthoringTemplate({
             </fieldset>
           )}
           <div className="program-template-grid">
-            <label><span>Tool coordinate</span><select value={coordinateKind} onChange={(event) => setCoordinateKind(event.target.value as 'linear_m' | 'angular_rad')}><option value="linear_m">Linear (m)</option><option value="angular_rad">Angular (rad)</option></select></label>
+            <label><span>Tool coordinate</span><select value={coordinateKind} onChange={(event) => {
+              setCoordinateKind(event.target.value as 'linear_m' | 'angular_rad');
+              setMinimum(Number.NaN);
+              setExpected(Number.NaN);
+              setMaximum(Number.NaN);
+            }}><option value="linear_m">Linear (m)</option><option value="angular_rad">Angular (rad)</option></select></label>
             <label><span>{operation === 'pick' ? 'Closed' : 'Open'} position</span><input type="number" step="any" value={Number.isFinite(toolPosition) ? toolPosition : ''} onChange={(event) => setToolPosition(event.currentTarget.valueAsNumber)} /></label>
             <label><span>Blackboard namespace</span><input value={namespaceId} onChange={(event) => setNamespaceId(event.target.value)} /></label>
             <label><span>Result key</span><input value={blackboardKey} onChange={(event) => setBlackboardKey(event.target.value)} /></label>
           </div>
+          {canCheckGrip && <label>
+            <input type="checkbox" checked={checkGrip} onChange={(event) => setCheckGrip(event.target.checked)} />
+            Require a held part
+          </label>}
+          {held && <>
+            <div className="program-template-grid">
+              {([['Minimum', minimum, setMinimum], ['Expected', expected, setExpected], ['Maximum', maximum, setMaximum]] as const)
+                .map(([label, value, setValue]) => <label key={label}>
+                  <span>{label} position ({coordinateKind === 'angular_rad' ? 'rad' : 'm'})</span>
+                  <input type="number" step="any" value={Number.isFinite(value) ? value : ''}
+                    onChange={(event) => setValue(event.currentTarget.valueAsNumber)} />
+                </label>)}
+            </div>
+            <p className="program-form-hint">The expected position sets the planned retreat and Mock grip.
+              Keep it within the range and the closed target outside the range.</p>
+          </>}
           <label><span>Instance prefix</span><input value={instancePrefix} onChange={(event) => setInstancePrefix(event.target.value)} /></label>
           <div className="dialog-actions">
             <button type="submit" className="primary-action" disabled={busy || !available}>Insert visible template</button>

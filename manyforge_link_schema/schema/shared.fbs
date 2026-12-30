@@ -594,10 +594,17 @@ table AngularEffort { value_nm:double; }
 
 table LinearEffort { value_n:double; }
 
-/// Consumer ECH:646 (exact 3 with `kind`).
+/// Joint positions in the same unit as the gripper command.
+table PartHeldRange {
+  min_position:double;
+  max_position:double;
+  expected_position:double;
+}
+
 table GripperPositionCommandValue {
   position:CoordinatePosition (required, json_tag: "kind");
   max_effort:CoordinateEffort (nullable, json_tag: "kind");
+  part_held:PartHeldRange (omittable);
 }
 
 /// Consumer ECH:667: exact 2, `{option_id, value_bool}` or `{option_id, value_s}`.

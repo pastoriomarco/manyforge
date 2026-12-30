@@ -637,6 +637,7 @@ inline constexpr std::string_view kGripperGoalDispatchFailed{"gripper_goal_dispa
 inline constexpr std::string_view kGripperGoalRejected{"gripper_goal_rejected"};
 inline constexpr std::string_view kGripperInvalidCommand{"gripper_invalid_command"};
 inline constexpr std::string_view kGripperNotConfigured{"gripper_not_configured"};
+inline constexpr std::string_view kGripperPartNotHeld{"gripper_part_not_held"};
 inline constexpr std::string_view kGripperProjectionFailed{"gripper_projection_failed"};
 inline constexpr std::string_view kGripperRequestAckTimeout{"gripper_request_ack_timeout"};
 inline constexpr std::string_view kGripperRequestFailed{"gripper_request_failed"};
@@ -1954,7 +1955,7 @@ inline constexpr std::string_view kXarmStatusUnavailable{"xarm_status_unavailabl
 inline constexpr std::string_view kZeroSpeedHoldTimeout{"zero_speed_hold_timeout"};
 
 /// Every live catalogued code, sorted by code text (byte order).
-inline constexpr std::array<std::string_view, 1944> kSortedCodes{
+inline constexpr std::array<std::string_view, 1945> kSortedCodes{
     kActionNotAllowed,
     kActionServerUnavailable,
     kActivationAuthoringCaptureMismatch,
@@ -2584,6 +2585,7 @@ inline constexpr std::array<std::string_view, 1944> kSortedCodes{
     kGripperGoalRejected,
     kGripperInvalidCommand,
     kGripperNotConfigured,
+    kGripperPartNotHeld,
     kGripperProjectionFailed,
     kGripperRequestAckTimeout,
     kGripperRequestFailed,

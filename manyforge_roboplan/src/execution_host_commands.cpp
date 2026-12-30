@@ -859,6 +859,10 @@ core::CapabilityCommandIntentDTO DecodeCapabilityCommandPayload(
   core::GripperPositionCommandValueDTO decoded_value{
       DecodeCoordinatePosition(command_value.position_type(), command_value.position()),
       std::move(max_effort)};
+  if (const auto *range = command_value.part_held()) {
+    decoded_value.part_held = core::PartHeldRangeDTO{range->min_position(), range->max_position(),
+                                                     range->expected_position()};
+  }
   const std::optional<double> completion_timeout_s =
       Finite(value.completion_timeout_s(), "completion_timeout_s");
 

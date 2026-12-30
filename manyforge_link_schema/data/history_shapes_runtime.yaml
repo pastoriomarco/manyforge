@@ -279,6 +279,7 @@ shapes:
             members:
               kind: {type: string, presence: required, enum: [angular, linear]}
               value: {type: number, presence: required, note: "rad for angular, m for linear"}
+          part_held: {type: object, presence: omittable, ref: PartHeldRange}
       completion_timeout_s: {type: number, presence: required, note: "SOJ:885-887 (Require'd)"}
 
   journal_control_request:

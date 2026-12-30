@@ -1520,12 +1520,13 @@ ReplyOutcome ExecutionCommandSurface::IoWatchResponse(
     const auto report_epoch = fbb.CreateString(source.provider_runtime_epoch.value());
     const auto report_source = fbb.CreateString(source.control_binding_id.value());
     const auto report_revision = fbb.CreateString(source.control_binding_revision.value());
-    // No command echo or unqualified evidence label proves a grasp; only the
-    // opt-in stall-window evidence of this command does.
+    // Confirmation belongs to the completed command. Live retention
+    // is a separate measured input, workpiece_grasped.<target>.
     const auto report = link::CreateGripperStatusReport(
         fbb, source.active_control_configuration_generation.value(), configuration_id, status.command_id,
         status.generation,
-        status.grasp_evidence ? flatbuffers::Optional<bool>(status.grasp_evidence->observation.confirmed)
+        status.accepted_grip ? flatbuffers::Optional<bool>(true)
+        : status.grasp_evidence ? flatbuffers::Optional<bool>(status.grasp_evidence->observation.confirmed)
                               : flatbuffers::nullopt,
         position_type, position, status.revision, report_epoch, report_source, report_revision,
         typed_values::EnumOf<link::GripperCommandState>("GripperCommandState",
@@ -2413,7 +2414,10 @@ flatbuffers::Offset<link::GripperTargetCommand> ExecutionCommandSurface::WriteGr
         composition.bundle->value().cell_graph);
     Require(compiled.ok(), "applied I/O signal catalog is invalid");
     for (const auto &row : compiled.value()) {
-      if (row.provider.profile != deployment::kSystemCarriedObjectProfile)
+      // This journal projection has no unavailable state. Live grip
+      // levels travel through the ordinary I/O service with validity.
+      if (row.provider.profile != deployment::kSystemCarriedObjectProfile ||
+          row.resource_role_id.value() != deployment::kCarriedObjectLostResourceRole)
         continue;
       system_signals.push_back(link::CreateSystemSignalRowDirect(
           fbb, row.command_target_id.value().c_str(),
@@ -2464,7 +2468,8 @@ HostCapacities ExecutionCommandSurface::CountHostCapacities(Composition &composi
   counts.io_signals = compiled.value().size();
   counts.system_signals = static_cast<std::size_t>(
       std::count_if(compiled.value().begin(), compiled.value().end(), [](const auto &row) {
-        return row.provider.profile == deployment::kSystemCarriedObjectProfile;
+        return row.provider.profile == deployment::kSystemCarriedObjectProfile &&
+               row.resource_role_id.value() == deployment::kCarriedObjectLostResourceRole;
       }));
   if (composition.compiled_global_io_rules != nullptr) {
     counts.rules = composition.compiled_global_io_rules->rules.size();
@@ -4082,7 +4087,16 @@ ExecutionCommandSurface::WriteEventStreamState(flatbuffers::FlatBufferBuilder &f
   // staging readiness on this change instead of asking `status`.
   const auto staging_projection = link::CreateStagingProjection(fbb, HostProjectionHealthRevision());
   const auto model = typed_values::WriteComponentModel(fbb, ReadComponentModel(owner, ComponentModelRead::kState));
+  std::vector<flatbuffers::Offset<link::LostGrip>> lost;
+  if (auto io = composition_access_.applied_grip_signals.load().lock())
+    for (const auto &row : io->LostGrips())
+      lost.push_back(link::CreateLostGripDirect(
+          fbb, row.bundle.c_str(), row.component.c_str(), row.target.c_str(),
+          row.command, row.opening, row.minimum, row.maximum));
+  const auto departures = lost.empty() ? flatbuffers::Offset<
+      flatbuffers::Vector<flatbuffers::Offset<link::LostGrip>>>{} : fbb.CreateVector(lost);
   link::ExecutionEventStateBuilder state(fbb);
+  if (!lost.empty()) state.add_lost_grips(departures);
   state.add_active_tcp_baseline(active_tcp);
   state.add_admission_generation(admission_generation);
   state.add_carried_object_last_losses(last_losses);
@@ -5078,6 +5092,7 @@ void ExecutionCommandSurface::RunReconciliationLane(std::stop_token stop_token) 
             composition_access_.physical_cell.load(std::memory_order_acquire)
                 ? composition_access_.addressed_kernel.load(std::memory_order_acquire)
                 : nullptr;
+        std::optional<std::chrono::steady_clock::time_point> next_change;
         if (kernel != nullptr) {
           auto error = [&]() -> std::optional<core::ErrorDTO> {
             const auto reconciled = kernel->reconcile_subordinate_state();
@@ -5088,14 +5103,19 @@ void ExecutionCommandSurface::RunReconciliationLane(std::stop_token stop_token) 
             if (!manual_settlement.ok()) return manual_settlement.error();
             return std::nullopt;
           }();
+          if (auto io = composition_access_.applied_grip_signals.load().lock()) {
+            auto publication = io->RefreshGripSignals(next_change);
+            if (!error) error = std::move(publication);
+          }
           std::lock_guard error_lock(reconcile_error_mutex_);
           last_reconcile_error_ = std::move(error);
         }
         // Every adapter is read and a change goes to the Kernel's cell latch
         // and the publication.
-        std::optional<std::chrono::steady_clock::time_point> next_change;
-        if (composition_access_.component_runtime)
-          next_change = composition_access_.component_runtime->Refresh();
+        if (composition_access_.component_runtime) {
+          const auto component = composition_access_.component_runtime->Refresh();
+          if (component && (!next_change || *component < *next_change)) next_change = component;
+        }
         wake.WaitAfter(seen, next_change, stop_token);
       }
     } catch (...) {

@@ -1283,6 +1283,7 @@ export const ERROR_CATALOG: Readonly<Record<string, readonly [string, string]>> 
   gripper_observer_activation_failed: ["Gripper connection not started", "The gripper's ROS connection could not be started while the robot connection was rebuilt, so the component is not ready. Recover the component; if it persists, collect the logs and report it."],
   gripper_output_mode_invalid: ["Gripper output mode invalid", "No output is only supported for a strict pneumatic gripper target, so the command was refused. Choose a valid output mode for this gripper."],
   gripper_owner_lost_outcome_unknown: ["Gripper outcome unknown", "The gripper's owner was lost and the result of the command is unknown. Check the gripper and the robot by hand before continuing."],
+  gripper_part_not_held: ["Gripper opening outside command requirements", "The gripper did not reach the requested position or confirm contact in the required opening range."],
   gripper_preset_invalid: ["Gripper configuration invalid", "The configuration of the gripper target could not be used, for example its Deployment differs or its limits, units or durations are invalid. Check the gripper in the Deployment and Apply again."],
   gripper_projection_failed: ["Gripper scene projection failed", "The gripper's final position could not be shown in the Scene, so the gripper command failed. Reset the gripper before retrying."],
   gripper_request_ack_timeout: ["Gripper request not acknowledged", "The gripper controller did not acknowledge the gripper request in time, so the gripper command was aborted."],

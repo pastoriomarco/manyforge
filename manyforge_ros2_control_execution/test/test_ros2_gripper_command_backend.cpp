@@ -26,6 +26,34 @@
 namespace manyforge::ros2_control_execution {
 class Ros2GripperCommandBackendTestPeer final {
 public:
+  static auto judge(Ros2GripperCommandBackend &backend, double actual, bool reached,
+                    bool stalled, rclcpp_action::ResultCode code, bool require_part, bool legacy_window = false, bool mock = false) {
+    using Backend = Ros2GripperCommandBackend;
+    auto runtime = std::make_shared<Backend::GripperRuntime>();
+    runtime->state = "executing";
+    runtime->executing = true;
+    runtime->config.completion_policy = "driver_result";
+    runtime->config.simulate_part_held = mock;
+    if (legacy_window)
+      runtime->config.grasp_stall_window = Ros2GripperActionConfig::GraspStallWindow{0.11, 0.17};
+    runtime->actuation_kind = "angular";
+    runtime->target_position = 0.0;
+    if (require_part)
+      runtime->part_held = core::PartHeldRangeDTO{0.11, 0.17, 0.117};
+    Backend::GoalHandleGripper::WrappedResult reply{};
+    reply.code = code;
+    reply.result = std::make_shared<Backend::GripperCommand::Result>();
+    reply.result->state.position = {actual};
+    reply.result->reached_goal = reached;
+    reply.result->stalled = stalled;
+    backend.on_gripper_result(runtime, runtime->command_id, runtime->generation, reply);
+    return runtime;
+  }
+
+  static auto confirmed(const Ros2GripperCommandBackend::GripperRuntime &runtime) {
+    return Ros2GripperCommandBackend::status_change_locked(runtime).grasp_confirmed;
+  }
+
   /// OD-422 (1): what a ROS callback does when a command ends (the result
   /// path): it holds only the runtime, records under the runtime's mutex and
   /// hands the change over once that lock is released, with no backend call
@@ -831,6 +859,50 @@ TEST(Ros2GripperCommandBackendTest,
   EXPECT_FALSE(reset.error.has_value());
 }
 
+TEST(Ros2GripperCommandBackendTest, PartHeldRequiresMeasuredStopInsideRange) {
+  using Code = rclcpp_action::ResultCode;
+  using Peer = Ros2GripperCommandBackendTestPeer;
+  auto sink = std::make_shared<RecordingExecutionStateSink>();
+  core::FakeClock clock;
+  core::ManualScheduler scheduler;
+  auto resources = test_transport_resources(sink, clock, "arm");
+  Ros2GripperCommandBackend backend(resources, sink, clock, scheduler, false);
+  TestTransportLifetime lifetime(*resources, backend);
+  for (const double actual : {0.123, 0.175}) {
+    const auto legacy = Peer::judge(backend, actual, false, true, Code::SUCCEEDED, false, true);
+    EXPECT_EQ(legacy->state, "completed");
+    EXPECT_EQ(Peer::confirmed(*legacy), std::optional<bool>{actual == 0.123});
+  }
+  const auto simulated = Peer::judge(backend, .117, true, false, Code::SUCCEEDED, true, false, true);
+  EXPECT_EQ(simulated->state, "completed");
+  EXPECT_EQ(Peer::confirmed(*simulated), std::optional<bool>{true});
+  auto override_window = Peer::judge(backend, .117, false, true, Code::SUCCEEDED, true, true);
+  override_window->observed_position = .25;  // A stale pre-command observation cannot veto the result.
+  EXPECT_EQ(Peer::confirmed(*override_window), std::optional<bool>{true});
+  const auto empty = Peer::judge(backend, 0., true, false, Code::SUCCEEDED, true, true);
+  EXPECT_FALSE(empty->accepted_grip);
+  EXPECT_FALSE(Peer::confirmed(*empty));
+  EXPECT_EQ(simulated->evidence, std::vector<std::string>{"mock_part_held_simulated"});
+  EXPECT_EQ(Peer::judge(backend, .117, false, true, Code::SUCCEEDED, true, false, true)->state, "failed");
+  EXPECT_EQ(Peer::judge(backend, .117, true, false, Code::SUCCEEDED, true)->state, "failed");
+  for (const double actual : {0.11, 0.123, 0.162, 0.17}) {
+    const auto result = Peer::judge(backend, actual, false, true, Code::SUCCEEDED, true);
+    EXPECT_EQ(result->state, "completed");
+    EXPECT_EQ(result->current_position, actual);
+  }
+  for (const double actual : {0.0, 0.175}) {
+    const auto result = Peer::judge(backend, actual, actual == 0., actual != 0., Code::SUCCEEDED, true);
+    ASSERT_TRUE(result->failure);
+    EXPECT_TRUE(core::HasReason(*result->failure, actual == 0. ? core::ErrorReason::gripper_opening_below_range
+                                                              : core::ErrorReason::gripper_opening_above_range));
+  }
+  EXPECT_EQ(Peer::judge(backend, .123, false, true, Code::ABORTED, true)->state, "failed");
+  EXPECT_EQ(Peer::judge(backend, .123, false, true, Code::CANCELED, true)->state, "idle");
+  EXPECT_EQ(Peer::judge(backend, .123, false, true, Code::SUCCEEDED, false)->state, "failed");
+  EXPECT_EQ(Peer::judge(backend, .123, true, true, Code::SUCCEEDED, true)->state, "failed");
+  EXPECT_EQ(Peer::judge(backend, 0., true, false, Code::SUCCEEDED, false)->state, "completed");
+}
+
 TEST(Ros2GripperCommandBackendTest,
      StallWindowGraspEvidenceIsOptInAndFollowsTheCompletedPosition) {
   const auto complete = [](std::optional<Ros2GripperActionConfig::GraspStallWindow> window,
@@ -1478,6 +1550,17 @@ public:
       goal->succeed(result);
     else
       goal->abort(result);
+  }
+  void reached(std::size_t index, double opening) {
+    std::shared_ptr<ServerGoal> goal;
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      goal = goals_.at(index);
+    }
+    auto result = std::make_shared<Action::Result>();
+    result->state.position = {opening};
+    result->reached_goal = true;
+    goal->succeed(result);
   }
   void canceled(std::size_t index) {
     std::shared_ptr<ServerGoal> goal;
@@ -3266,6 +3349,123 @@ TEST(Ros2GripperCommandBackendTest,
 
 // A Stop sends its cancel on the calling thread under the action leaf: the
 // fake server sees it although the ManualScheduler is never advanced.
+TEST(Ros2GripperCommandBackendTest, MockHeldOpeningRepeatsAndCancelsDuringClose) {
+  auto sink = std::make_shared<RecordingExecutionStateSink>();
+  sink->set_joint_position("gripper", "finger_joint", 0.7);
+  core::FakeClock clock;
+  core::ManualScheduler scheduler;
+  std::shared_ptr<Ros2TransportResources> resources = test_transport_resources(sink, clock, "arm");
+  Ros2GripperCommandBackend backend(resources, sink, clock, scheduler, false);
+  const auto endpoint = "/manyforge_mock_held_" + unique_suffix();
+  ControlledPneumaticServer server(*resources, endpoint);
+  TestTransportLifetime lifetime(*resources, backend);
+  auto config = pneumatic_mock_config(endpoint);
+  config.actuation_kind = core::GripperActuationKind::kPositionCommanded;
+  config.completion_policy = "position_reached";
+  config.simulate_part_held = true;
+  config.has_opening_source = true;
+  backend.configure_gripper_action("tool", config, 1'000'000'000);
+  backend.complete_ros_configuration();
+  lifetime.start();
+  auto request = make_gripper_request(
+      0.0, 0.2, 0.0, "ros_gripper_command", "position_reached");
+  request.part_held = core::PartHeldRangeDTO{0.11, 0.17, 0.117};
+  EXPECT_FALSE(backend.held_command("tool"));
+  for (std::size_t i = 0; i < 4; ++i) {
+    const bool opening = i == 2;
+    const auto command = opening ? make_gripper_request(
+        0.25, 0.2, 0.0, "ros_gripper_command", "position_reached") : request;
+    ASSERT_TRUE(backend.command_gripper(command).accepted);
+    ASSERT_TRUE(server.wait_for_goal(i + 1));
+    EXPECT_EQ(server.received_goal(i).command.position,
+              std::vector<double>{opening ? 0.25 : 0.117});
+    ASSERT_TRUE(wait_for_gripper_fact(
+        [&] { return Ros2GripperCommandBackendTestPeer::goal_accepted(backend, "tool"); }));
+    EXPECT_FALSE(backend.get_gripper_status("tool").accepted_grip);
+    EXPECT_EQ(backend.held_command("tool"), 0U);
+    if (opening) {
+      sink->set_joint_position("gripper", "finger_joint", 0.25);
+      server.reached(i, 0.25);
+      ASSERT_TRUE(wait_for_gripper_fact([&] {
+        return backend.get_gripper_status("tool").state == core::GripperCommandState::kCompleted;
+      }));
+      for (int stop = 0; stop < 2; ++stop) {
+        backend.invalidate_gripper_target_commands("tool", core::GripperInvalidationReason::kStop);
+        EXPECT_EQ(backend.held_command("tool"), 0U);
+        ASSERT_TRUE(backend.try_authorize_gripper_target_commands("tool").ok());
+        EXPECT_EQ(backend.held_command("tool"), 0U);
+      }
+      continue;
+    }
+    if (i == 3) {
+      backend.invalidate_gripper_target_commands("tool", core::GripperInvalidationReason::kStop);
+      EXPECT_TRUE(wait_for_gripper_fact([&] { return server.cancels.load() == 1U; }));
+      EXPECT_FALSE(backend.get_gripper_status("tool").accepted_grip);
+      EXPECT_FALSE(backend.held_command("tool"));
+      EXPECT_EQ(backend.get_gripper_status("tool").state, core::GripperCommandState::kIdle);
+      return;
+    }
+    sink->set_joint_position("gripper", "finger_joint", 0.117);
+    server.reached(i, 0.117);
+    ASSERT_TRUE(wait_for_gripper_fact([&] {
+      return backend.get_gripper_status("tool").state == core::GripperCommandState::kCompleted;
+    }));
+    const auto status = backend.get_gripper_status("tool");
+    ASSERT_TRUE(status.accepted_grip);
+    EXPECT_EQ(backend.held_command("tool"), status.command_id);
+    EXPECT_EQ(status.accepted_grip->range, *request.part_held);
+    EXPECT_FALSE(status.grasp_evidence);
+    const auto band = backend.opening_band("tool");
+    ASSERT_TRUE(band);
+    for (int stop = 0; stop < 2; ++stop) {
+      backend.invalidate_gripper_target_commands("tool", core::GripperInvalidationReason::kStop);
+      const auto paused = backend.get_gripper_status("tool");
+      EXPECT_GT(paused.generation, status.generation);
+      EXPECT_EQ(paused.command_id, status.command_id);
+      EXPECT_EQ(paused.accepted_grip, status.accepted_grip);
+      EXPECT_EQ(backend.held_command("tool"), status.command_id);
+      EXPECT_TRUE(band->Outside(status.command_id, .18, clock.now()));
+      ASSERT_TRUE(backend.try_authorize_gripper_target_commands("tool").ok());
+      EXPECT_EQ(backend.get_gripper_status("tool").accepted_grip, status.accepted_grip);
+    }
+    if (i == 1) {
+      backend.invalidate_gripper_target_commands("tool", core::GripperInvalidationReason::kReset);
+      EXPECT_FALSE(backend.get_gripper_status("tool").accepted_grip);
+      EXPECT_FALSE(backend.held_command("tool"));
+      EXPECT_FALSE(band->Outside(status.command_id, .18, clock.now()));
+      ASSERT_TRUE(backend.try_authorize_gripper_target_commands("tool").ok());
+    }
+  }
+}
+
+TEST(Ros2GripperCommandBackendTest, RangeRequiresMeasuredOpeningSource) {
+  auto sink = std::make_shared<RecordingExecutionStateSink>();
+  sink->set_joint_position("gripper", "finger_joint", 0.7);
+  core::FakeClock clock;
+  core::ManualScheduler scheduler;
+  std::shared_ptr<Ros2TransportResources> resources = test_transport_resources(sink, clock, "arm");
+  Ros2GripperCommandBackend backend(resources, sink, clock, scheduler, false);
+  const auto endpoint = "/manyforge_no_opening_" + unique_suffix();
+  ControlledPneumaticServer server(*resources, endpoint);
+  TestTransportLifetime lifetime(*resources, backend);
+  auto config = pneumatic_mock_config(endpoint);
+  config.actuation_kind = core::GripperActuationKind::kPositionCommanded;
+  config.completion_policy = "position_reached";
+  backend.configure_gripper_action("tool", config, 1'000'000'000);
+  backend.complete_ros_configuration();
+  lifetime.start();
+  auto request = make_gripper_request(
+      0.0, 0.2, 0.0, "ros_gripper_command", "position_reached");
+  request.part_held = core::PartHeldRangeDTO{0.11, 0.17, 0.117};
+  const auto checked = backend.validate_gripper_command(request);
+  ASSERT_FALSE(checked.ok());
+  EXPECT_EQ(checked.error().code, core::error_codes::kGripperFeedbackUnavailable);
+  EXPECT_FALSE(backend.command_gripper(request).accepted);
+  EXPECT_EQ(server.requests.load(), 0U);
+  request.part_held.reset();
+  EXPECT_TRUE(backend.validate_gripper_command(request).ok());
+}
+
 TEST(Ros2GripperCommandBackendTest, PositionActionStopSendsCancelWithoutSchedulerTick) {
   auto sink = std::make_shared<RecordingExecutionStateSink>();
   sink->set_joint_position("gripper", "finger_joint", 0.7);

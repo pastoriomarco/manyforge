@@ -3129,6 +3129,11 @@ reasons:
 - carried_object_physical_parent_ambiguous
 - motion_reference_axis_upright
 - pick_offset_candidate_alignment
+- gripper_stopped_short
+- gripper_opening_below_range
+- gripper_opening_above_range
+- gripper_no_contact
+- gripper_left_held_range
 codes:
   automatic_goal_cancel_not_sent:
     arm: host_event
@@ -4412,6 +4417,7 @@ codes:
   carried_object_lost:
     reasons:
     - carried_object_lost
+    - gripper_left_held_range
     producers:
     - manyforge_core/include/manyforge_core/types/carried_object_lost.hpp:12
     - manyforge_core/src/resource_addressed_kernel_stop.cpp:2045
@@ -4433,6 +4439,9 @@ codes:
     - rotation_rad
     - bound_translation_m
     - bound_rotation_rad
+    - actual_position
+    - min_position
+    - max_position
     - stop_motion
     - detach
   carried_object_lost_signal_unavailable:
@@ -8750,6 +8759,15 @@ codes:
     note: text forms lit1
     reasons:
     - gripper_lifecycle_unscheduled
+  gripper_part_not_held:
+    arm: gripper_opening
+    members: [target_position, actual_position, min_position, max_position, angular]
+    producers: [manyforge_ros2_control_execution/src/ros2_gripper_command_backend.cpp:1310]
+    reasons:
+    - gripper_stopped_short
+    - gripper_opening_below_range
+    - gripper_opening_above_range
+    - gripper_no_contact
   gripper_result_failed:
     producers:
     - manyforge_ros2_control_execution/src/ros2_gripper_command_backend.cpp:1162
@@ -20071,6 +20089,9 @@ codes:
     producers:
     - manyforge_roboplan/src/ros_simulation_control.cpp:112
   simulation_not_playing:
+    arm: component_reference
+    members:
+    - component_id
     reasons:
     - simulation_not_playing
     producers:
@@ -26231,6 +26252,15 @@ arms:
         type: unsigned
         presence: omittable
         note: OD-541 (4), carried_object_tcp_limit_reached
+      actual_position:
+        type: number
+        presence: omittable
+      min_position:
+        type: number
+        presence: omittable
+      max_position:
+        type: number
+        presence: omittable
   scene_selection:
     members:
       entry_display:
@@ -27101,3 +27131,10 @@ arms:
       core_dumped: {type: bool, presence: omittable}
       late_by_ns: {type: unsigned, presence: omittable, note: "how long after it was due the check ended; in the ended condition the worst of all"}
       period_ns: {type: unsigned, presence: omittable, note: "the check period"}
+  gripper_opening:
+    members:
+      target_position: {type: number, presence: omittable}
+      actual_position: {type: number, presence: omittable}
+      min_position: {type: number, presence: omittable}
+      max_position: {type: number, presence: omittable}
+      angular: {type: bool, presence: omittable}
