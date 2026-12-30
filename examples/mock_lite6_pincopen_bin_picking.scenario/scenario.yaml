@@ -7,11 +7,11 @@
   "description": "Mock • PincOpen picks one capped marker, places it and checks for an empty bin.",
   "members": {
     "deployment.yaml": "sha256:27ca8b00776dc1c71c15ebe1013a0c12d40535b205ceb1465e20cccc9f56a71c",
-    "program.yaml": "sha256:feed7d9d6e6cbcb1d6c452aecc3462752c48818c4ad4c24e8a760c06963bf037"
+    "program.yaml": "sha256:6a3f9a5f6a32d6083ac196533e809d7b1b4c915ef09578c0198d12adef56f29f"
   },
   "name": "mock_lite6_pincopen_bin_picking",
   "saved_status": {
-    "checked_content_digest": "sha256:5884255cacf581d67e43dfd6a1b03ceaceb73abe41bb80824fdbd031aaaa1f36",
+    "checked_content_digest": "sha256:55192b84f98d168a1ddde1cbef8f6c2f563c4c599bca738ba5d55ca1207d373c",
     "last_known_status": "unknown",
     "manyforge_version": "0.5.0"
   },
@@ -147,14 +147,6 @@
         "source_id": "component:pincopen:resource:package://manyforge_example_models/models/pincopen/meshes/po_right_jaw_visual.stl"
       },
       {
-        "content_digest": "sha256:0b0258be8ac3f112eea5a3e0e286a65e7860fd108ba3e70a8e819c3c1326bcc7",
-        "source_id": "component:pincopen:resource:package://manyforge_example_models/models/pincopen/meshes/po_right_pad_collision.stl"
-      },
-      {
-        "content_digest": "sha256:1cc2ac72999028e44e460249368ba33edd4585b9c5729d667432586507251d01",
-        "source_id": "component:pincopen:resource:package://manyforge_example_models/models/pincopen/meshes/po_right_pad_visual.stl"
-      },
-      {
         "content_digest": "sha256:7f715ab8d44a0a33012aee72ad840aeb4a750ce2750e05a94509dfc6cbcb14c9",
         "source_id": "component:pincopen:resource:package://manyforge_example_models/models/pincopen/meshes/po_right_rocker_collision.stl"
       },
@@ -167,7 +159,7 @@
         "source_id": "component:pincopen:srdf"
       },
       {
-        "content_digest": "sha256:f04ba523a43d9a40c6394708b10682112d4c5f088f60f2bcee60f313a661081b",
+        "content_digest": "sha256:8c3ea4d81899bc62881a0d6470502c8344ba5b1e920a7625b8e8cd775df4f98a",
         "source_id": "component:pincopen:urdf"
       }
     ],

@@ -269,9 +269,14 @@
                                         "tcp_endpoint": {
                                           "kind": "current"
                                         },
+                                        "tool_part_held": {
+                                          "expected_position": 0.112,
+                                          "max_position": 0.17,
+                                          "min_position": 0.09
+                                        },
                                         "tool_position": {
                                           "kind": "angular_rad",
-                                          "value_rad": 0.21
+                                          "value_rad": 0.07
                                         },
                                         "tool_target": {
                                           "command_target_id": "gripper",
@@ -365,9 +370,15 @@
                                       "node_id": "gripper.command_position",
                                       "parameters": {
                                         "command_duration_s": 1.5,
+                                        "completion_timeout_s": 13.5,
                                         "max_effort": {
                                           "kind": "angular_newton_meter",
                                           "value_nm": 0.4
+                                        },
+                                        "part_held": {
+                                          "expected_position": 0.112,
+                                          "max_position": 0.17,
+                                          "min_position": 0.09
                                         },
                                         "target": {
                                           "command_target_id": "gripper",
