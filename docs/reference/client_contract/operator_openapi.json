@@ -8813,6 +8813,9 @@
             "$ref": "#/components/schemas/manyforge_link_ErrorDetailsHostEvent"
           },
           {
+            "$ref": "#/components/schemas/manyforge_link_ErrorDetailsGripperOpening"
+          },
+          {
             "$ref": "#/components/schemas/manyforge_link_ErrorDetailsNone"
           }
         ]
@@ -11238,6 +11241,28 @@
         "required": [],
         "type": "object"
       },
+      "manyforge_link_ErrorDetailsGripperOpening": {
+        "additionalProperties": false,
+        "properties": {
+          "actual_position": {
+            "type": "number"
+          },
+          "angular": {
+            "type": "boolean"
+          },
+          "max_position": {
+            "type": "number"
+          },
+          "min_position": {
+            "type": "number"
+          },
+          "target_position": {
+            "type": "number"
+          }
+        },
+        "required": [],
+        "type": "object"
+      },
       "manyforge_link_ErrorDetailsHostEvent": {
         "additionalProperties": false,
         "properties": {
@@ -13393,6 +13418,9 @@
       "manyforge_link_ErrorDetailsScenePose": {
         "additionalProperties": false,
         "properties": {
+          "actual_position": {
+            "type": "number"
+          },
           "bound_rotation_rad": {
             "type": "number"
           },
@@ -13439,11 +13467,17 @@
             "minimum": 0,
             "type": "integer"
           },
+          "max_position": {
+            "type": "number"
+          },
           "measured_entity": {
             "type": "string"
           },
           "measured_link": {
             "type": "string"
+          },
+          "min_position": {
+            "type": "number"
           },
           "model_instance_id": {
             "type": "string"
@@ -14626,6 +14660,7 @@
                     "real_pneumatic_io_not_wired",
                     "robot_flange_tcp_missing",
                     "sensor_configuration_invalid",
+                    "simulation_not_playing",
                     "tool_lane_required",
                     "tool_pneumatic_io_required"
                   ]
@@ -16429,6 +16464,32 @@
             }
           },
           {
+            "if": {
+              "properties": {
+                "code": {
+                  "enum": [
+                    "gripper_part_not_held"
+                  ]
+                },
+                "details": {
+                  "not": {
+                    "type": "null"
+                  }
+                }
+              },
+              "required": [
+                "code"
+              ]
+            },
+            "then": {
+              "properties": {
+                "details": {
+                  "$ref": "#/components/schemas/manyforge_link_ErrorDetailsGripperOpening"
+                }
+              }
+            }
+          },
+          {
             "else": {
               "properties": {
                 "details": {
@@ -16544,6 +16605,7 @@
                         "real_pneumatic_io_not_wired",
                         "robot_flange_tcp_missing",
                         "sensor_configuration_invalid",
+                        "simulation_not_playing",
                         "tool_lane_required",
                         "tool_pneumatic_io_required",
                         "component_adapter_load_failed",
@@ -17100,7 +17162,8 @@
                         "execution_host_shutdown_step_incomplete",
                         "planner_worker_exited",
                         "retired_composition_not_released",
-                        "runtime_collision_checks_late"
+                        "runtime_collision_checks_late",
+                        "gripper_part_not_held"
                       ]
                     }
                   },
@@ -17462,6 +17525,7 @@
                     "real_pneumatic_io_not_wired",
                     "robot_flange_tcp_missing",
                     "sensor_configuration_invalid",
+                    "simulation_not_playing",
                     "tool_lane_required",
                     "tool_pneumatic_io_required"
                   ]
@@ -19260,6 +19324,32 @@
             }
           },
           {
+            "if": {
+              "properties": {
+                "details": {
+                  "not": {
+                    "type": "null"
+                  }
+                },
+                "reason_code": {
+                  "enum": [
+                    "gripper_part_not_held"
+                  ]
+                }
+              },
+              "required": [
+                "reason_code"
+              ]
+            },
+            "then": {
+              "properties": {
+                "details": {
+                  "$ref": "#/components/schemas/manyforge_link_ErrorDetailsGripperOpening"
+                }
+              }
+            }
+          },
+          {
             "else": {
               "properties": {
                 "details": {
@@ -19375,6 +19465,7 @@
                         "real_pneumatic_io_not_wired",
                         "robot_flange_tcp_missing",
                         "sensor_configuration_invalid",
+                        "simulation_not_playing",
                         "tool_lane_required",
                         "tool_pneumatic_io_required",
                         "component_adapter_load_failed",
@@ -19931,7 +20022,8 @@
                         "execution_host_shutdown_step_incomplete",
                         "planner_worker_exited",
                         "retired_composition_not_released",
-                        "runtime_collision_checks_late"
+                        "runtime_collision_checks_late",
+                        "gripper_part_not_held"
                       ]
                     }
                   },
@@ -23084,7 +23176,12 @@
           "pick_vertical_plane_axis_undefined",
           "carried_object_physical_parent_ambiguous",
           "motion_reference_axis_upright",
-          "pick_offset_candidate_alignment"
+          "pick_offset_candidate_alignment",
+          "gripper_stopped_short",
+          "gripper_opening_below_range",
+          "gripper_opening_above_range",
+          "gripper_no_contact",
+          "gripper_left_held_range"
         ],
         "type": "string"
       },
@@ -28016,6 +28113,9 @@
                 "type": "null"
               }
             ]
+          },
+          "part_held": {
+            "$ref": "#/components/schemas/manyforge_link_PartHeldRange"
           },
           "position": {
             "$ref": "#/components/schemas/manyforge_link_HistJournalCapabilityPayloadCommandValuePosition"
@@ -43093,6 +43193,26 @@
           "catalog_id",
           "content_version",
           "environment_digest"
+        ],
+        "type": "object"
+      },
+      "manyforge_link_PartHeldRange": {
+        "additionalProperties": false,
+        "properties": {
+          "expected_position": {
+            "type": "number"
+          },
+          "max_position": {
+            "type": "number"
+          },
+          "min_position": {
+            "type": "number"
+          }
+        },
+        "required": [
+          "min_position",
+          "max_position",
+          "expected_position"
         ],
         "type": "object"
       },

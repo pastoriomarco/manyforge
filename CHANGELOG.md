@@ -11,6 +11,14 @@ formats; such changes are listed explicitly.
 
 ### Added
 
+- A Close step of a position gripper can set the finger positions at which a
+  part counts as held. A close that ends outside the range fails the step.
+  The system input `workpiece_grasped.<command_target_id>` then reports the
+  grip to nodes and rules. If the fingers leave the range while the part is
+  attached, the configured grasp loss response applies and the part stays
+  attached in the Scene until the operator or the Program detaches it. See
+  [Part held range](docs/authoring/GRIPPERS.md#part-held-range).
+
 - Failed pick and place plans show the contact rule, failed condition, sample
   index and progress along the move when recorded. Warnings and History
   distinguish an incomplete check from a confirmed collision.
@@ -26,6 +34,13 @@ formats; such changes are listed explicitly.
   Scenarios that use `model_source.jaw_geometry` require this version.
 
 ### Fixed
+
+- Stopping a component no longer raises an alarm that its process ended
+  unexpectedly. A process that ends before the stop is still reported.
+
+- Stopping a Program while it plans a straight-line move now ends the planning
+  and keeps the loaded planning scene. Before, the planner could be restarted
+  and the next plan had to load the scene again.
 
 - Place planning checks the retreat with the commanded gripper opening.
   Approach and descent still use the observed grip. The opening stroke itself
@@ -118,6 +133,18 @@ formats; such changes are listed explicitly.
   `mock_lite6_pincopen_bin_picking`.
 
 ### Changed
+
+- PincOpen uses separate finger and pad models in every Scenario. By default
+  only the pads may touch the part.
+
+- The Isaac gripper bridge is now a C++ program. When you update a source
+  workspace, delete the build and install folders of `manyforge_ros_bringup`
+  once before building.
+
+- A position gripper reporting a stalled action as successful under
+  `driver_result` now fails the step unless it has a part-held range or
+  a deployment stall window. Existing window checks still apply to steps
+  without a range.
 
 - Set read-only perception model folders in `model_folders` in the v4 site settings file. Unset `MANYFORGE_DEV_MODEL_ROOTS`.
 - The capped marker mesh moved. Repoint saved Scenarios that use the old path
