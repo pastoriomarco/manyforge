@@ -4124,6 +4124,9 @@ class HostComponentProcess final : public IComponentProcess {
     return core::Result<void>::Err(core::MakeError("component_process_stop_failed"));
   }
   [[nodiscard]] std::optional<std::string> exited() override { return process_->exited(); }
+  [[nodiscard]] std::optional<std::string> unexpected_exit() override {
+    return process_->unexpected_exit();
+  }
   [[nodiscard]] core::ExternalText output_tail() const override {
     return process_->output_tail_detail();
   }

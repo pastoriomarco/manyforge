@@ -32,6 +32,9 @@ class IComponentProcess {
   [[nodiscard]] virtual core::Result<void> stop() = 0;
   /// The exit reason once the process has exited; empty while it runs.
   [[nodiscard]] virtual std::optional<std::string> exited() = 0;
+  /// For State() faults only. A process that cannot distinguish an ordered
+  /// stop from a spontaneous exit reports every exit. Use exited() for liveness.
+  [[nodiscard]] virtual std::optional<std::string> unexpected_exit() { return exited(); }
   /// The last lines of its retained output for a fault's `output_tail`
   /// (bounded, memory only); empty when none.
   [[nodiscard]] virtual core::ExternalText output_tail() const = 0;

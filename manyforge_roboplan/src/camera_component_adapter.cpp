@@ -163,7 +163,7 @@ core::ComponentState CameraComponentAdapter::State(const std::int64_t now_ns) co
     return state;
   }
   // The driver is asked without the adapter's lock (it takes its own).
-  auto exit_reason = driver ? driver->exited() : std::nullopt;
+  auto exit_reason = driver ? driver->unexpected_exit() : std::nullopt;
   if (exit_reason) {
     // Only the current driver's exit counts: one that Prepare or Recover
     // replaced (and stopped) meanwhile reads as the current slot.

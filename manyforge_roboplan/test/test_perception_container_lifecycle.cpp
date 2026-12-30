@@ -544,6 +544,7 @@ class FakeContainer final : public IComponentProcess {
     ++stop_attempts;
     if (stop_error) return core::Result<void>::Err(*stop_error);
     *stopped = true;
+    if (during_stop) during_stop();
     return core::Result<void>::Ok();
   }
   std::optional<std::string> exited() override {
@@ -585,6 +586,7 @@ class FakeContainer final : public IComponentProcess {
   /// Shared with the starter: Prepare and Recover destroy the container they
   /// replace, and a test reads its stop afterwards.
   std::shared_ptr<std::atomic<bool>> stopped = std::make_shared<std::atomic<bool>>(false);
+  std::function<void()> during_stop;
   int stop_attempts{};
   std::optional<core::ErrorDTO> stop_error;
   std::atomic<int> exit_reads{};
@@ -911,6 +913,28 @@ TEST(PerceptionContainerLifecycle, TheContainersExitIsTheFaultAndRecoverRestarts
   EXPECT_EQ(rig.starter->builds.size(), 2U);
   EXPECT_EQ(rig.starter->starts.size(), 2U);
   EXPECT_EQ(rig.adapter.State(2).lifecycle, core::ComponentLifecycle::kPrepared);
+}
+
+TEST(PerceptionContainerLifecycle, StateDuringContainerStopKeepsAnUnrequestedExit) {
+  for (const bool already_exited : {false, true}) {
+    Rig rig;
+    ASSERT_EQ(rig.adapter.Run(core::ComponentAction::kPrepare, {}).outcome,
+              core::ActionOutcome::kSucceeded);
+    auto *provider = rig.starter->containers.back();
+    // The starter only reports an exit reason for an unrequested exit.
+    if (already_exited) provider->Exit("the container exited with code 137");
+    bool read = false;
+    provider->during_stop = [&] {
+      const auto state = rig.adapter.State(1);
+      read = true;
+      EXPECT_EQ(static_cast<bool>(state.fault), already_exited);
+      if (state.fault) {
+        EXPECT_EQ(state.fault->code, core::FaultCode::kProcessExited);
+      }
+    };
+    ASSERT_TRUE(rig.adapter.RetireProcess().ok());
+    EXPECT_TRUE(read);
+  }
 }
 
 TEST(PerceptionContainerLifecycle, RetirementStopsWithoutPreparingANewGeneration) {

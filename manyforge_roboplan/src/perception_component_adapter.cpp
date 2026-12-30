@@ -631,7 +631,7 @@ core::ComponentState PerceptionComponentAdapter::State(const std::int64_t now_ns
     return state;
   }
   // The process is read without the adapter's lock (it takes its own).
-  auto exit_reason = process ? process->exited() : std::nullopt;
+  auto exit_reason = process ? process->unexpected_exit() : std::nullopt;
   if (exit_reason) {
     // Only the current process's exit counts: one that Prepare or Recover
     // replaced meanwhile reads as the current slot.

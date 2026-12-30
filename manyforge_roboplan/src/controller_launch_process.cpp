@@ -1086,6 +1086,13 @@ std::optional<std::string> ControllerLaunchProcess::exited() {
   return exit_;
 }
 
+std::optional<std::string> ControllerLaunchProcess::unexpected_exit() {
+  std::lock_guard lock(mutex_);
+  // begin_stop observes the leader under this lock before setting stopping_.
+  observe_exit_locked();
+  return unexpected_exit_observed_ ? exit_ : std::nullopt;
+}
+
 void ControllerLaunchProcess::watch_exit(std::weak_ptr<const std::function<void()>> on_exit) {
   {
     std::lock_guard lock(mutex_);

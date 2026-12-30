@@ -45,6 +45,7 @@ struct ProcessLog final {
   std::optional<std::string> exit;
   /// Runs in exited() (e.g. to hold a State() reader there).
   std::function<void()> on_exited;
+  std::function<void()> during_stop;
   std::string output_tail;
   bool refuse{};
 };
@@ -55,6 +56,11 @@ class FakeProcess final : public IComponentProcess {
   ~FakeProcess() override { ++log_->released; }
   core::Result<void> stop() override {
     ++log_->stopped;
+    if (log_->during_stop) {
+      ordered_exit = !log_->exit;
+      if (ordered_exit) log_->exit = "ordered stop";
+      log_->during_stop();
+    }
     log_->stop_threads.push_back(std::this_thread::get_id());
     if (log_->stop_error) return core::Result<void>::Err(*log_->stop_error);
     return core::Result<void>::Ok();
@@ -63,6 +69,11 @@ class FakeProcess final : public IComponentProcess {
     if (log_->on_exited) log_->on_exited();
     return log_->exit;
   }
+  std::optional<std::string> unexpected_exit() override {
+    if (ordered_exit) return std::nullopt;
+    return exited();
+  }
+  bool ordered_exit{};
   core::ExternalText output_tail() const override {
     core::ExternalText tail;
     tail.text = log_->output_tail;
@@ -304,6 +315,25 @@ TEST(AssistantComponentAdapter, HostExitIsAFaultThatRecoverClears) {
   state = f.adapter.State(f.clock->now());
   EXPECT_EQ(state.lifecycle, core::ComponentLifecycle::kPrepared);
   EXPECT_TRUE(state.endpoints.empty());
+}
+
+TEST(AssistantComponentAdapter, StateDuringStopOnlyReportsAnEarlierIndependentExit) {
+  for (const bool already_exited : {false, true}) {
+    Fixture f;
+    f.Prepare();
+    if (already_exited) f.log->exit = "exit code 3";
+    bool read = false;
+    f.log->during_stop = [&] {
+      const auto state = f.adapter.State(f.clock->now());
+      read = true;
+      EXPECT_EQ(static_cast<bool>(state.fault), already_exited);
+      if (state.fault) {
+        EXPECT_EQ(state.fault->code, core::FaultCode::kProcessExited);
+      }
+    };
+    ASSERT_TRUE(f.adapter.RetireProcess().ok());
+    EXPECT_TRUE(read);
+  }
 }
 
 TEST(AssistantComponentAdapter, RetirementStopsWithoutRestarting) {
