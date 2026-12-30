@@ -3,7 +3,7 @@
   Regenerate with:
     cd <repository-root>
     python3 scripts/regen-public-contracts.py mcp
-  Last regenerated: 2026-12-29 23:38:32 UTC
+  Last regenerated: 2026-12-30 07:16:49 UTC
   Generator source: scripts/regen-public-contracts.py:gen_mcp_api
 -->
 
@@ -25447,10 +25447,10 @@ Each definition is written once here; a tool's `#/$defs/<name>` or `#/definition
       "$ref": "#/definitions/manyforge_link_ErrorDetailsHostEvent"
     },
     {
-      "$ref": "#/definitions/manyforge_link_ErrorDetailsGripperOpening"
+      "$ref": "#/definitions/manyforge_link_ErrorDetailsNone"
     },
     {
-      "$ref": "#/definitions/manyforge_link_ErrorDetailsNone"
+      "$ref": "#/definitions/manyforge_link_ErrorDetailsGripperOpening"
     }
   ]
 }

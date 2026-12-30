@@ -8813,10 +8813,10 @@
             "$ref": "#/components/schemas/manyforge_link_ErrorDetailsHostEvent"
           },
           {
-            "$ref": "#/components/schemas/manyforge_link_ErrorDetailsGripperOpening"
+            "$ref": "#/components/schemas/manyforge_link_ErrorDetailsNone"
           },
           {
-            "$ref": "#/components/schemas/manyforge_link_ErrorDetailsNone"
+            "$ref": "#/components/schemas/manyforge_link_ErrorDetailsGripperOpening"
           }
         ]
       },

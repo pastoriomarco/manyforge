@@ -5504,8 +5504,8 @@ union ErrorDetails {
   part_key:ErrorDetailsPartKey (json: "part_not_listed"),
   observation_failure:ErrorDetailsObservationFailure (json: "observation_failed"),
   host_event:ErrorDetailsHostEvent (json: "automatic_goal_cancel_not_sent automatic_goal_cancel_sent component_driver_restarted component_process_killed controller_cycle_late execution_host_condition_ended execution_host_planned_stop_overrun execution_host_shutdown_step_incomplete planner_worker_exited retired_composition_not_released runtime_collision_checks_late"),
-  gripper_opening:ErrorDetailsGripperOpening (json: "gripper_part_not_held"),
-  none:ErrorDetailsNone (json: "")
+  none:ErrorDetailsNone (json: ""),
+  gripper_opening:ErrorDetailsGripperOpening (json: "gripper_part_not_held")
 }
 
 // --- hand-written (data/error_details.fbs.in) ---
