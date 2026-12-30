@@ -31,10 +31,14 @@ The fixed housing keeps its physical position.
 ## Mesh fidelity
 
 Each stock jaw has two closed collision meshes. The support has 372
-triangles and the pad has 242 on the left and 240 on the right. Their
+triangles and the pad has 242 on both sides. Their
 interface is at local Y = −4.75 mm on the left and +4.75 mm on the right.
-The visible pad uses the original Tip_Support surface. The two assembled
-jaws mirror each other across local Y. Both the transverse grip recess and the longitudinal
+The visible pad uses the original Tip_Support surface. Both jaws use the
+same stock pad files (po_left_pad_*). The right visual and collision
+geometries rotate 180° around jaw X. Jaw and pad frames stay unchanged.
+Compared with the former right meshes, bidirectional vertex and face
+centroid samples differ by at most 0.036 mm visually and 0.061 mm for
+collision. Both the transverse grip recess and the longitudinal
 groove remain open. Converting the whole jaw to a convex hull fills them.
 
 At local X = 25.27 mm and Z = 0, the left jaw's inner collision face is
@@ -44,10 +48,10 @@ the opposite Y signs. These are sample sections. Isaac Sim uses separate
 convex segments that approximate the transverse recess and bridge the
 longitudinal groove. Compare the simulated contacts separately.
 
-The complete set of 18 STLs occupies 1,975,212 bytes.
+The 16 stock STLs occupy 1,887,944 bytes.
 The visual reduction and the collision meshes were checked separately.
 
-For each visual surface, the comparison sampled every vertex and triangle
+For the original reduction before stock pad sharing, the comparison sampled every vertex and triangle
 centroid plus 150,000 points by area (seed 42), measuring distance to the
 nearest triangle on the other surface in both directions. The table gives
 the larger result across directions. These are sample estimates.

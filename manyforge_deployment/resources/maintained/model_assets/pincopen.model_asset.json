@@ -118,18 +118,6 @@
         "media_type": "model/stl"
       },
       {
-        "byte_size": 12084,
-        "content_digest": "sha256:0b0258be8ac3f112eea5a3e0e286a65e7860fd108ba3e70a8e819c3c1326bcc7",
-        "logical_uri": "asset://pincopen/meshes/po_right_pad_collision.stl",
-        "media_type": "model/stl"
-      },
-      {
-        "byte_size": 75184,
-        "content_digest": "sha256:1cc2ac72999028e44e460249368ba33edd4585b9c5729d667432586507251d01",
-        "logical_uri": "asset://pincopen/meshes/po_right_pad_visual.stl",
-        "media_type": "model/stl"
-      },
-      {
         "byte_size": 13084,
         "content_digest": "sha256:7f715ab8d44a0a33012aee72ad840aeb4a750ce2750e05a94509dfc6cbcb14c9",
         "logical_uri": "asset://pincopen/meshes/po_right_rocker_collision.stl",
@@ -148,8 +136,8 @@
         "media_type": "application/xml"
       },
       {
-        "byte_size": 7265,
-        "content_digest": "sha256:aa2792400d0d16ae409ed073a70ce667d9b58b98c1b858522daa02d4dbdee8d3",
+        "byte_size": 7351,
+        "content_digest": "sha256:72faf39e5556790388127204c798417378f6df2206eae3c7e8dfebbad11a8fac",
         "logical_uri": "asset://pincopen/model.urdf",
         "media_type": "application/xml"
       }
@@ -175,7 +163,7 @@
       "source_group_name": "pincopen"
     }
   ],
-  "model_revision": "sha256:42b378ac85ddfe420a6d9a83cf3176fe0d138146efe27a76cc8fd8a93e1f4db6",
+  "model_revision": "sha256:fcbbdc20e31d5fab6c41a18b5f1a956851a4e31178d801f413645ac978363eb8",
   "resource_role_bindings": [
     {
       "resource_role_id": "fingers",

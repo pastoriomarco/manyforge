@@ -85,7 +85,9 @@ def test_capture_materializes_only_the_selected_instance_and_prepares_it(tmp_pat
     resources = [resource["logical_uri"] for resource in b["resources"]]
     assert resources.count(uri) == 1
     assert not any("po_left_jaw_" in path for path in resources)
-    assert len(resources) == len(a["resources"]) - 5
+    # Two jaw resources and two shared pad resources become one custom mesh.
+    assert not any("_pad_" in path for path in resources)
+    assert len(resources) == len(a["resources"]) - 3
     for name in ("po_left_jaw", "po_left_pad", "po_right_pad"):
         link = updated.find(f"link[@name='{name}']")
         assert [node.get("filename") for node in link.iter("mesh")] == [uri, uri]
@@ -232,7 +234,7 @@ def test_capture_requires_an_opted_in_card_and_allowed_paths(tmp_path: Path) -> 
     assert failure.value.code == "parametric_tool_mesh_unavailable"
 
 
-@pytest.mark.parametrize("sides", [("left",), ("left", "right")])
+@pytest.mark.parametrize("sides", [("left",), ("right",), ("left", "right")])
 def test_remove_stock_pad_preserves_fingers_and_other_mounts(sides):
     profile = jaw_profile("pollen.pincopen")
     selection = validate_jaw_geometry(
@@ -245,7 +247,21 @@ def test_remove_stock_pad_preserves_fingers_and_other_mounts(sides):
     for side in ("left", "right"):
         assert f"po_{side}_jaw".encode() in robot
         for data in (robot, semantic):
-            assert (f"po_{side}_pad".encode() in data) == (side not in sides)
+            names = {value for node in ET.fromstring(data).iter()
+                     for value in node.attrib.values()}
+            assert (f"po_{side}_pad" in names) == (side not in sides)
+
+
+def test_stock_pad_uses_one_mesh_per_role_with_opposing_faces():
+    robot = ET.parse(_MODEL / "pincopen.urdf")
+    for role in ("visual", "collision"):
+        left, right = (robot.find(f"link[@name='po_{side}_pad']/{role}")
+                       for side in ("left", "right"))
+        assert left.find("origin") is None
+        assert right.find("origin").attrib == {"rpy": f"{math.pi} 0 0"}
+        left_mesh = left.find("geometry/mesh")
+        assert left_mesh.get("filename").endswith(f"po_left_pad_{role}.stl")
+        assert right.find("geometry/mesh").attrib == left_mesh.attrib
 
 
 @pytest.mark.parametrize("part", [{"finger": {"removed": True}}, {"pad": {"removed": True, **_PART}}])
