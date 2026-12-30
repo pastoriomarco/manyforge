@@ -893,6 +893,6 @@ def test_pose_source_launch_runs_the_observer_with_the_host_parameters() -> None
     assert (
         "pose_source_snapshot_publisher = "
         "manyforge_ros_bringup.pose_source_snapshot_publisher:main"
-    ) in (_REPOSITORY_ROOT / "manyforge_ros_bringup/setup.py").read_text(
+    ) in (_REPOSITORY_ROOT / "manyforge_ros_bringup/setup.cfg").read_text(
         encoding="utf-8"
     )

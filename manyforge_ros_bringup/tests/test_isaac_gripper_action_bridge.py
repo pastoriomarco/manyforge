@@ -1,233 +1,330 @@
-"""Tests for Isaac gripper bridge helper logic."""
+"""Exercise the installed Isaac transport with real actions and synthetic JointStates."""
 
-from __future__ import annotations
+from pathlib import Path
+import subprocess
+import time
+from uuid import uuid4
 
+from action_msgs.msg import GoalStatus
+from ament_index_python.packages import get_package_prefix
+from control_msgs.action import ParallelGripperCommand as Action
 import pytest
-
-from manyforge_ros_bringup.isaac_gripper_command import (
-    SettledCompletionWindow,
-    SingleGoalReservation,
-    coherent_joint_positions,
-    joint_state_contract_ready,
-    joint_positions_match,
-    log_readiness_transition,
-    map_gripper_positions,
-    select_pneumatic_effort,
-)
+import rclpy
+from rclpy.action import ActionClient
+from rclpy.qos import DurabilityPolicy, QoSProfile
+from sensor_msgs.msg import JointState
+from std_msgs.msg import Bool
+import yaml
 
 
-class _RecordingLogger:
-    def __init__(self) -> None:
-        self.records: list[tuple[str, str]] = []
-
-    def info(self, message: str) -> None:
-        self.records.append(("info", message))
-
-    def warning(self, message: str) -> None:
-        self.records.append(("warning", message))
+BRIDGES = Path(__file__).resolve().parents[2] / "manyforge_isaac_adapter/lane/gripper_bridges"
 
 
-def test_readiness_transition_logging_uses_stable_severity_paths() -> None:
-    logger = _RecordingLogger()
-
-    log_readiness_transition(
-        logger,
-        ready=False,
-        previous=None,
-        required_joint_names=["finger_joint"],
-    )
-    log_readiness_transition(
-        logger,
-        ready=True,
-        previous=False,
-        required_joint_names=["finger_joint"],
-    )
-    log_readiness_transition(
-        logger,
-        ready=False,
-        previous=True,
-        required_joint_names=["finger_joint"],
-    )
-
-    assert [level for level, _ in logger.records] == [
-        "info",
-        "info",
-        "warning",
-    ]
-    assert [message.split(":", 1)[0] for _, message in logger.records] == [
-        "Isaac gripper state contract not ready",
-        "Isaac gripper state contract ready",
-        "Isaac gripper state contract not ready",
-    ]
-    assert all("finger_joint" in message for _, message in logger.records)
+@pytest.fixture(params=["pincopen", "robotiq_2f_140", "lite_gripper"])
+def bridge(request):
+    path = BRIDGES / (request.param + ".yaml")
+    params = yaml.safe_load(path.read_text())["/**/manyforge_isaac_gripper_action_bridge"]["ros__parameters"]
+    ns = "/manyforge/test_" + uuid4().hex
+    executable = Path(get_package_prefix("manyforge_ros_bringup")) / "lib/manyforge_ros_bringup/isaac_gripper_action_bridge"
+    args = [str(executable), "--ros-args", "-r", "__ns:=" + ns, "--params-file", str(path)]
+    for name in ("action_name", "command_topic", "state_topic", "readiness_topic"):
+        args.extend(["-p", f"{name}:={ns}/{name}"])
+    args.extend(["-p", "state_freshness_timeout_s:=0.5"])
+    if request.function is test_orphan_timeout:
+        args.extend(["-p", "goal_timeout_s:=0.4"])
+    with rclpy.init(args=[]):
+        node = rclpy.create_node("test_gripper", namespace=ns)
+        process = subprocess.Popen(args)
+        try:
+            yield Probe(node, params)
+        finally:
+            node.destroy_node()
+            process.terminate()
+            try:
+                assert process.wait(timeout=5) == 0
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait()
+                raise
 
 
-def test_joint_state_normalization_rejects_ambiguous_or_invalid_samples() -> None:
-    assert coherent_joint_positions(["a", "b"], [1.0, 2.0]) == {
-        "a": 1.0,
-        "b": 2.0,
-    }
-    assert coherent_joint_positions(["a", "a"], [1.0, 1.0]) is None
-    assert coherent_joint_positions(["a", "b"], [1.0]) is None
-    assert coherent_joint_positions(["a"], [1.0, 2.0]) is None
-    assert coherent_joint_positions(["a"], [float("inf")]) is None
+class Probe:
+    def __init__(self, node, params):
+        self.node = node
+        self.params = params
+        self.names = params["completion_joint_names"]
+        self.ready = None
+        self.commands = []
+        self.states = node.create_publisher(JointState, "state_topic", 10)
+        self.sub = node.create_subscription(JointState, "command_topic", self.commands.append, 10)
+        node.create_subscription(Bool, "readiness_topic", lambda m: setattr(self, "ready", m.data),
+                                 QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL))
+        self.client = ActionClient(node, Action, "action_name")
+        assert self.client.wait_for_server(timeout_sec=10)
+        self.wait(lambda: self.ready is False and self.states.get_subscription_count()
+                  and self.sub.get_publisher_count())
+
+    def wait(self, condition, timeout=4):
+        deadline = time.monotonic() + timeout
+        while not condition():
+            assert time.monotonic() < deadline, "bridge observation timed out"
+            rclpy.spin_once(self.node, timeout_sec=0.01)
+
+    def done(self, future):
+        self.wait(future.done)
+        return future.result()
+
+    def goal(self, target):
+        goal = Action.Goal()
+        goal.command.position = [target]
+        return self.done(self.client.send_goal_async(goal))
+
+    def sample(self, target):
+        positions = [target * factor + offset for factor, offset in zip(
+            self.params["completion_multipliers"], self.params["completion_offsets"])]
+        return JointState(name=list(self.names), position=positions)
+
+    def send(self, value):
+        self.states.publish(self.sample(value))
 
 
-def test_gripper_goal_reservation_allows_only_one_active_goal() -> None:
-    reservation = SingleGoalReservation()
+def test_feedback_and_hold(bridge):
+    b = bridge
+    assert not b.goal(0.0).accepted
+    b.send(0.0)
+    b.wait(lambda: b.ready)
+    for problem in ("duplicate", "nan", "short", "missing"):
+        state = b.sample(0.0)
+        if problem == "duplicate":
+            state.name.append(state.name[0])
+            state.position.append(0.0)
+        elif problem == "nan":
+            state.position[0] = float("nan")
+        elif problem == "short":
+            state.position.pop()
+        else:
+            state.name.pop()
+            state.position.pop()
+        b.states.publish(state)
+        b.wait(lambda: not b.ready)
+        assert not b.goal(0.0).accepted
+        b.send(0.0)
+        b.wait(lambda: b.ready)
 
-    assert reservation.try_acquire()
-    assert not reservation.try_acquire()
-    reservation.release()
-    assert reservation.try_acquire()
-
-
-def test_select_pneumatic_effort_uses_close_effort_for_closed_target() -> None:
-    assert select_pneumatic_effort(
-        target_position=0.0,
-        open_position=0.0081,
-        closed_position=0.0,
-        open_effort=5.0,
-        close_effort=-5.0,
-    ) == pytest.approx(-5.0)
-
-
-def test_select_pneumatic_effort_uses_open_effort_for_open_target() -> None:
-    assert select_pneumatic_effort(
-        target_position=0.0081,
-        open_position=0.0081,
-        closed_position=0.0,
-        open_effort=5.0,
-        close_effort=-5.0,
-    ) == pytest.approx(5.0)
-
-
-def test_map_gripper_positions_preserves_nominal_joint_target() -> None:
-    assert map_gripper_positions(
-        command_position=0.0081,
-        multipliers=[1.0],
-        offsets=[0.0],
-    ) == pytest.approx([0.0081])
-
-
-def test_robotiq_completion_mapping_requires_every_mimic_joint() -> None:
-    names = [
-        "finger_joint",
-        "left_inner_finger_joint",
-        "left_inner_knuckle_joint",
-        "right_inner_knuckle_joint",
-        "right_outer_knuckle_joint",
-        "right_inner_finger_joint",
-    ]
-    targets = map_gripper_positions(
-        command_position=0.55,
-        multipliers=[1.0, 1.0, -1.0, -1.0, -1.0, 1.0],
-        offsets=[0.0] * 6,
-    )
-    observed = dict(zip(names, targets))
-
-    assert joint_positions_match(observed, names, targets, tolerance=0.01)
-    observed["right_outer_knuckle_joint"] = 0.0
-    assert not joint_positions_match(observed, names, targets, tolerance=0.01)
-
-
-def test_gripper_state_contract_requires_complete_finite_topology() -> None:
-    required = ["finger_joint", "right_inner_finger_joint"]
-
-    assert joint_state_contract_ready(
-        {"finger_joint": 0.1, "right_inner_finger_joint": 0.1}, required
-    )
-    assert not joint_state_contract_ready({"finger_joint": 0.1}, required)
-    assert not joint_state_contract_ready(
-        {"finger_joint": 0.1, "right_inner_finger_joint": float("nan")}, required
-    )
+    b.wait(lambda: not b.ready)  # stopped simulation, last state is stale
+    assert not b.goal(0.0).accepted
+    target = 0.0081 if len(b.names) == 1 else 0.25
+    b.send(target)
+    b.wait(lambda: b.ready)
+    goal = b.goal(target)
+    assert goal.accepted
+    result = goal.get_result_async()
+    b.wait(lambda: len(b.commands) >= 2)
+    assert list(b.commands[-1].name) == b.params["command_joint_names"]
+    assert list(b.commands[-1].position) == [target]
+    assert not result.done()  # a pre-command sample never completes a goal
+    if len(b.names) > 1:
+        assert len(b.names) == 6
+        b.send(target)
+        assert not b.goal(target).accepted
+        b.wait(lambda: not b.ready)
+        assert not result.done()  # one matching sample cannot settle
+        for _ in range(5):
+            lag = b.sample(target)
+            lag.position[-1] += 0.1
+            b.states.publish(lag)
+            count = len(b.commands)
+            b.wait(lambda: len(b.commands) > count)
+        assert not result.done()
+    for _ in range(b.params["completion_min_samples"]):
+        b.send(target)
+    response = b.done(result)
+    assert response.status == GoalStatus.STATUS_SUCCEEDED
+    assert response.result.reached_goal and not response.result.stalled
+    count = len(b.commands)
+    b.wait(lambda: len(b.commands) >= count + 2)
+    assert list(b.commands[-1].position) == [target]
 
 
-def test_completion_window_requires_distinct_samples_and_elapsed_settle_time() -> None:
-    window = SettledCompletionWindow(settle_time_s=0.1, min_samples=3)
-
-    assert not window.observe(now=1.0, generation=10, matches=True)
-    assert not window.observe(now=1.04, generation=10, matches=True)
-    assert not window.observe(now=1.05, generation=11, matches=True)
-    assert window.observe(now=1.11, generation=12, matches=True)
-
-
-def test_completion_window_resets_after_any_linkage_mismatch() -> None:
-    window = SettledCompletionWindow(settle_time_s=0.05, min_samples=2)
-
-    assert not window.observe(now=1.0, generation=1, matches=True)
-    assert not window.observe(now=1.1, generation=2, matches=False)
-    assert not window.observe(now=1.2, generation=3, matches=True)
-    assert window.observe(now=1.26, generation=4, matches=True)
-
-
-def test_completion_window_ignores_precommand_and_out_of_order_samples() -> None:
-    window = SettledCompletionWindow(
-        settle_time_s=0.0,
-        min_samples=2,
-        last_generation=10,
-    )
-
-    assert not window.observe(now=1.0, generation=10, matches=True)
-    assert not window.observe(now=1.1, generation=9, matches=True)
-    assert not window.observe(now=1.2, generation=11, matches=True)
-    assert window.observe(now=1.3, generation=12, matches=True)
+def test_cancel_during_republish(bridge):
+    b = bridge
+    actual = 0.0081 if len(b.names) == 1 else 0.153
+    target = 0.0 if len(b.names) == 1 else 0.117
+    b.send(actual)
+    b.wait(lambda: b.ready)
+    goal = b.goal(target)
+    assert goal.accepted
+    result = goal.get_result_async()
+    b.wait(lambda: len(b.commands) >= 2)
+    assert list(b.commands[-1].position) == [target]
+    assert b.done(goal.cancel_goal_async()).goals_canceling
+    response = b.done(result)
+    assert response.status == GoalStatus.STATUS_CANCELED
+    assert not response.result.reached_goal and not response.result.stalled
+    b.wait(lambda: any(m.position[0] == actual for m in b.commands))
+    b.wait(lambda: not b.ready)
+    positions = [m.position[0] for m in b.commands]
+    assert positions[positions.index(actual):] == [actual]
 
 
-def test_completion_mapping_rejects_non_finite_evidence() -> None:
-    assert not joint_positions_match(
-        {"finger_joint": float("nan")},
-        ["finger_joint"],
-        [0.5],
-        tolerance=0.04,
-    )
-
-    with pytest.raises(ValueError, match="command_position must be finite"):
-        map_gripper_positions(float("nan"), [1.0], [0.0])
-
-
-def test_gripper_hold_and_readiness_no_longer_depend_on_arm_gate() -> None:
-    from types import SimpleNamespace
-    import threading
-    from manyforge_ros_bringup.isaac_gripper_action_bridge import IsaacGripperActionBridge
-
-    writes: list[list[float]] = []
-    ready_updates: list[bool] = []
-    bridge = SimpleNamespace(
-        _lock=threading.Lock(), _active_target_positions=[0.25],
-        _publish_command=writes.append,
-        _publish_readiness_if_due=lambda: ready_updates.append(True),
-    )
-    IsaacGripperActionBridge._reconcile(bridge)
-    assert writes == [[0.25]]
-    assert ready_updates == [True]
-    bridge._active_target_positions = None
-    IsaacGripperActionBridge._reconcile(bridge)
-    assert writes == [[0.25]]
-    assert ready_updates == [True, True]
+def test_sigterm_with_active_goal(bridge):
+    b = bridge
+    b.send(0.0)
+    b.wait(lambda: b.ready)
+    goal = b.goal(0.1)
+    assert goal.accepted
+    b.wait(lambda: len(b.commands) >= 2)
+    assert not goal.get_result_async().done()
+    # Fixture sends SIGTERM with the goal outstanding and verifies exit code 0.
 
 
-def test_cancel_holds_current_fingers_before_accepting() -> None:
-    """Like the stock controller, the accepted cancel already holds."""
-    from types import SimpleNamespace
-    import threading
-    from rclpy.action import CancelResponse
-    from manyforge_ros_bringup.isaac_gripper_action_bridge import IsaacGripperActionBridge
+def test_orphan_timeout(bridge):
+    b = bridge
+    b.send(0.0)
+    b.wait(lambda: b.ready)
+    goal = b.goal(0.1)
+    assert goal.accepted
+    response = b.done(goal.get_result_async())
+    assert response.status == GoalStatus.STATUS_ABORTED
+    assert not response.result.stalled and not response.result.reached_goal
+    b.wait(lambda: not b.ready)
+    assert b.commands
+    count = len(b.commands)
+    until = time.monotonic() + 0.2
+    b.wait(lambda: time.monotonic() >= until)
+    assert len(b.commands) == count
 
-    writes: list[list[float]] = []
-    bridge = SimpleNamespace(
-        _lock=threading.Lock(), _goal_cancelled=False,
-        _active_target_positions=[0.0],
-        _latest_positions={"finger_joint": 0.31, "left_inner_finger_joint": -0.31},
-        _commanded_joint="finger_joint",
-        _command_multipliers=[1.0], _command_offsets=[0.0],
-        _publish_command=writes.append,
-        _publish_readiness_if_due=lambda: None,
-    )
-    assert IsaacGripperActionBridge._cancel_callback(bridge, object()) == CancelResponse.ACCEPT
-    assert writes == [[0.31]]
-    assert bridge._goal_cancelled is True
-    assert bridge._active_target_positions is None
-    # The periodic reconcile no longer republishes the old target.
-    IsaacGripperActionBridge._reconcile(bridge)
-    assert writes == [[0.31]]
+
+@pytest.mark.parametrize("bridge", ["pincopen"], indirect=True)
+def test_stall_requires_measured_travel_and_continuous_simulation_time(bridge):
+    b = bridge
+    stamp_ms = 100
+
+    def send(position, delta=50, missing=False):
+        nonlocal stamp_ms
+        stamp_ms += delta
+        message = b.sample(position)
+        message.header.stamp.sec, ms = divmod(stamp_ms, 1000)
+        message.header.stamp.nanosec = ms * 1_000_000
+        message.position[-1] += 0.02  # loaded flex, not a missing joint
+        if missing:
+            message.name.pop()
+            message.position.pop()
+        b.states.publish(message)
+        rclpy.spin_once(b.node, timeout_sec=0.01)
+
+    def sync():
+        count = len(b.commands)
+        b.wait(lambda: len(b.commands) >= count + 2)
+        assert not result.done()
+
+    send(0.25)
+    b.wait(lambda: b.ready)
+    goal = b.goal(0.117)
+    assert goal.accepted
+    result = goal.get_result_async()
+    for _ in range(13):
+        send(0.25)  # command latency, no travel
+    sync()
+    for i in range(12):
+        send(0.25 - 0.006 * (i + 1))  # still moving
+    sync()
+    for _ in range(8):
+        send(0.153)
+    send(0.153, missing=True)
+    b.wait(lambda: not b.ready)
+    for _ in range(6):
+        send(0.153)
+    sync()
+    for _ in range(13):
+        send(0.153, delta=0)  # repeated frozen stamp
+    sync()
+    send(0.153, delta=800)  # no samples in the gap
+    for _ in range(9):
+        send(0.153)
+    sync()
+    for _ in range(3):
+        send(0.153)
+    response = b.done(result)
+    assert response.status == GoalStatus.STATUS_SUCCEEDED
+    assert response.result.stalled and not response.result.reached_goal
+    assert list(response.result.state.position) == [0.153]
+    count = len(b.commands)
+    b.wait(lambda: len(b.commands) >= count + 2)
+    assert list(b.commands[-1].position) == [0.117]
+
+
+@pytest.mark.parametrize("bridge", ["pincopen"], indirect=True)
+@pytest.mark.parametrize("start,target,measured", [(0.25, 0.117, 0.122), (0.117, 0.25, 0.245)])
+def test_within_tolerance_keeps_command_in_either_direction(bridge, start, target, measured):
+    b = bridge
+    b.send(start)
+    b.wait(lambda: b.ready)
+    goal = b.goal(target)
+    assert goal.accepted
+    result = goal.get_result_async()
+    for _ in range(b.params["completion_min_samples"]):
+        b.send(measured)
+    response = b.done(result)
+    assert response.status == GoalStatus.STATUS_SUCCEEDED
+    assert response.result.reached_goal and not response.result.stalled
+    assert list(response.result.state.position) == [measured]
+    count = len(b.commands)
+    b.wait(lambda: len(b.commands) >= count + 2)
+    assert list(b.commands[-1].position) == [target]
+
+
+@pytest.mark.parametrize("bridge", ["pincopen"], indirect=True)
+@pytest.mark.parametrize("interruption", ["none", "gap", "drift", "different_target"])
+@pytest.mark.parametrize("first_result", ["cancel", "stall"])
+def test_stationary_retry_needs_continuous_feedback(bridge, interruption, first_result):
+    b = bridge
+    stamp = 0
+
+    def send(position, delta=50):
+        nonlocal stamp
+        stamp += delta
+        message = b.sample(position)
+        message.header.stamp.sec, ms = divmod(stamp, 1000)
+        message.header.stamp.nanosec = ms * 1_000_000
+        b.states.publish(message)
+        rclpy.spin_once(b.node, timeout_sec=0.01)
+
+    send(0.25)
+    b.wait(lambda: b.ready)
+    first = b.goal(0.0)
+    assert first.accepted
+    result = first.get_result_async()
+    send(0.123)
+    b.wait(lambda: len(b.commands) >= 2)
+    if first_result == "cancel":
+        assert b.done(first.cancel_goal_async()).goals_canceling
+        assert b.done(result).status == GoalStatus.STATUS_CANCELED
+        b.wait(lambda: b.commands[-1].position[0] == 0.123)
+    else:
+        for _ in range(14):
+            send(0.123)
+        response = b.done(result)
+        assert response.status == GoalStatus.STATUS_SUCCEEDED
+        assert response.result.stalled and not response.result.reached_goal
+    if interruption == "drift":
+        # Returning to the original opening cannot restore the retry.
+        send(0.120)
+    send(0.123, 800 if interruption == "gap" else 50)
+    retry = b.goal(0.02 if interruption == "different_target" else 0.0)
+    assert retry.accepted
+    result = retry.get_result_async()
+    for i in range(14):
+        send(0.123 + (i % 2) * 0.0004)
+        if i == 8:  # 400 ms of feedback cannot confirm another stall.
+            assert not result.done()
+    if interruption != "none":
+        count = len(b.commands)
+        b.wait(lambda: len(b.commands) >= count + 2)
+        assert not result.done()
+        assert b.done(retry.cancel_goal_async()).goals_canceling
+        assert b.done(result).status == GoalStatus.STATUS_CANCELED
+    else:
+        response = b.done(result)
+        assert response.status == GoalStatus.STATUS_SUCCEEDED
+        assert response.result.stalled and not response.result.reached_goal
