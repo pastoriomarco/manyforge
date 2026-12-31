@@ -133,8 +133,9 @@ without explicit authorization.
    `manyforge_xarm_control/vendor/driver.yaml`) is on the fork's
    `lyrical-no-gazebo` branch. For `v0.5.1`:
    `3654c9afef9c51c3bd6723d65ccecca166bc38b0`.
-4. Build a release candidate and run the gates on it (below), then squash-merge
-   `dev` into `main` and tag
+4. Build a release candidate and run the gates on it (below), then merge `dev`
+   into `main` with a merge commit (never a squash, which would cut the link
+   between the two branches) and tag
    `vX.Y.Z` (for this release `v0.5.1`; `v0.5.0` is `main` at `463a7d02`,
    `v0.4.2` is `main` at `c901004b`,
    `v0.4.1` is `main` at `15609ff5`,
@@ -181,8 +182,8 @@ a candidate built from `dev`, before any release tag exists:
    tag and digest.
 4. Pull it on the test machine, on x86 or arm64 (Docker picks the platform):
    `docker pull ghcr.io/pastoriomarco/manyforge:dev-<12-char sha>`.
-5. Run the gates on that image. When they pass, squash-merge `dev` into `main`
-   and put the release tag on the `main` commit whose tree matches the tested
+5. Run the gates on that image. When they pass, merge `dev` into `main` with a
+   merge commit and put the release tag on the `main` commit whose tree matches the tested
    candidate (compare trees, not commit SHAs: `git rev-parse <commit>^{tree}`);
    the tag build publishes `<VERSION>`.
 
