@@ -223,6 +223,7 @@ table SimulationEntityPoseObservation {
   source:SimulationPoseSource (required);
 }
 /// The observation kind (SRP:226-240), discriminated by `kind`.
+// Tag 3 is retired. Assign the next kind an explicit value of 4.
 union PoseObservationKind {
   detection3d_pose:Detection3dPoseObservation,
   simulation_entity_pose:SimulationEntityPoseObservation

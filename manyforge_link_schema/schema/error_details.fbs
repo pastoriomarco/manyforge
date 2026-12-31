@@ -5018,12 +5018,25 @@ table ErrorDetailsScenePose {
   initialization_state:string (omittable, capacity: "identity");
   /// manager_daemon.cpp:7882
   policy_id:string (omittable, capacity: "identity");
+  carrier_link:string (deprecated);
+  reference_link:string (deprecated);
+  holder_command_target_id:string (deprecated);
+  holder_component_id:string (deprecated);
+  gripper_link:string (deprecated);
+  measured_entity:string (deprecated);
+  measured_link:string (deprecated);
+  frame_role_id:string (deprecated);
+  model_instance_id:string (deprecated);
   /// OD-525 (1)
   carried_object_attachment_id:string (omittable, capacity: "identity");
   /// OD-525 (1)
   controllable_component_id:string (omittable, capacity: "identity");
   /// OD-525 (1)
   command_target_id:string (omittable, capacity: "identity");
+  translation_m:double = null (deprecated);
+  rotation_rad:double = null (deprecated);
+  bound_translation_m:double = null (deprecated);
+  bound_rotation_rad:double = null (deprecated);
   /// OD-525 (1)
   stop_motion:bool = null (omittable);
   /// OD-525 (1)

@@ -283,6 +283,7 @@ table SceneAttachCarriedObjectOnGraspLost {
   raise_alarm:bool = null (omittable);
   stop_motion:bool = null (omittable);
   set_key:NullableString (omittable);
+  detach:bool = null (deprecated);
   detach_on_overclose:bool = null (omittable);
 }
 
@@ -665,6 +666,8 @@ table MotionProbeSearchDefaults {
 /// The catalog defaults of entries.scene.attach_carried_object (spread into its
 /// rows' `default` members, common.fbs `json_spread`).
 table SceneAttachCarriedObjectDefaults {
+  grasp_lost_translation_m:double = null (deprecated);
+  grasp_lost_rotation_rad:double = null (deprecated);
   /// Catalog default of entries.scene.attach_carried_object.on_grasp_lost.
   on_grasp_lost:SceneAttachCarriedObjectOnGraspLost (nullable);
 }
@@ -1294,6 +1297,8 @@ table SceneAttachCarriedObjectParameters {
   carrier_frame:ActiveTcpCarrierFrame (omittable);
   /// Required: a literal or a value source.
   touch_bodies:[ComponentBodyRef] (omittable, capacity: 256);
+  grasp_lost_translation_m:double = null (deprecated);
+  grasp_lost_rotation_rad:double = null (deprecated);
   /// Catalog default: {"raise_alarm": true, "stop_motion": true, "set_key": null}.
   on_grasp_lost:SceneAttachCarriedObjectOnGraspLost (omittable);
 }

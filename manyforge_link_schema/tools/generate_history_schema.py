@@ -126,6 +126,7 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 
 from fbs_model import Schema, load  # noqa: E402
+from retired_fields import reserve_fields  # noqa: E402
 
 PACKAGE = HERE.parent
 SCHEMA_DIR = PACKAGE / "schema"
@@ -837,7 +838,8 @@ def render(gen: Generator, includes: list[str], about: list[str], verbatim: str 
         else:
             lines.append(f"table {d.name}{attrs_text(d.attrs)} {{")
             names = {f.name for f in d.fields}
-            for f in d.fields:
+            for index, f in enumerate(d.fields):
+                reserve_fields(lines, d.name, index)
                 lines.extend("  " + x for x in f.doc)
                 ftype = f"[{f.type}]" if f.vector else f.type
                 default = f" = {f.default}" if f.default is not None else ""

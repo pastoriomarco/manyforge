@@ -11,13 +11,8 @@ and enum fields only, without defaults or attributes other than `json`, and
 is used only as a vector element (`[S]`); it is kept in `Schema.tables` with
 `struct` set, and `Schema.kind` names it "struct".
 
-Every attribute must be declared (`attribute "name";`) or be one of the
-flatc built-ins the generator handles (`required`, `key`); anything else is
-refused, so an attribute the generator does not know never passes silently.
-`id` and `deprecated` are refused explicitly: the encoders and the test view
-use flatc's own vtable constants (`VT_*`), and a field is removed or reordered
-only through a reviewed evolution (regen.py's conform check against the
-released schema), not here.
+Explicit field ids are unsupported. A deprecated table field reserves
+its original wire slots but has no accessor, JSON member or view.
 """
 
 from __future__ import annotations
@@ -30,7 +25,7 @@ from pathlib import Path
 BUILTIN_ATTRIBUTES = {"required", "key"}
 # flatc built-ins refused: the evolution of a released schema goes through
 # regen.py's conform check, and the generator does not model them.
-REFUSED_ATTRIBUTES = {"id", "deprecated"}
+REFUSED_ATTRIBUTES = {"id"}
 
 SCALARS = {
     "bool": "bool", "byte": "std::int8_t", "ubyte": "std::uint8_t", "short": "std::int16_t",
@@ -83,6 +78,7 @@ class Field:
     vector: bool
     default: str | None  # literal text, "null" for an optional scalar
     attrs: dict[str, str]
+    slot: int = 0
 
     @property
     def json(self) -> str:
@@ -96,6 +92,7 @@ class Table:
     attrs: dict[str, str]
     file: str
     struct: bool = False
+    wire_slots: int = 0
 
 
 @dataclass
@@ -217,7 +214,7 @@ class _Parser:
         if got != tok:
             raise SchemaError(f"{self.file}: expected {tok!r}, got {got!r}")
 
-    def attrs(self, where: str) -> dict[str, str]:
+    def attrs(self, where: str, *, table_field: bool = False) -> dict[str, str]:
         out: dict[str, str] = {}
         if self.peek() != "(":
             return out
@@ -230,8 +227,12 @@ class _Parser:
                 value = self.next()
                 if value.startswith('"'):
                     value = bytes(value[1:-1], "utf-8").decode("unicode_escape")
+            if key == "deprecated":
+                if not table_field or value != "true":
+                    raise SchemaError(f"{where}: deprecated applies to table fields only")
+            else:
+                self.s.used.append((key, f"{self.file}: {where}"))
             out[key] = value
-            self.s.used.append((key, f"{self.file}: {where}"))
             if self.peek() == ",":
                 self.next()
         self.expect(")")
@@ -329,7 +330,7 @@ class _Parser:
             if self.peek() == "=":
                 self.next()
                 default = self.next()
-            fattrs = self.attrs(f"{name}.{fname}")
+            fattrs = self.attrs(f"{name}.{fname}", table_field=not struct)
             self.expect(";")
             if struct and (vector or default is not None or set(fattrs) - {"json"}):
                 raise SchemaError(f"{self.file}: {name}.{fname}: a struct field is a scalar or enum, "
@@ -381,10 +382,27 @@ def load(paths: list[Path]) -> Schema:
     replies(schema)  # every `reply` names a value of its `reply_union`
     for t in schema.tables.values():
         for f in t.fields:
+            f.slot = t.wire_slots
+            t.wire_slots += 2 if f.type in schema.enums and schema.enums[f.type].is_union else 1
+            if "deprecated" in f.attrs:
+                if len(f.attrs) != 1:
+                    raise SchemaError(f"{t.name}.{f.name}: deprecated must stand alone")
+                schema.descriptions.pop(f"{t.name}.{f.name}", None)
             if t.struct and (f.type not in SCALARS and (f.type not in schema.enums or schema.enums[f.type].is_union)):
                 raise SchemaError(f"{t.name}.{f.name}: a struct field is a scalar or enum")
             if f.type in schema.tables and schema.tables[f.type].struct and not f.vector:
                 raise SchemaError(f"{t.name}.{f.name}: a struct is used only as a vector element")
+        t.fields = [f for f in t.fields if "deprecated" not in f.attrs]
+    # flatc still needs the definitions of types referenced only by retired
+    # fields. Do not export empty models for those types in REST or bindings.
+    active = {f.type for t in schema.tables.values() for f in t.fields}
+    active.update(v.table for e in schema.enums.values() for v in e.values if v.table)
+    active.update(root for root, _ in schema.roots.values())
+    for name, table in list(schema.tables.items()):
+        if table.wire_slots and not table.fields and name not in active:
+            del schema.tables[name]
+            schema.order.remove(name)
+            schema.descriptions.pop(name, None)
     return schema
 
 

@@ -144,8 +144,18 @@ table SceneObject {
   observed_set:ObservedSetMembership (omittable);
 }
 
+table GraspLostBound {
+  rotation_rad:double (deprecated);
+  translation_m:double (deprecated);
+}
+table GraspLostCheck {
+  bound:GraspLostBound (deprecated);
+  on_grasp_lost:GraspLostResponse (deprecated);
+}
+
 /// Written only when not the defaults (EmplaceGraspLostResponse 606-645).
 table GraspLostResponse {
+  detach:bool (deprecated);
   raise_alarm:bool;
   set_key:string (nullable);
   stop_motion:bool;
@@ -162,6 +172,7 @@ table CarriedObjectAttachment {
   pose_in_carrier_frame:Pose (required);
   scene_resource_id:string (required);
   touch_body_roles:[string] (required);
+  grasp_lost_check:GraspLostCheck (deprecated);
   on_grasp_lost:GraspLostResponse (omittable);
 }
 
@@ -221,6 +232,7 @@ table AttachCarriedObjectOperation {
   frame_role_id:string (required);
   scene_resource_id:string (required);
   touch_body_roles:[string] (required);
+  grasp_lost_bound:GraspLostBound (deprecated);
   on_grasp_lost:GraspLostResponse (omittable);
   carrier_component_id:string (omittable);
 }

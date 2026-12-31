@@ -98,6 +98,7 @@ sys.path.insert(0, str(REPO / "manyforge_behavior"))
 import node_parameters_native  # noqa: E402
 from generate_link_schema import ABSENT_OR_NULL_MEMBERS  # noqa: E402
 from fbs_model import Enum, Schema, SchemaError, Table, load  # noqa: E402
+from retired_fields import reserve_fields  # noqa: E402
 from manyforge_behavior import interrupt_condition  # noqa: E402
 from manyforge_behavior.catalog import NodeCatalog  # noqa: E402
 from manyforge_behavior.catalog_schema import CatalogSchema  # noqa: E402
@@ -857,7 +858,8 @@ def render_fbs(gen: Generator, kinds: list[tuple[str, str]]) -> str:
             lines.append(f"table {decl.name}{_attrs_text(decl.attrs)} {{}}")
         else:
             lines.append(f"table {decl.name}{_attrs_text(decl.attrs)} {{")
-            for f in decl.fields:
+            for index, f in enumerate(decl.fields):
+                reserve_fields(lines, decl.name, index)
                 lines += ["  " + d for d in f.doc]
                 ftype = f"[{f.type}]" if f.vector else f.type
                 default = f" = {f.default}" if f.default is not None else ""

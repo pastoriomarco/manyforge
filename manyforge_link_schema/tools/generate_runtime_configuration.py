@@ -88,6 +88,7 @@ REPO = PACKAGE.parent
 sys.path.insert(0, str(HERE))
 
 from fbs_model import Enum, SchemaError, load  # noqa: E402
+from retired_fields import RETIRED_RUNTIME_TYPES, reserve_fields  # noqa: E402
 
 VALUE_DIR = REPO / "manyforge_deployment" / "resources" / "closed_schema" / "value"
 SCHEMA_PREFIX = "manyforge.value_schema.runtime."
@@ -632,6 +633,7 @@ def render_fbs(gen: Generator, schemas: list[ValueSchema], roots: list[str]) -> 
             vals.append(name + _attrs_text(attrs))
         lines.append(f"enum {decl.name} : ubyte {{ {', '.join(vals)} }}")
         lines.append("")
+    lines.extend([RETIRED_RUNTIME_TYPES, ""])
     for decl in _order(gen):
         lines += decl.doc
         if isinstance(decl, UnionDecl):
@@ -643,7 +645,8 @@ def render_fbs(gen: Generator, schemas: list[ValueSchema], roots: list[str]) -> 
             lines.append(f"table {decl.name} {{}}")
         else:
             lines.append(f"table {decl.name} {{")
-            for f in decl.fields:
+            for index, f in enumerate(decl.fields):
+                reserve_fields(lines, decl.name, index)
                 lines += ["  " + d for d in f.doc]
                 ftype = f"[{f.type}]" if f.vector else f.type
                 default = f" = {f.default}" if f.default is not None else ""

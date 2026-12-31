@@ -122,7 +122,7 @@ add_custom_command(
   COMMAND Python3::Interpreter "${LINK_TOOLS_DIR}/generate_node_parameters.py"
           --native-out "${LINK_GENERATED_ROOT}"
   DEPENDS "${LINK_TOOLS_DIR}/generate_node_parameters.py" "${LINK_TOOLS_DIR}/node_parameters_native.py"
-          "${LINK_TOOLS_DIR}/fbs_model.py" ${LINK_CATALOG_INPUTS} ${LINK_SCHEMA_FILES}
+          "${LINK_TOOLS_DIR}/fbs_model.py" "${LINK_TOOLS_DIR}/retired_fields.py" ${LINK_CATALOG_INPUTS} ${LINK_SCHEMA_FILES}
   COMMENT "generate_node_parameters.py --native-out"
   VERBATIM)
 
@@ -303,6 +303,7 @@ if(MANYFORGE_LINK_SCHEMA_BUILD_TESTING)
     COMMAND Python3::Interpreter "${LINK_TOOLS_DIR}/node_parameters_vectors.py" --out "${LINK_NODE_VECTORS}"
     DEPENDS "${LINK_TOOLS_DIR}/node_parameters_vectors.py" "${LINK_TOOLS_DIR}/generate_node_parameters.py"
             "${LINK_TOOLS_DIR}/node_parameters_native.py" "${LINK_TOOLS_DIR}/fbs_model.py"
+            "${LINK_TOOLS_DIR}/retired_fields.py"
             ${LINK_CATALOG_INPUTS} ${LINK_SCHEMA_FILES} ${LINK_EXAMPLE_PROGRAMS}
     COMMENT "node_parameters_vectors.py"
     VERBATIM)
