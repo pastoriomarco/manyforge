@@ -1320,6 +1320,9 @@ void EngineElements::ServeToday(const RoutedRequest &request, Reply reply, const
     mock_simulation = std::get<Offset<link::StartMockIoNodeSimulationReply>>(started);
     mock = true;
   }
+  // The Scene has already been replaced, even if the TCP reset itself fails.
+  const auto *reset = frame.body_as_run_reset_active_tcp();
+  if (reset && reset->scene_reloaded().value_or(false)) host_.ClosePerceptionRun(true);
   auto outcome = host_.Run(type, body, request.row->lane, encoder.builder(), stop);
   if (const auto *refusal = std::get_if<ReplyRefusal>(&outcome)) {
     RefuseStarted(reply, mock_simulation, refusal->error);
@@ -2487,7 +2490,7 @@ void EngineElements::CloseRun(const RoutedRequest &request, Reply reply, const s
   host_.ReleaseRunRuleWatches(run);
   EndRunMocks(run);
   facts_.close_run(run);
-  host_.ClosePerceptionRun();
+  host_.ClosePerceptionRun(false);
   if (router_ != nullptr) router_->CloseRun(run);
   auto &encoder = AnswerEncoder();
   encoder.Begin();

@@ -1431,7 +1431,7 @@ ExecutionCommandSurface::EngineHostPort::Perception(const std::string &component
   }
 }
 
-void ExecutionCommandSurface::EngineHostPort::ClosePerceptionRun() noexcept {
+void ExecutionCommandSurface::EngineHostPort::ClosePerceptionRun(bool scene_reloaded) noexcept {
   std::vector<std::shared_ptr<engine_elements::PerceptionElement>> elements;
   try {
     std::shared_lock composition_lock(surface_.composition_access_.mutex);
@@ -1444,7 +1444,7 @@ void ExecutionCommandSurface::EngineHostPort::ClosePerceptionRun() noexcept {
     return;
   }
   // Each list's own leaf mutex, outside the composition lock.
-  for (const auto &element : elements) element->parts.CloseRun();
+  for (const auto &element : elements) element->parts.CloseRun(scene_reloaded);
 }
 
 namespace {

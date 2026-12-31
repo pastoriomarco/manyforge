@@ -102,7 +102,8 @@ class PerceptionPartList final {
   void Replace(std::uint64_t observation, std::vector<ObservedPart> parts, ObservationKind kind);
   /// `close_run` (OD-465 (3)): the run's claims are released and the run
   /// counts as not observed; the parts and their failed marks stay.
-  void CloseRun();
+  /// A verified Scene reload discards the list but keeps observation numbering.
+  void CloseRun(bool scene_reloaded = false);
 
  private:
   std::size_t capacity_;

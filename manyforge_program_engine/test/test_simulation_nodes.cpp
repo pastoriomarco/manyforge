@@ -77,6 +77,7 @@ TEST(SimulationReset, TheTcpResetThenTheLatchPrecedeTheSuccessOnce) {
   const auto &tcp = ResetSucceeded(context, *action, step);
   ASSERT_TRUE(step.running());
   EXPECT_EQ(tcp.command, "reset_active_tcp");
+  EXPECT_EQ(link::schema_json::FindMember(tcp.members, "scene_reloaded"), nullptr);
   EXPECT_EQ(Member(tcp.element, "kind"), Text("run"));
   EXPECT_EQ(context.LastRef().link, LinkId::kExecutionHost);
   step = JudgeAct(*action, context, CompleteResultOf(context, context.LastRef(), {{"robots", Arr({})}}));

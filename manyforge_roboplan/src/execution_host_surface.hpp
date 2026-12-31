@@ -1115,7 +1115,7 @@ private:
     engine_elements::PerceptionAccess Perception(
         const std::string &component_id, bool at_once) noexcept override;
     engine_elements::PerceptionScene &PerceptionSceneOwner() noexcept override { return scene_owner_; }
-    void ClosePerceptionRun() noexcept override;
+    void ClosePerceptionRun(bool scene_reloaded) noexcept override;
 
    private:
     /// What `open_run` registered: the verified Binding (the pneumatic

@@ -651,9 +651,10 @@ table ResolveAttachActiveTcpCommand {
 table ReadActiveTcpCommand {
   ordered:bool = null (omittable);
 }
-/// ECH:1753 (root exact 3; internal). Producer ECO:1883.
+/// Internal. Only a verified Program Reset scene reload sets scene_reloaded.
 table ResetActiveTcpCommand {
   attribution:RequestAttribution (required);
+  scene_reloaded:bool = null (omittable);
 }
 /// ECH:1763 (root exact 3). Producers PYX:720, ENA:638/805/1050/1215/1305, EEL:308.
 /// The engine's Mock script rides beside it on its L1 row (l1_values.fbs

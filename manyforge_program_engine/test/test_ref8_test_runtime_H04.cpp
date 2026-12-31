@@ -128,6 +128,7 @@ TEST(RuntimeRef8H04, AnIdleResetWithReloadAndPositionRunsItsPhasesInOrderAndEnds
   const SentRequest *tcp = rig.Last("reset_active_tcp");
   const SentRequest *position = rig.Last("reset_robot_position");
   ASSERT_NE(tcp, nullptr);
+  EXPECT_TRUE(Member(tcp->members, "scene_reloaded").as_bool());
   ASSERT_NE(position, nullptr);
   EXPECT_LT(tcp->request_id, position->request_id);  // the scene's TCP reset, then the position
   rig.AnswerHost("reset_robot_position", {});

@@ -35,6 +35,8 @@ formats; such changes are listed explicitly.
 
 ### Fixed
 
+- Reloading the Scene on Reset clears failed part marks. A plain Reset keeps them.
+
 - Stopping a component no longer raises an alarm that its process ended
   unexpectedly. A process that ends before the stop is still reported.
 

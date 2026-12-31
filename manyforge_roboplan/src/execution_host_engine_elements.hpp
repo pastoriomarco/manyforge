@@ -478,8 +478,8 @@ class EngineHost {
   /// commit and the observation number's read).
   virtual PerceptionScene &PerceptionSceneOwner() noexcept { return NoPerceptionScene(); }
   /// `close_run` (OD-465 (3)): every perception element releases the run's
-  /// claims. Memory only.
-  virtual void ClosePerceptionRun() noexcept {}
+  /// claims. A verified Scene reload also discards the old list. Memory only.
+  virtual void ClosePerceptionRun(bool /*scene_reloaded*/) noexcept {}
 };
 
 /// The facts publisher's and the link's bindings (S1.6, R4), memory hand-offs.

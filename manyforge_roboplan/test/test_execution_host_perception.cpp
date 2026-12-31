@@ -349,6 +349,26 @@ TEST(PerceptionElement, CloseRunReleasesClaimsAndRequiresANewObservation) {
   EXPECT_EQ(rig.element.parts.FailedPositions().size(), 1U);
 }
 
+TEST(PerceptionElement, OnlyReloadingTheSceneForgetsAFailedPosition) {
+  Rig rig;
+  rig.requests->answer.outcome = PerceptionOutcome::kComplete;
+  rig.requests->answer.detections_total = 1U;
+  rig.requests->answer.posed = {Instance(0U, 0.1)};
+  ASSERT_TRUE(std::holds_alternative<ObservationEnd>(rig.Observe()));
+  ASSERT_TRUE(std::holds_alternative<std::monostate>(ServeMarkPart(&rig.element, "cam.part.7.0")));
+  rig.element.parts.CloseRun();
+  ASSERT_TRUE(std::holds_alternative<ObservationEnd>(rig.Observe()));
+  EXPECT_EQ(Failure(ServeSelectPart(&rig.element)).second, "all_parts_tried");
+  rig.element.parts.CloseRun();
+  rig.element.parts.CloseRun(true);
+  EXPECT_TRUE(rig.element.parts.FailedPositions().empty());
+  EXPECT_EQ(Failure(ServeSelectPart(&rig.element)).second, "not_observed");
+  EXPECT_EQ(Failure(ServeMarkPart(&rig.element, "cam.part.8.0")).first, "part_not_listed");
+  ASSERT_TRUE(std::holds_alternative<ObservationEnd>(rig.Observe()));
+  EXPECT_EQ(std::get<ObservedPart>(ServeSelectPart(&rig.element)).object_id, "cam.part.9.0");
+  EXPECT_EQ(rig.scene.reads, 1);
+}
+
 // OD-465 (7): a failed observation reuses its number; a Prepare or Recover
 // reads the start from the scene again.
 TEST(PerceptionElement, NumbersCountAcceptedObservationsAndReseedAfterPrepare) {

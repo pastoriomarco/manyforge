@@ -2569,7 +2569,7 @@ void CycleOwner::OnScenePrepared(std::variant<Object, TypedError> outcome) {
     // the scene (`_reset_active_tcp`); its answer moves the Reset on. The
     // new values reach the run stores as F7 (OD-422 (2)).
     active_tcp_reset_pending_ = true;
-    const link::ResetActiveTcpCommandIn command{AttributionOf(link::L1Request::run_reset_active_tcp)};
+    const link::ResetActiveTcpCommandIn command{AttributionOf(link::L1Request::run_reset_active_tcp), true};
     SendHostRequest(link::L1Request::run_reset_active_tcp, &command);
     return;
   }

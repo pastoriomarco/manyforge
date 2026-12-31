@@ -845,6 +845,10 @@ class FakeHost final : public EngineHost {
   std::map<std::uint64_t, ControlEndRead> controls_ended;  // operation -> end
   Gate *submit_gate{};
   /// The Active TCP reset's tool-offset send (a wait on ROS).
+  std::atomic<int> scene_reloads{0};
+  void ClosePerceptionRun(bool scene_reloaded) noexcept override {
+    if (scene_reloaded) ++scene_reloads;
+  }
   Gate *reset_active_tcp_gate{};
   Gate *valve_gate{};
   std::optional<Gate> planning_gate;
@@ -3589,6 +3593,19 @@ TEST_F(Bench, AnActiveTcpResetRunsOnTheRunsLineNeverOnTheLinkThread) {
   EXPECT_EQ(calls.front().lane, Lane::kPlanning);
   gate.Open();
   static_cast<void>(Expect(170U, Frame::kResult));
+  EXPECT_EQ(host.scene_reloads.load(), 0);
+}
+
+TEST_F(Bench, VerifiedSceneReloadClearsPerceptionBeforeTheTcpServiceReturns) {
+  Gate gate;
+  host.reset_active_tcp_gate = &gate;
+  Route(170U, Row::run_reset_active_tcp, Kind(),
+        [](Fbb &b) { return link::CreateResetActiveTcpCommand(b, Attribution(b), true).Union(); }, std::nullopt);
+  ASSERT_TRUE(gate.Entered());
+  EXPECT_EQ(host.scene_reloads.load(), 1);
+  gate.Open();
+  static_cast<void>(Expect(170U, Frame::kResult));
+  EXPECT_EQ(host.scene_reloads.load(), 1);
 }
 
 TEST_F(Bench, OpenRunRechecksReferencedDevicesBeforeOpeningRoutes) {

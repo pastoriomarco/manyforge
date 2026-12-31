@@ -309,7 +309,8 @@ observation.
 - Attaching a part (Attach carried object) takes it out of the observed
   parts: a later observation never replaces it. After it is detached it is an
   ordinary Scene object; Remove scene object removes it.
-- A run start keeps the observed parts. A Program Reset removes them, as does
+- A run start and a plain Reset keep observed parts. A Reset that reloads the
+  Scene removes them and clears failed marks. The observed set also clears on
   an Apply that removes the perception component or changes its compiled settings.
   Changing the camera placement also clears the set, including when a
   parent mount moves the camera.

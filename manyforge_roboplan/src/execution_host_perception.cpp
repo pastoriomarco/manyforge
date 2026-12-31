@@ -115,9 +115,15 @@ void PerceptionPartList::Replace(const std::uint64_t observation, std::vector<Ob
   // The old list is released here, outside the lock.
 }
 
-void PerceptionPartList::CloseRun() {
+void PerceptionPartList::CloseRun(bool scene_reloaded) {
+  std::vector<ObservedPart> discarded;  // destroyed after unlocking
   const std::lock_guard lock(mutex_);
   observed_in_run_ = false;
+  if (scene_reloaded) {
+    parts_.swap(discarded);
+    kind_.reset();
+    return;
+  }
   for (auto &part : parts_) part.claimed = false;
 }
 
