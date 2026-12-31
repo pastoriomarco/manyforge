@@ -26760,20 +26760,23 @@
           "code": {
             "$ref": "#/components/schemas/manyforge_link_HistAlarmDetailsSceneCarriedObjectLostCode"
           },
+          "error": {
+            "$ref": "#/components/schemas/manyforge_link_LinkError"
+          },
           "event_id": {
             "type": "string"
           },
-          "full_text": {
+          "signal_error": {
             "type": "string"
           },
-          "signal_error": {
+          "stop_error": {
             "type": "string"
           }
         },
         "required": [
           "code",
           "event_id",
-          "full_text"
+          "error"
         ],
         "type": "object"
       },
@@ -48066,7 +48069,7 @@
   "info": {
     "description": "The routes tagged `headless-runtime-client` on Composer, generated from the code. The version names the contract: breaking changes need a new version (docs/reference/CLIENT_CONTRACT.md).",
     "title": "ManyForge operator client API",
-    "version": "manyforge.operator_api.v1"
+    "version": "manyforge.operator_api.v2"
   },
   "openapi": "3.1.0",
   "paths": {

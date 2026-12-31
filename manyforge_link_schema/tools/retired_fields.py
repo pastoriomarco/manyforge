@@ -7,6 +7,7 @@ _ITEM = "RuntimeConfigRos2ControlExecutionV1PoseSourcesItemSimulationEntitiesIte
 _SIM = "RuntimeConfigPoseSourceV2Simulation"
 _BOUNDS = ("grasp_lost_translation_m:double = null", "grasp_lost_rotation_rad:double = null")
 _GAPS = {
+    "HistAlarmDetailsSceneCarriedObjectLost": {2: ("full_text:string",)},
     "ErrorDetailsScenePose": {
         9: ("carrier_link:string", "reference_link:string", "holder_command_target_id:string",
             "holder_component_id:string", "gripper_link:string", "measured_entity:string",

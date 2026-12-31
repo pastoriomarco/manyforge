@@ -36,7 +36,7 @@ CONTROL_PROTOCOL_VERSION = "manyforge.execution_control.v7"
 # The version of the operator routes' committed OpenAPI contract
 # (docs/reference/client_contract/). A breaking change to those routes needs
 # a new version here and a CHANGELOG "API changes" entry.
-OPERATOR_API_SCHEMA_VERSION = "manyforge.operator_api.v1"
+OPERATOR_API_SCHEMA_VERSION = "manyforge.operator_api.v2"
 EXECUTION_COMMAND_SCHEMA = "manyforge.execution_command.v2"
 EXECUTION_COMMAND_RECEIPT_SCHEMA = "manyforge.execution_command_receipt.v3"
 EXECUTION_CONTROL_PROJECTION_SCHEMA = "manyforge.execution_control_projection.v3"

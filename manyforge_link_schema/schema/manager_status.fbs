@@ -170,7 +170,7 @@ table CarriedObjectLossRow {
   command_target_id:string (required);
   controllable_component_id:string (required);
   event_id:string (required);
-  full_text:string (required);
+  full_text:string (deprecated);
   /// All four members, the applied response.
   on_grasp_lost:GraspLostResponse (required);
   scene_resource_id:string (required);
@@ -181,6 +181,7 @@ table CarriedObjectLossRow {
   /// A carrier Stop that never reached the Kernel: not sent, refused by the
   /// host, or its reply lost (OD-499 (53) W2-1).
   stop_error:string (omittable);
+  error:LinkError (required);
 }
 
 /// SceneRuntimeStateValue (scene_runtime_state_owner.cpp:763-836).

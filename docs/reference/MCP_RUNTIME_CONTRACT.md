@@ -3,7 +3,7 @@
   Regenerate with:
     cd <repository-root>
     python3 scripts/regen-public-contracts.py mcp
-  Last regenerated: 2026-12-30 07:16:49 UTC
+  Last regenerated: 2026-12-31 06:44:06 UTC
   Generator source: scripts/regen-public-contracts.py:gen_mcp_api
 -->
 
@@ -45482,20 +45482,23 @@ Each definition is written once here; a tool's `#/$defs/<name>` or `#/definition
     "code": {
       "$ref": "#/definitions/manyforge_link_HistAlarmDetailsSceneCarriedObjectLostCode"
     },
+    "error": {
+      "$ref": "#/definitions/manyforge_link_LinkError"
+    },
     "event_id": {
       "type": "string"
     },
-    "full_text": {
+    "signal_error": {
       "type": "string"
     },
-    "signal_error": {
+    "stop_error": {
       "type": "string"
     }
   },
   "required": [
     "code",
     "event_id",
-    "full_text"
+    "error"
   ],
   "type": "object"
 }
