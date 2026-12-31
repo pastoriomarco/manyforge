@@ -1676,8 +1676,6 @@ inline constexpr std::string_view kSceneOutcomeUnknown{"scene_outcome_unknown"};
 inline constexpr std::string_view kSceneOwnerUnavailable{"scene_owner_unavailable"};
 inline constexpr std::string_view kScenePolicyProjectionAmbiguous{"scene_policy_projection_ambiguous"};
 inline constexpr std::string_view kScenePolicyProjectionInvalid{"scene_policy_projection_invalid"};
-inline constexpr std::string_view kScenePoseSourceRelativeReferenceGripperLinkInvalid{"scene_pose_source_relative_reference_gripper_link_invalid"};
-inline constexpr std::string_view kScenePoseSourceRelativeReferencesConflict{"scene_pose_source_relative_references_conflict"};
 inline constexpr std::string_view kScenePoseUnavailable{"scene_pose_unavailable"};
 inline constexpr std::string_view kSceneProgramRequestFailed{"scene_program_request_failed"};
 inline constexpr std::string_view kSceneProjectionCallFailed{"scene_projection_call_failed"};
@@ -1710,12 +1708,6 @@ inline constexpr std::string_view kSceneRuntimePosePayloadInvalid{"scene_runtime
 inline constexpr std::string_view kSceneRuntimePosePolicyUnsupported{"scene_runtime_pose_policy_unsupported"};
 inline constexpr std::string_view kSceneRuntimePoseProjectionChanged{"scene_runtime_pose_projection_changed"};
 inline constexpr std::string_view kSceneRuntimePoseProviderInvalid{"scene_runtime_pose_provider_invalid"};
-inline constexpr std::string_view kSceneRuntimePoseReferenceLinkUnknown{"scene_runtime_pose_reference_link_unknown"};
-inline constexpr std::string_view kSceneRuntimePoseReferenceMissing{"scene_runtime_pose_reference_missing"};
-inline constexpr std::string_view kSceneRuntimePoseReferenceNotCoherent{"scene_runtime_pose_reference_not_coherent"};
-inline constexpr std::string_view kSceneRuntimePoseReferenceNotFixed{"scene_runtime_pose_reference_not_fixed"};
-inline constexpr std::string_view kSceneRuntimePoseReferenceUnavailable{"scene_runtime_pose_reference_unavailable"};
-inline constexpr std::string_view kSceneRuntimePoseReferenceUnresolved{"scene_runtime_pose_reference_unresolved"};
 inline constexpr std::string_view kSceneRuntimePoseSceneUnavailable{"scene_runtime_pose_scene_unavailable"};
 inline constexpr std::string_view kSceneRuntimePoseSourceNotConfigured{"scene_runtime_pose_source_not_configured"};
 inline constexpr std::string_view kSceneRuntimePoseWriterConflict{"scene_runtime_pose_writer_conflict"};
@@ -1955,7 +1947,7 @@ inline constexpr std::string_view kXarmStatusUnavailable{"xarm_status_unavailabl
 inline constexpr std::string_view kZeroSpeedHoldTimeout{"zero_speed_hold_timeout"};
 
 /// Every live catalogued code, sorted by code text (byte order).
-inline constexpr std::array<std::string_view, 1945> kSortedCodes{
+inline constexpr std::array<std::string_view, 1937> kSortedCodes{
     kActionNotAllowed,
     kActionServerUnavailable,
     kActivationAuthoringCaptureMismatch,
@@ -3624,8 +3616,6 @@ inline constexpr std::array<std::string_view, 1945> kSortedCodes{
     kSceneOwnerUnavailable,
     kScenePolicyProjectionAmbiguous,
     kScenePolicyProjectionInvalid,
-    kScenePoseSourceRelativeReferenceGripperLinkInvalid,
-    kScenePoseSourceRelativeReferencesConflict,
     kScenePoseUnavailable,
     kSceneProgramRequestFailed,
     kSceneProjectionCallFailed,
@@ -3658,12 +3648,6 @@ inline constexpr std::array<std::string_view, 1945> kSortedCodes{
     kSceneRuntimePosePolicyUnsupported,
     kSceneRuntimePoseProjectionChanged,
     kSceneRuntimePoseProviderInvalid,
-    kSceneRuntimePoseReferenceLinkUnknown,
-    kSceneRuntimePoseReferenceMissing,
-    kSceneRuntimePoseReferenceNotCoherent,
-    kSceneRuntimePoseReferenceNotFixed,
-    kSceneRuntimePoseReferenceUnavailable,
-    kSceneRuntimePoseReferenceUnresolved,
     kSceneRuntimePoseSceneUnavailable,
     kSceneRuntimePoseSourceNotConfigured,
     kSceneRuntimePoseWriterConflict,

@@ -9,8 +9,6 @@
 #include <manyforge_deployment/scene_pose_source_policy_codec.hpp>
 #include <algorithm>
 #include <array>
-#include <map>
-#include <set>
 #include <manyforge_core/types/typed_error.hpp>
 #include <stdexcept>
 #include <tuple>
@@ -41,211 +39,6 @@ const Value &member(const Value &value, std::string_view name) {
   const auto *result = value.find_object_member(name);
   if (!result) throw core::ProblemError(std::string(name), core::ProblemKind::missing);
   return *result;
-}
-
-[[nodiscard]] const Value *gripper_target_configuration(
-    const ActivationDeploymentComponent &component,
-    const std::string_view command_target_id) {
-  const auto *configuration =
-      component.configuration.find_object_member("runtime_configuration");
-  const auto *targets = configuration
-                            ? configuration->find_object_member(
-                                  "gripper_target_configurations")
-                            : nullptr;
-  if (targets == nullptr || !targets->is_array())
-    return nullptr;
-  const Value *selected = nullptr;
-  for (const auto &row : targets->as_array()) {
-    const auto *target = row.find_object_member("command_target_id");
-    if (target == nullptr || !target->is_string() ||
-        target->as_string() != command_target_id)
-      continue;
-    if (selected != nullptr)
-      return nullptr;
-    selected = &row;
-  }
-  return selected;
-}
-
-// The base link of a gripper target: the one link of its grip body that a
-// fixed joint hangs under a link outside the grip body.
-[[nodiscard]] std::string unique_gripper_base_link(
-    const ActivationPreparedModel &model,
-    const std::vector<std::string> &grip_body_links) {
-  const std::set<std::string, std::less<>> grip_links(grip_body_links.begin(),
-                                                      grip_body_links.end());
-  if (grip_links.empty())
-    return {};
-  std::vector<std::string> candidates;
-  for (const auto &joint : model.verified_asset.source_ir().urdf().joints) {
-    if (joint.type == UrdfJointType::kFixed &&
-        grip_links.contains(joint.child_link_name) &&
-        !grip_links.contains(joint.parent_link_name))
-      candidates.push_back(joint.child_link_name);
-  }
-  // A separately mounted tool whose gripper base is its own model root has
-  // no inner fixed parent: the root itself is the base.
-  const auto &root =
-      model.verified_asset.source_ir().semantic_index().root_link_name;
-  if (candidates.empty() && grip_links.contains(root))
-    candidates.push_back(root);
-  if (candidates.size() != 1U)
-    return {};
-  return candidates.front();
-}
-
-[[nodiscard]] bool has_gripper_target(
-    const ActivationDeploymentComponent &component) {
-  const auto *configuration =
-      component.configuration.find_object_member("runtime_configuration");
-  const auto *grippers = configuration
-                             ? configuration->find_object_member(
-                                   "gripper_target_configurations")
-                             : nullptr;
-  if (grippers == nullptr || !grippers->is_array())
-    return false;
-  return !grippers->as_array().empty();
-}
-
-[[nodiscard]] Value relative_references(
-    const Value &configuration, const ActivationDeploymentIntent &intent,
-    const std::map<std::string, const ActivationPreparedModel *,
-                   std::less<>> &models_by_component,
-    const std::map<std::string, const ActivationComponentProfile *,
-                   std::less<>> &profiles_by_component,
-    std::span<const QualifiedComponentType> component_types) {
-  const auto base_link = [&](const ActivationDeploymentComponent &component,
-                             const ActivationPreparedModel &model,
-                             std::string_view command_target_id) {
-    const auto profile = profiles_by_component.find(component.component_id);
-    if (profile == profiles_by_component.end())
-      return std::string{};
-    return unique_gripper_base_link(
-        model, activation_grip_body_links(component, *profile->second, model,
-                                          command_target_id, component_types));
-  };
-  const auto *simulation = configuration.find_object_member("simulation");
-  if (simulation == nullptr)
-    return Value(nullptr);
-  const auto *references =
-      simulation->find_object_member("relative_references");
-  const auto *legacy = simulation->find_object_member("relative_reference");
-  if (references != nullptr && legacy != nullptr)
-    throw core::TypedError(
-        core::MakeError("scene_pose_source_relative_references_conflict"));
-
-  Value result(nullptr);
-  if (references != nullptr) {
-    result = *references;
-  } else if (legacy != nullptr) {
-    std::vector<std::pair<const ActivationDeploymentComponent *,
-                          const Value *>>
-        gripper_targets;
-    for (const auto &component : intent.components) {
-      const auto *configuration =
-          component.configuration.find_object_member("runtime_configuration");
-      const auto *targets = configuration
-                                ? configuration->find_object_member(
-                                      "gripper_target_configurations")
-                                : nullptr;
-      if (targets == nullptr || !targets->is_array())
-        continue;
-      for (const auto &target : targets->as_array())
-        gripper_targets.emplace_back(&component, &target);
-    }
-    if (gripper_targets.size() != 1U)
-      throw core::ProblemError("simulation.relative_reference",
-                               core::ProblemKind::cardinality);
-    const auto &[component, target] = gripper_targets.front();
-    const auto &robot = *component;
-    const auto &command_target_id =
-        member(*target, "command_target_id").as_string();
-    const auto model = models_by_component.find(robot.component_id);
-    if (model == models_by_component.end())
-      throw core::TypedError(core::MakeError(
-          "scene_pose_source_relative_reference_gripper_link_invalid"));
-    const auto gripper_link =
-        base_link(robot, *model->second, command_target_id);
-    if (gripper_link.empty())
-      throw core::TypedError(core::MakeError(
-          "scene_pose_source_relative_reference_gripper_link_invalid"));
-    result = Value(Array{Value(Object{
-        {"controllable_component_id", Value(robot.component_id)},
-        {"command_target_id", Value(command_target_id)},
-        {"gripper_link", Value(gripper_link)},
-        {"entity", member(*legacy, "entity")},
-        {"link", member(*legacy, "link")},
-        {"source_header_frame_id",
-         member(*legacy, "source_header_frame_id")},
-    })});
-  }
-
-  if (std::holds_alternative<std::nullptr_t>(result.storage()))
-    return result;
-  if (!result.is_array() || result.as_array().empty())
-    throw core::TypedError(core::MakeError(
-        "scene_pose_source_relative_reference_gripper_link_invalid"));
-  std::set<std::pair<std::string, std::string>> seen;
-  Array normalized;
-  normalized.reserve(result.as_array().size());
-  for (const auto &row : result.as_array()) {
-    const auto &component_id =
-        member(row, "controllable_component_id").as_string();
-    const auto &command_target_id =
-        member(row, "command_target_id").as_string();
-    const auto model = models_by_component.find(component_id);
-    const auto component = std::find_if(
-        intent.components.begin(), intent.components.end(),
-        [&](const auto &candidate) {
-          return candidate.component_id == component_id;
-        });
-    const auto *target = component == intent.components.end()
-                             ? nullptr
-                             : gripper_target_configuration(*component,
-                                                            command_target_id);
-    if (model == models_by_component.end() || target == nullptr ||
-        !has_gripper_target(*component))
-      throw core::TypedError(core::MakeError(
-          "scene_pose_source_relative_reference_gripper_link_invalid"));
-    const auto gripper_link =
-        base_link(*component, *model->second, command_target_id);
-    const auto *stated_link = row.find_object_member("gripper_link");
-    if (gripper_link.empty() ||
-        (stated_link != nullptr &&
-         (!stated_link->is_string() ||
-          stated_link->as_string() != gripper_link)) ||
-        !seen.emplace(component_id, command_target_id).second)
-      throw core::TypedError(core::MakeError(
-          "scene_pose_source_relative_reference_gripper_link_invalid"));
-    auto normalized_row = row.as_object();
-    std::erase_if(normalized_row, [](const auto &field) {
-      return field.first == "gripper_link";
-    });
-    normalized_row.emplace_back("gripper_link", Value(gripper_link));
-    normalized.emplace_back(Value(std::move(normalized_row)));
-  }
-  return Value(std::move(normalized));
-}
-
-[[nodiscard]] Value with_relative_references(Value configuration,
-                                              const Value &references) {
-  if (!configuration.is_object() ||
-      std::holds_alternative<std::nullptr_t>(references.storage()))
-    return configuration;
-  auto root = configuration.as_object();
-  for (auto &[name, value] : root) {
-    if (name != "simulation")
-      continue;
-    auto simulation = value.as_object();
-    std::erase_if(simulation, [](const auto &field) {
-      return field.first == "relative_reference" ||
-             field.first == "relative_references";
-    });
-    simulation.emplace_back("relative_references", references);
-    value = Value(std::move(simulation));
-    return Value(std::move(root));
-  }
-  return configuration;
 }
 
 Value with(Value value, std::string_view field, Value selected) {
@@ -298,9 +91,6 @@ Value expand_pose_source(
   const auto *simulation = config.find_object_member("simulation");
   const auto *detection = config.find_object_member("detection3d");
   const auto *overlay = config.find_object_member("robot_overlay");
-  const auto *relative =
-      simulation ? simulation->find_object_member("relative_references")
-                 : nullptr;
   const auto entity_row = [&](const std::string &object_id,
                               std::string_view policy_id, bool eligible,
                               const std::string &entity,
@@ -320,10 +110,6 @@ Value expand_pose_source(
          member(*simulation, "source_coordinate_frame_id")},
         {"target_frame_id", member(*simulation, "target_frame_id")},
         {"lifetime_ns", lifetime(object_id, policy_id)}};
-    // Object rows carry it whenever the component has one, so a policy edit
-    // never changes the observer document; overlay rows never do.
-    if (relative && eligible)
-      row.emplace_back("relative_references", *relative);
     return Value(std::move(row));
   };
   const auto offset = [](const Value &object, std::string_view name,
@@ -338,17 +124,10 @@ Value expand_pose_source(
   for (const auto &link : links) {
     if (link.source_id != component_id)
       continue;
-    const bool relative_policy =
-        link.apply_policy == "continuous_relative_to_attached";
     if (const auto *key = std::get_if<core::ScenePoseSimulationEntityKeyDTO>(
             &link.source_key)) {
       if (!simulation)
         throw core::ProblemError("simulation", core::ProblemKind::missing);
-      if (relative_policy &&
-          (relative == nullptr || !relative->is_array() ||
-           relative->as_array().empty()))
-        throw core::ProblemError("simulation.relative_references",
-                                 core::ProblemKind::missing);
       entities.emplace_back(
           std::tuple{link.scene_resource_id, std::string(kObjectLinkPolicy)},
           entity_row(link.scene_resource_id, kObjectLinkPolicy, true,
@@ -361,9 +140,6 @@ Value expand_pose_source(
         std::get<core::ScenePoseDetection3dKeyDTO>(link.source_key);
     if (!detection)
       throw core::ProblemError("detection3d", core::ProblemKind::missing);
-    if (relative_policy)
-      throw core::ProblemError("policies.scene_pose_sources.apply_policy",
-                               core::ProblemKind::not_allowed);
     detections.emplace_back(
         link.scene_resource_id,
         Value(Object{
@@ -573,14 +349,8 @@ Value ai_model_row(const std::string &component_id, const Value &config) {
 std::vector<ActivationPreparedIoType> prepare_activation_pose_source_types(
     const ActivationDeploymentIntent &intent,
     std::span<const ActivationComponentProfile> profiles,
-    const std::vector<ActivationPreparedModel> &prepared_models,
-    std::span<const QualifiedCapabilityDefinition> capabilities,
-    std::span<const QualifiedComponentType> component_types) {
+    std::span<const QualifiedCapabilityDefinition> capabilities) {
   if (intent.components.size() != profiles.size()) invariant();
-  std::map<std::string, const ActivationComponentProfile *, std::less<>>
-      profiles_by_component;
-  for (const auto &profile : profiles)
-    profiles_by_component.emplace(profile.component_id, &profile);
   const auto *link_rows = intent.policies.find_object_member("scene_pose_sources");
   const auto links = [&] {
     if (!link_rows) return std::vector<core::ScenePoseSourcePolicyDTO>{};
@@ -595,20 +365,6 @@ std::vector<ActivationPreparedIoType> prepare_activation_pose_source_types(
   const auto streams =
       stream_rows ? decode_component_stream_overrides(*stream_rows)
                   : std::vector<core::StreamParameterOverrideDTO>{};
-  std::map<std::string, const ActivationPreparedModel *, std::less<>>
-      models_by_component;
-  std::size_t prepared_index = 0U;
-  for (const auto &profile : profiles) {
-    if (is_model_free_runtime_kind(profile.runtime_kind))
-      continue;
-    if (prepared_index >= prepared_models.size() ||
-        !models_by_component
-             .emplace(profile.component_id,
-                      &prepared_models[prepared_index++])
-             .second)
-      invariant();
-  }
-  if (prepared_index != prepared_models.size()) invariant();
   // Every link names a pose-source component of this Deployment. A link whose
   // object is not in the Program is allowed (runtime ignores it).
   for (const auto &link : links)
@@ -627,11 +383,6 @@ std::vector<ActivationPreparedIoType> prepare_activation_pose_source_types(
       continue;
     auto configuration = normalize_configuration(
         member(component.configuration, "runtime_configuration"));
-    const auto references =
-        relative_references(configuration, intent, models_by_component,
-                            profiles_by_component, component_types);
-    configuration = with_relative_references(
-        std::move(configuration), references);
     result.push_back(prepare_model_free_type(
         kPoseSourceType, component.component_id,
         expand_pose_source(component.component_id, configuration, links,

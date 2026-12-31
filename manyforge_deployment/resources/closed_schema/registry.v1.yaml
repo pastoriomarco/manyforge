@@ -86,7 +86,7 @@ value_schemas:
     relative_path: value/manyforge.value_schema.runtime.perception.v1.yaml
     qualification: qualified
   - schema_id: manyforge.value_schema.runtime.pose_source.v2
-    schema_revision: sha256:a7e77850ee255f3bfc989e5105e1c37ca7c767fa63768160e75e81bb8e6e7173
+    schema_revision: sha256:0960c103a5bb7cf956cde720270b5aee95092ccd682b1fa2663589d3f000e51f
     relative_path: value/manyforge.value_schema.runtime.pose_source.v2.yaml
     qualification: qualified
   - schema_id: manyforge.value_schema.runtime.ros2_control_execution.v1

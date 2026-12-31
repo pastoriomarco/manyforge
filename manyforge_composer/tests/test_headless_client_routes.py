@@ -1737,7 +1737,6 @@ def test_composer_runtime_scene_transaction_omits_authoring_fences(
                 "operation": {
                     **body["operation"],
                     "carrier_component_id": None,
-                    "grasp_lost_bound": None,
                     "on_grasp_lost": None,
                 },
                 "expected_admission_generation": None,

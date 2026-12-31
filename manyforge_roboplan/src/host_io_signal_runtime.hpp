@@ -36,6 +36,15 @@ namespace manyforge::roboplan_backend { class RetainedGripperRuntime; }
 
 namespace manyforge::roboplan_backend::host_detail {
 
+enum class ClosingDirection { unknown, increasing, decreasing };
+[[nodiscard]] ClosingDirection GripperClosingDirection(
+    const content_identity::CanonicalValue &descriptor);
+[[nodiscard]] inline bool Overclosed(ClosingDirection direction, double position,
+                                      double minimum, double maximum) noexcept {
+  return (direction == ClosingDirection::increasing && position > maximum) ||
+         (direction == ClosingDirection::decreasing && position < minimum);
+}
+
 // Actual component DriverRecords own leaves and lifecycle. This publication
 // owns its catalog, bounded ingress and timers; the Kernel retains the same
 // service pointer. Scheduling reuses the existing host scheduler.
@@ -1071,13 +1080,14 @@ public:
     std::string bundle, component, target;
     std::uint64_t command;
     double opening, minimum, maximum;
+    bool overclosed{};
   };
   [[nodiscard]] std::vector<LostGrip> LostGrips() const {
     std::lock_guard lock(lost_grips_mutex_);
     return lost_grips_;
   }
   void BindGripSignals(const std::shared_ptr<RetainedGripperRuntime> &owner,
-                       const std::string &bundle);
+                       const std::string &bundle, const content_identity::CanonicalValue &descriptor);
   std::optional<core::ErrorDTO> RefreshGripSignals(
       std::optional<std::chrono::steady_clock::time_point> &next_change);
 
@@ -1851,6 +1861,7 @@ private:
     std::weak_ptr<RetainedGripperRuntime> owner;
     std::optional<bool> published;
     std::uint64_t reported{};
+    ClosingDirection direction{ClosingDirection::unknown};
   };
   std::vector<GripInput> grip_inputs_;
   std::string grip_bundle_;

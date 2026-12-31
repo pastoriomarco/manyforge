@@ -367,11 +367,17 @@ function planningFailureText(error: TypedErrorSource, label?: CollisionBodyLabel
 /** One typed error, naming a blocked candidate's pair or a stopped component's fault
  * when known. Preserve marked outside text on both the cause and the error. */
 export function typedErrorText(error: TypedErrorSource, label?: CollisionBodyLabel): string {
-  if (error.code === 'carried_object_lost' && error.reason === 'gripper_left_held_range') {
+  if (error.code === 'carried_object_lost' && (
+    error.reason === 'gripper_left_held_range' ||
+    error.reason === 'gripper_overclosed_detached_estimate'
+  )) {
     const { actual_position: actual, min_position: min, max_position: max } = error.details ?? {};
     const values = [actual, min, max].every(Number.isFinite)
       ? ` (${actual}, expected ${min} to ${max})` : '';
-    return `Gripper position left the held range${values}. Check the part before detaching it.`
+    const outcome = error.reason === 'gripper_overclosed_detached_estimate'
+      ? 'Detached at the last carried Scene pose (estimated).'
+      : 'Check the part before detaching it.';
+    return `Gripper position left the held range${values}. ${outcome}`
       + externalTextSuffix(error.external_text);
   }
   const candidate = planningFailureText(error, label);

@@ -102,9 +102,12 @@ def _transaction_body(
         transaction["operation"]["shape"]["mesh_content_digest"] = mesh_content_digest
     if transaction.get("program_node_evidence") is None:
         transaction.pop("program_node_evidence", None)
-    for optional in ("grasp_lost_bound", "on_grasp_lost", "mass_kg", "carrier_component_id"):
+    for optional in ("on_grasp_lost", "mass_kg", "carrier_component_id"):
         if transaction["operation"].get(optional, ...) is None:
             transaction["operation"].pop(optional)
+    policy = transaction["operation"].get("on_grasp_lost")
+    if policy and not policy.get("detach_on_overclose"):
+        policy.pop("detach_on_overclose", None)
     return transaction
 
 

@@ -3134,6 +3134,7 @@ reasons:
 - gripper_opening_above_range
 - gripper_no_contact
 - gripper_left_held_range
+- gripper_overclosed_detached_estimate
 codes:
   automatic_goal_cancel_not_sent:
     arm: host_event
@@ -4418,6 +4419,7 @@ codes:
     reasons:
     - carried_object_lost
     - gripper_left_held_range
+    - gripper_overclosed_detached_estimate
     producers:
     - manyforge_core/include/manyforge_core/types/carried_object_lost.hpp:12
     - manyforge_core/src/resource_addressed_kernel_stop.cpp:2045
@@ -4427,18 +4429,9 @@ codes:
     arm: scene_pose
     members:
     - scene_resource_id
-    - holder_component_id
-    - holder_command_target_id
-    - gripper_link
-    - measured_entity
-    - measured_link
     - carried_object_attachment_id
     - controllable_component_id
     - command_target_id
-    - translation_m
-    - rotation_rad
-    - bound_translation_m
-    - bound_rotation_rad
     - actual_position
     - min_position
     - max_position
@@ -19496,15 +19489,6 @@ codes:
     - manyforge_scene/src/logical_scene_owner_transactions.cpp:1460
     - manyforge_scene/src/logical_scene_owner_transactions.cpp:1469
     note: Wrapper, reason enum (3); census ext=yes is own prose -> reasons (§7).
-  scene_pose_source_relative_reference_gripper_link_invalid:
-    producers:
-    - manyforge_deployment/src/activation_pose_source_internal.cpp:161
-    - manyforge_deployment/src/activation_pose_source_internal.cpp:166
-    note: 'F5: typed code; reaches user as cause of activation_preparation_failed (prepare stdout, D5).'
-  scene_pose_source_relative_references_conflict:
-    producers:
-    - manyforge_deployment/src/activation_pose_source_internal.cpp:130
-    note: 'F5: typed code; reaches user as cause of activation_preparation_failed (prepare stdout, D5).'
   scene_pose_unavailable:
     producers:
     - manyforge_headless/src/manager_daemon.cpp:8716
@@ -19734,77 +19718,6 @@ codes:
     arm: validation_problem
     members:
     - problem
-  scene_runtime_pose_reference_link_unknown:
-    arm: scene_pose
-    members:
-    - carrier_link
-    - reference_link
-    producers:
-    - manyforge_headless/src/scene_runtime_pose_projector.cpp:482
-    - manyforge_headless/src/manager_daemon.cpp:3565
-    note: 'fam RT; reason tokens are scanned draft slugs of today''s prose (sheet §3: SCHEMA finalizes names)'
-  scene_runtime_pose_reference_missing:
-    arm: scene_pose
-    members:
-    - holder_command_target_id
-    - holder_component_id
-    - scene_resource_id
-    producers:
-    - manyforge_headless/src/scene_runtime_pose_projector.cpp:356
-    - manyforge_headless/src/scene_runtime_pose_projector.cpp:374
-    note: 'fam RT; reason tokens are scanned draft slugs of today''s prose (sheet §3: SCHEMA finalizes names)'
-  scene_runtime_pose_reference_not_coherent:
-    arm: scene_pose
-    members:
-    - gripper_link
-    - holder_command_target_id
-    - holder_component_id
-    - measured_entity
-    - measured_link
-    producers:
-    - manyforge_headless/src/scene_runtime_pose_projector.cpp:407
-    note: fam RT
-  scene_runtime_pose_reference_not_fixed:
-    arm: scene_pose
-    members:
-    - carrier_link
-    - reference_link
-    producers:
-    - manyforge_headless/src/scene_runtime_pose_projector.cpp:527
-    note: fam RT
-  scene_runtime_pose_reference_unavailable:
-    arm: scene_pose
-    members:
-    - gripper_link
-    - holder_command_target_id
-    - holder_component_id
-    - measured_entity
-    - measured_link
-    producers:
-    - manyforge_headless/src/scene_runtime_pose_projector.cpp:401
-    note: fam RT
-  scene_runtime_pose_reference_unresolved:
-    arm: scene_pose
-    members:
-    - frame_role_id
-    - gripper_link
-    - holder_command_target_id
-    - holder_component_id
-    - measured_entity
-    - measured_link
-    - model_instance_id
-    - reference_link
-    - scene_resource_id
-    producers:
-    - manyforge_headless/src/scene_runtime_pose_projector.cpp:386
-    - manyforge_headless/src/scene_runtime_pose_projector.cpp:415
-    - manyforge_headless/src/manager_daemon.cpp:3531
-    - manyforge_headless/src/manager_daemon.cpp:3538
-    - manyforge_headless/src/manager_daemon.cpp:3573
-    - manyforge_headless/src/manager_daemon.cpp:3591
-    note: 'carries cause | fam RT; reason tokens are scanned draft slugs of today''s prose (sheet §3: SCHEMA finalizes
-      names); 6 sites; SceneRuntimeFailureFromException (manager_daemon.cpp:138-149) merges `cause_code`, `cause_producer`,
-      `cause.<key>` -> typed cause.'
   scene_runtime_pose_scene_unavailable:
     arm: scene_pose
     members:
@@ -26169,42 +26082,6 @@ arms:
         presence: omittable
         capacity: identity
         note: manager_daemon.cpp:7882
-      carrier_link:
-        type: string
-        presence: omittable
-        capacity: identity
-      reference_link:
-        type: string
-        presence: omittable
-        capacity: identity
-      holder_command_target_id:
-        type: string
-        presence: omittable
-        capacity: identity
-      holder_component_id:
-        type: string
-        presence: omittable
-        capacity: identity
-      gripper_link:
-        type: string
-        presence: omittable
-        capacity: identity
-      measured_entity:
-        type: string
-        presence: omittable
-        capacity: identity
-      measured_link:
-        type: string
-        presence: omittable
-        capacity: identity
-      frame_role_id:
-        type: string
-        presence: omittable
-        capacity: identity
-      model_instance_id:
-        type: string
-        presence: omittable
-        capacity: identity
       carried_object_attachment_id:
         type: string
         capacity: identity
@@ -26218,22 +26095,6 @@ arms:
       command_target_id:
         type: string
         capacity: identity
-        presence: omittable
-        note: OD-525 (1)
-      translation_m:
-        type: number
-        presence: omittable
-        note: OD-525 (1)
-      rotation_rad:
-        type: number
-        presence: omittable
-        note: OD-525 (1)
-      bound_translation_m:
-        type: number
-        presence: omittable
-        note: OD-525 (1)
-      bound_rotation_rad:
-        type: number
         presence: omittable
         note: OD-525 (1)
       stop_motion:

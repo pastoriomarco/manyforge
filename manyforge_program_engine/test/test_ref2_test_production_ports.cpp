@@ -1399,11 +1399,6 @@ TEST(SceneRequest, SceneNodesTranslateRolesAndDetachAtCurrentPose) {
 }
 
 // KEEP-AS-REFERENCE test_production_ports.py::test_attach_node_encodes_on_grasp_lost_only_when_non_default
-// Partial: the omitted and the bounded rows (the default-valued row is the
-// same as omitted). OD-499 (62) B5 confirmed (OD-493): the bound's members
-// carry catalog defaults (0.03 m, 0.26 rad), so an attach without an
-// authored bound sends `grasp_lost_bound` with those defaults; only
-// `on_grasp_lost` is omitted when nothing differs from its defaults.
 TEST(SceneRequest, AttachNodeEncodesOnGraspLostOnlyWhenNonDefault) {
   const Object base{{"scene_resource_id", Text("graspable")},
                     {"target", Target("robot.1", "arm.command")},
@@ -1418,27 +1413,23 @@ TEST(SceneRequest, AttachNodeEncodesOnGraspLostOnlyWhenNonDefault) {
     ASSERT_TRUE(action->Enter(context).running());
     const Object &operation = Member(M(context.Last(), "transaction").as_object(), "operation").as_object();
     EXPECT_EQ(FindMember(operation, "on_grasp_lost"), nullptr);
-    EXPECT_EQ(Member(operation, "grasp_lost_bound"), Obj({{"translation_m", Num(0.03)}, {"rotation_rad", Num(0.26)}}));
   }
   {
     Object parameters = base;
-    parameters.emplace_back("grasp_lost_translation_m", Num(0.03));
-    parameters.emplace_back("grasp_lost_rotation_rad", Num(0.26));
     parameters.emplace_back("on_grasp_lost", Obj({{"raise_alarm", Flag(false)},
                                                   {"stop_motion", Flag(false)},
                                                   {"set_key", Text("part.lost")},
-                                                  {"detach", Flag(false)}}));
+                                                  {"detach_on_overclose", Flag(true)}}));
     Bench bench;
     auto action = bench.rig.Make("scene.attach_carried_object", parameters, "attach");
     auto context = bench.rig.Context("attach");
     SceneFacts(context, {});
     ASSERT_TRUE(action->Enter(context).running());
     const Object &operation = Member(M(context.Last(), "transaction").as_object(), "operation").as_object();
-    EXPECT_EQ(Member(operation, "grasp_lost_bound"), Obj({{"translation_m", Num(0.03)}, {"rotation_rad", Num(0.26)}}));
     EXPECT_EQ(Member(operation, "on_grasp_lost"), Obj({{"raise_alarm", Flag(false)},
                                                        {"stop_motion", Flag(false)},
                                                        {"set_key", Text("part.lost")},
-                                                       {"detach", Flag(false)}}));
+                                                       {"detach_on_overclose", Flag(true)}}));
   }
 }
 

@@ -401,16 +401,6 @@
             "title": "Frame Role Id",
             "type": "string"
           },
-          "grasp_lost_bound": {
-            "anyOf": [
-              {
-                "$ref": "#/components/schemas/CarriedObjectGraspLostBound"
-              },
-              {
-                "type": "null"
-              }
-            ]
-          },
           "kind": {
             "const": "attach_carried_object",
             "title": "Kind",
@@ -522,34 +512,13 @@
         "title": "CapabilityCommandParticipantRequest",
         "type": "object"
       },
-      "CarriedObjectGraspLostBound": {
-        "additionalProperties": false,
-        "description": "Attach-node bound around the attach-time carried offset.",
-        "properties": {
-          "rotation_rad": {
-            "exclusiveMinimum": 0.0,
-            "title": "Rotation Rad",
-            "type": "number"
-          },
-          "translation_m": {
-            "exclusiveMinimum": 0.0,
-            "title": "Translation M",
-            "type": "number"
-          }
-        },
-        "required": [
-          "translation_m",
-          "rotation_rad"
-        ],
-        "title": "CarriedObjectGraspLostBound",
-        "type": "object"
-      },
       "CarriedObjectGraspLostResponse": {
         "additionalProperties": false,
-        "description": "Attach-node loss response (grasp-lost contract section 6).\n\nSent only when it differs from the defaults; all four keys are present.\nThe scene owner refuses a default-equal member and an alarm without Stop.",
+        "description": "Attach-node loss response (grasp-lost contract section 6).\n\nSent only when it differs from the defaults.\nThe scene owner refuses a default-equal member and an alarm without Stop.",
         "properties": {
-          "detach": {
-            "title": "Detach",
+          "detach_on_overclose": {
+            "default": false,
+            "title": "Detach On Overclose",
             "type": "boolean"
           },
           "raise_alarm": {
@@ -575,8 +544,7 @@
         "required": [
           "raise_alarm",
           "stop_motion",
-          "set_key",
-          "detach"
+          "set_key"
         ],
         "title": "CarriedObjectGraspLostResponse",
         "type": "object"
@@ -13421,16 +13389,7 @@
           "actual_position": {
             "type": "number"
           },
-          "bound_rotation_rad": {
-            "type": "number"
-          },
-          "bound_translation_m": {
-            "type": "number"
-          },
           "carried_object_attachment_id": {
-            "type": "string"
-          },
-          "carrier_link": {
             "type": "string"
           },
           "command_target_id": {
@@ -13447,18 +13406,6 @@
           "detach": {
             "type": "boolean"
           },
-          "frame_role_id": {
-            "type": "string"
-          },
-          "gripper_link": {
-            "type": "string"
-          },
-          "holder_command_target_id": {
-            "type": "string"
-          },
-          "holder_component_id": {
-            "type": "string"
-          },
           "initialization_state": {
             "type": "string"
           },
@@ -13470,17 +13417,8 @@
           "max_position": {
             "type": "number"
           },
-          "measured_entity": {
-            "type": "string"
-          },
-          "measured_link": {
-            "type": "string"
-          },
           "min_position": {
             "type": "number"
-          },
-          "model_instance_id": {
-            "type": "string"
           },
           "object_id": {
             "type": "string"
@@ -13491,14 +13429,8 @@
           "projection_status": {
             "type": "string"
           },
-          "reference_link": {
-            "type": "string"
-          },
           "replay_status": {
             "type": "string"
-          },
-          "rotation_rad": {
-            "type": "number"
           },
           "scene_error_code": {
             "type": "string"
@@ -13514,9 +13446,6 @@
           },
           "stop_motion": {
             "type": "boolean"
-          },
-          "translation_m": {
-            "type": "number"
           }
         },
         "required": [],
@@ -15826,12 +15755,6 @@
                     "scene_runtime_pose_observation_unretained",
                     "scene_runtime_pose_owner_not_open",
                     "scene_runtime_pose_policy_unsupported",
-                    "scene_runtime_pose_reference_link_unknown",
-                    "scene_runtime_pose_reference_missing",
-                    "scene_runtime_pose_reference_not_coherent",
-                    "scene_runtime_pose_reference_not_fixed",
-                    "scene_runtime_pose_reference_unavailable",
-                    "scene_runtime_pose_reference_unresolved",
                     "scene_runtime_pose_scene_unavailable",
                     "scene_runtime_pose_source_not_configured"
                   ]
@@ -16871,12 +16794,6 @@
                         "scene_runtime_pose_observation_unretained",
                         "scene_runtime_pose_owner_not_open",
                         "scene_runtime_pose_policy_unsupported",
-                        "scene_runtime_pose_reference_link_unknown",
-                        "scene_runtime_pose_reference_missing",
-                        "scene_runtime_pose_reference_not_coherent",
-                        "scene_runtime_pose_reference_not_fixed",
-                        "scene_runtime_pose_reference_unavailable",
-                        "scene_runtime_pose_reference_unresolved",
                         "scene_runtime_pose_scene_unavailable",
                         "scene_runtime_pose_source_not_configured",
                         "observed_move_frame_mismatch",
@@ -18691,12 +18608,6 @@
                     "scene_runtime_pose_observation_unretained",
                     "scene_runtime_pose_owner_not_open",
                     "scene_runtime_pose_policy_unsupported",
-                    "scene_runtime_pose_reference_link_unknown",
-                    "scene_runtime_pose_reference_missing",
-                    "scene_runtime_pose_reference_not_coherent",
-                    "scene_runtime_pose_reference_not_fixed",
-                    "scene_runtime_pose_reference_unavailable",
-                    "scene_runtime_pose_reference_unresolved",
                     "scene_runtime_pose_scene_unavailable",
                     "scene_runtime_pose_source_not_configured"
                   ]
@@ -19731,12 +19642,6 @@
                         "scene_runtime_pose_observation_unretained",
                         "scene_runtime_pose_owner_not_open",
                         "scene_runtime_pose_policy_unsupported",
-                        "scene_runtime_pose_reference_link_unknown",
-                        "scene_runtime_pose_reference_missing",
-                        "scene_runtime_pose_reference_not_coherent",
-                        "scene_runtime_pose_reference_not_fixed",
-                        "scene_runtime_pose_reference_unavailable",
-                        "scene_runtime_pose_reference_unresolved",
                         "scene_runtime_pose_scene_unavailable",
                         "scene_runtime_pose_source_not_configured",
                         "observed_move_frame_mismatch",
@@ -23181,7 +23086,8 @@
           "gripper_opening_below_range",
           "gripper_opening_above_range",
           "gripper_no_contact",
-          "gripper_left_held_range"
+          "gripper_left_held_range",
+          "gripper_overclosed_detached_estimate"
         ],
         "type": "string"
       },

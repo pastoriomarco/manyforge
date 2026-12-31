@@ -122,8 +122,7 @@ TEST(SceneTransactionLinkDecode, AnAttachWithItsGraspLostResponseRoundTrips) {
       core::FrameRoleId("tcp"),
       {core::CollisionBodyRoleId("finger_left")},
       {core::ComponentAttachmentRevision("rev-1")},
-      core::CarriedObjectGraspLostBoundDTO{0.01, 0.1},
-      core::GraspLostResponseDTO{false, true, std::string("lost"), false},
+      core::GraspLostResponseDTO{false, true, std::string("lost"), true},
       core::ControllableComponentId("gripper"),
   };
   ExpectRoundTrip(Request(std::move(attach)));

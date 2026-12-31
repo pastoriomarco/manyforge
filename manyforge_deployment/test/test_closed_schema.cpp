@@ -1026,12 +1026,10 @@ TEST(ClosedSchema, PoseSourceComponentSchemaIsClosedAndBuildQualified) {
       core::SchemaId("manyforge.value_schema.runtime.pose_source.v2"),
       core::SchemaRevision(
           "sha256:"
-          "a7e77850ee255f3bfc989e5105e1c37ca7c767fa63768160e75e81bb8e6e7173"));
+          "0960c103a5bb7cf956cde720270b5aee95092ccd682b1fa2663589d3f000e51f"));
   ASSERT_NE(schema, nullptr);
   const std::string simulation = R"("simulation":{"poll_period_ms":250,
-    "source_coordinate_frame_id":"universe","target_frame_id":"universe",
-    "relative_reference":{"entity":"/World/tool","link":"tool_link",
-      "source_header_frame_id":"tool"}})";
+    "source_coordinate_frame_id":"universe","target_frame_id":"universe"})";
   const std::string detection = R"("detection3d":{"topic":"/output",
     "target_frame_id":"link_base","fallback_frame_id":""})";
   const std::string overlay = R"("robot_overlay":{"robot_component_id":"robot",
@@ -1063,13 +1061,6 @@ TEST(ClosedSchema, PoseSourceComponentSchemaIsClosedAndBuildQualified) {
   bad_poll.replace(bad_poll.find("250"), 3U, "10");
   ExpectProblem([&] { (void)normalize(budget + "," + bad_poll); },
                 "manyforge.value_schema.runtime.pose_source.v2.simulation.poll_period_ms", core::ProblemKind::out_of_range);
-  // The header frame is an explicit authored field of every entity.
-  const std::string header_field = R"(,
-      "source_header_frame_id":"tool")";
-  auto header = simulation;
-  header.replace(header.find(header_field), header_field.size(), "");
-  ExpectProblem([&] { (void)normalize(budget + "," + header); },
-                "manyforge.value_schema.runtime.pose_source.v2.simulation.relative_reference.source_header_frame_id", core::ProblemKind::missing);
 }
 
 // Spec 430 §3.2 (BIN_PICKING_PHASE2_PLAN §4.5): the camera component's

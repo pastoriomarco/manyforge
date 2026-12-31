@@ -45,7 +45,7 @@ export const TRIP_PRESET_LABELS: Record<TripPreset, string> = {
 };
 
 const TRIP_PRESET_HELP: Record<TripPreset, string> = {
-  stop_and_raise_alarm: "The carrying robot stops and raises the scene.carried_object_lost alarm. Pose loss detaches the part at its observed pose. Finger feedback alone keeps it attached. For recovery, open the gripper before detaching the part.",
+  stop_and_raise_alarm: "The carrying robot stops and raises the scene.carried_object_lost alarm.",
   keep_moving_set_key: 'Motion continues, with no Stop and no alarm. On loss the Runner writes true to the key once, for the tree or a global rule to catch; reset it with a Set value node before the next carry. Detach is unchanged.',
   stop_and_succeed: 'The move stops, then the node succeeds.',
   stop_and_fail: "The move stops, then the node fails and the tree's Fallback runs at once. The Run does not wait for the operator.",
@@ -69,7 +69,7 @@ export function currentTripPreset(node: ProgramTreeNode): TripPreset | 'custom' 
   if (node.node_id === ATTACH_NODE_ID) {
     if (hasSourcesWithin(node.value_sources, 'on_grasp_lost')) return 'custom';
     const policy = graspLostPolicyValue(node.parameters.on_grasp_lost);
-    if (policy.stop_motion && policy.raise_alarm && policy.set_key === null && policy.detach) {
+    if (policy.stop_motion && policy.raise_alarm && policy.set_key === null) {
       return 'stop_and_raise_alarm';
     }
     return !policy.stop_motion && !policy.raise_alarm && policy.set_key !== null
@@ -121,17 +121,17 @@ function recoveryPolicyOf(node: ProgramTreeNode): ProgramNodeRecoveryPolicy {
   return node.recovery_policy ?? { allow_intervention: false, max_retries: 0 };
 }
 
-/** Attach object's default: Stop, alarm and detach, no key. */
-const GRASP_LOST_DEFAULT = { raise_alarm: true, stop_motion: true, set_key: null, detach: true };
+/** Default to Stop and alarm without setting a key. */
+const GRASP_LOST_DEFAULT = { raise_alarm: true, stop_motion: true, set_key: null };
 
-/** Keep moving: no Stop and no alarm, the key set, detach kept. */
+/** Keep moving and set the key without Stop or alarm. */
 function keepMovingPolicy(current: JsonValue | undefined, setKey: string | null): JsonValue {
   const policy = graspLostPolicyValue(current);
   return {
+    ...policy,
     raise_alarm: false,
     stop_motion: false,
     set_key: setKey ?? policy.set_key,
-    detach: policy.detach,
   };
 }
 
@@ -145,7 +145,9 @@ export function tripPresetNode(
   setKey: string | null = null,
 ): ProgramTreeNode {
   if (preset === 'stop_and_raise_alarm') {
-    return withLiteral(node, 'on_grasp_lost', { ...GRASP_LOST_DEFAULT });
+    return withLiteral(node, 'on_grasp_lost', {
+      ...graspLostPolicyValue(node.parameters.on_grasp_lost), ...GRASP_LOST_DEFAULT,
+    });
   }
   if (preset === 'keep_moving_set_key') {
     return withLiteral(node, 'on_grasp_lost', keepMovingPolicy(node.parameters.on_grasp_lost, setKey));

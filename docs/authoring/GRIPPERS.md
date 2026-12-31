@@ -277,10 +277,17 @@ replacement of the gripper owner invalidate the watch without reporting a drop.
 The first measured position outside the range clears the signal. Returning
 inside the range cannot restore it. Run a new range step to confirm a new
 grip. If the part is attached, the configured grasp loss response applies.
-The fingers alone cannot locate a dropped part, so their report leaves the
-part attached in the Scene. For manual recovery, open the gripper before
-detaching the part. A deliberate release command ends monitoring of the
-previous grip.
+By default a finger report leaves the part attached in the Scene. For manual
+recovery, open the gripper before detaching the part.
+
+On **Attach object**, enable **Detach if fingers close past the held range**
+to use the last carried Scene pose as an estimate. Only the first departure
+counts. Opening too far, an unknown closing direction or an unavailable pose
+leaves the part attached. The gripper's open and closed presets determine
+which side means closed. The estimated pose cannot tell you where a dropped
+part landed. Check the cell before continuing.
+
+A deliberate release command ends monitoring of the previous grip.
 
 ## Grasp confirmation
 

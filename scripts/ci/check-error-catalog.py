@@ -440,8 +440,6 @@ _INDIRECT_CODES = {
     ),
     "manyforge_deployment/src/activation_pose_source_internal.cpp": (
         "ai_model_api_key_env_invalid",
-        "scene_pose_source_relative_reference_gripper_link_invalid",
-        "scene_pose_source_relative_references_conflict",
     ),
     "manyforge_ros2_control_execution/src/ros2_gripper_command_backend.cpp": (
         "gripper_command_subscriber_unavailable",

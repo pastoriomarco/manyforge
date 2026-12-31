@@ -25,7 +25,7 @@ The MCP library would turn NaN, Infinity or a number too large to hold (such as 
 
 Thin ManyForge API adapter. Submit once; observe owner state. Bodies use the unchanged REST DTOs. No implicit Apply, retry, confirmation or identity selection. See each action's schema.
 
-Schema definitions (`#/$defs/<name>` or `#/definitions/<name>` in the schemas below) are in [Shared schemas](#shared-schemas): [`AddSceneObjectRequest`](#def-addsceneobjectrequest), [`AttachCarriedObjectRequest`](#def-attachcarriedobjectrequest), [`BoxShapeRequest`](#def-boxshaperequest), [`CarriedObjectGraspLostBound`](#def-carriedobjectgrasplostbound), [`CarriedObjectGraspLostResponse`](#def-carriedobjectgrasplostresponse), [`CellSceneFrameRequest`](#def-cellsceneframerequest), [`CollisionPairRequest`](#def-collisionpairrequest), [`CollisionPolicyRequest`](#def-collisionpolicyrequest), [`CollisionPolicyRevisionRequest`](#def-collisionpolicyrevisionrequest), [`ComponentSceneFrameRequest`](#def-componentsceneframerequest), [`ComposerSceneTransactionRequest`](#def-composerscenetransactionrequest), [`CylinderShapeRequest`](#def-cylindershaperequest), [`DetachCarriedObjectAtCurrentPoseRequest`](#def-detachcarriedobjectatcurrentposerequest), [`DetachCarriedObjectRequest`](#def-detachcarriedobjectrequest), [`MeshShapeRequest`](#def-meshshaperequest), [`PassiveModelSceneFrameRequest`](#def-passivemodelsceneframerequest), [`Pose3Request`](#def-pose3request), [`ProgramNodeAdmissionEvidenceRequest`](#def-programnodeadmissionevidencerequest), [`ProgramResetAcceptedResetRequest`](#def-programresetacceptedresetrequest), [`ProgramResetClaimSceneAuthorizationRequest`](#def-programresetclaimsceneauthorizationrequest), [`ProgramResetClaimSceneContextRequest`](#def-programresetclaimscenecontextrequest), [`ProgramResetCycleStatusRequest`](#def-programresetcyclestatusrequest), [`ProgramResetSceneAuthorizationRequest`](#def-programresetsceneauthorizationrequest), [`ProjectionRevisionRequest`](#def-projectionrevisionrequest), [`QuaternionRequest`](#def-quaternionrequest), [`RemoveSceneObjectRequest`](#def-removesceneobjectrequest), [`RequestContext`](#def-requestcontext), [`SceneResourceSceneFrameRequest`](#def-sceneresourcesceneframerequest), [`SceneRevisionRequest`](#def-scenerevisionrequest), [`SetCollisionPolicyRequest`](#def-setcollisionpolicyrequest), [`SphereShapeRequest`](#def-sphereshaperequest), [`UpdateSceneObjectPoseRequest`](#def-updatesceneobjectposerequest), [`UpsertSceneObjectRequest`](#def-upsertsceneobjectrequest), [`Vector3Request`](#def-vector3request), [`_SceneWorkspaceIdentity`](#def-sceneworkspaceidentity).
+Schema definitions (`#/$defs/<name>` or `#/definitions/<name>` in the schemas below) are in [Shared schemas](#shared-schemas): [`AddSceneObjectRequest`](#def-addsceneobjectrequest), [`AttachCarriedObjectRequest`](#def-attachcarriedobjectrequest), [`BoxShapeRequest`](#def-boxshaperequest), [`CarriedObjectGraspLostResponse`](#def-carriedobjectgrasplostresponse), [`CellSceneFrameRequest`](#def-cellsceneframerequest), [`CollisionPairRequest`](#def-collisionpairrequest), [`CollisionPolicyRequest`](#def-collisionpolicyrequest), [`CollisionPolicyRevisionRequest`](#def-collisionpolicyrevisionrequest), [`ComponentSceneFrameRequest`](#def-componentsceneframerequest), [`ComposerSceneTransactionRequest`](#def-composerscenetransactionrequest), [`CylinderShapeRequest`](#def-cylindershaperequest), [`DetachCarriedObjectAtCurrentPoseRequest`](#def-detachcarriedobjectatcurrentposerequest), [`DetachCarriedObjectRequest`](#def-detachcarriedobjectrequest), [`MeshShapeRequest`](#def-meshshaperequest), [`PassiveModelSceneFrameRequest`](#def-passivemodelsceneframerequest), [`Pose3Request`](#def-pose3request), [`ProgramNodeAdmissionEvidenceRequest`](#def-programnodeadmissionevidencerequest), [`ProgramResetAcceptedResetRequest`](#def-programresetacceptedresetrequest), [`ProgramResetClaimSceneAuthorizationRequest`](#def-programresetclaimsceneauthorizationrequest), [`ProgramResetClaimSceneContextRequest`](#def-programresetclaimscenecontextrequest), [`ProgramResetCycleStatusRequest`](#def-programresetcyclestatusrequest), [`ProgramResetSceneAuthorizationRequest`](#def-programresetsceneauthorizationrequest), [`ProjectionRevisionRequest`](#def-projectionrevisionrequest), [`QuaternionRequest`](#def-quaternionrequest), [`RemoveSceneObjectRequest`](#def-removesceneobjectrequest), [`RequestContext`](#def-requestcontext), [`SceneResourceSceneFrameRequest`](#def-sceneresourcesceneframerequest), [`SceneRevisionRequest`](#def-scenerevisionrequest), [`SetCollisionPolicyRequest`](#def-setcollisionpolicyrequest), [`SphereShapeRequest`](#def-sphereshaperequest), [`UpdateSceneObjectPoseRequest`](#def-updatesceneobjectposerequest), [`UpsertSceneObjectRequest`](#def-upsertsceneobjectrequest), [`Vector3Request`](#def-vector3request), [`_SceneWorkspaceIdentity`](#def-sceneworkspaceidentity).
 
 ```json
 {
@@ -10605,16 +10605,6 @@ Each definition is written once here; a tool's `#/$defs/<name>` or `#/definition
       "title": "Frame Role Id",
       "type": "string"
     },
-    "grasp_lost_bound": {
-      "anyOf": [
-        {
-          "$ref": "#/$defs/CarriedObjectGraspLostBound"
-        },
-        {
-          "type": "null"
-        }
-      ]
-    },
     "kind": {
       "const": "attach_carried_object",
       "title": "Kind",
@@ -10740,44 +10730,17 @@ Each definition is written once here; a tool's `#/$defs/<name>` or `#/definition
 }
 ```
 
-<a id="def-carriedobjectgrasplostbound"></a>
-### `CarriedObjectGraspLostBound`
-
-```json
-{
-  "additionalProperties": false,
-  "description": "Attach-node bound around the attach-time carried offset.",
-  "properties": {
-    "rotation_rad": {
-      "exclusiveMinimum": 0.0,
-      "title": "Rotation Rad",
-      "type": "number"
-    },
-    "translation_m": {
-      "exclusiveMinimum": 0.0,
-      "title": "Translation M",
-      "type": "number"
-    }
-  },
-  "required": [
-    "translation_m",
-    "rotation_rad"
-  ],
-  "title": "CarriedObjectGraspLostBound",
-  "type": "object"
-}
-```
-
 <a id="def-carriedobjectgrasplostresponse"></a>
 ### `CarriedObjectGraspLostResponse`
 
 ```json
 {
   "additionalProperties": false,
-  "description": "Attach-node loss response (grasp-lost contract section 6).\n\nSent only when it differs from the defaults; all four keys are present.\nThe scene owner refuses a default-equal member and an alarm without Stop.",
+  "description": "Attach-node loss response (grasp-lost contract section 6).\n\nSent only when it differs from the defaults.\nThe scene owner refuses a default-equal member and an alarm without Stop.",
   "properties": {
-    "detach": {
-      "title": "Detach",
+    "detach_on_overclose": {
+      "default": false,
+      "title": "Detach On Overclose",
       "type": "boolean"
     },
     "raise_alarm": {
@@ -10803,8 +10766,7 @@ Each definition is written once here; a tool's `#/$defs/<name>` or `#/definition
   "required": [
     "raise_alarm",
     "stop_motion",
-    "set_key",
-    "detach"
+    "set_key"
   ],
   "title": "CarriedObjectGraspLostResponse",
   "type": "object"
@@ -30829,16 +30791,7 @@ Each definition is written once here; a tool's `#/$defs/<name>` or `#/definition
     "actual_position": {
       "type": "number"
     },
-    "bound_rotation_rad": {
-      "type": "number"
-    },
-    "bound_translation_m": {
-      "type": "number"
-    },
     "carried_object_attachment_id": {
-      "type": "string"
-    },
-    "carrier_link": {
       "type": "string"
     },
     "command_target_id": {
@@ -30855,18 +30808,6 @@ Each definition is written once here; a tool's `#/$defs/<name>` or `#/definition
     "detach": {
       "type": "boolean"
     },
-    "frame_role_id": {
-      "type": "string"
-    },
-    "gripper_link": {
-      "type": "string"
-    },
-    "holder_command_target_id": {
-      "type": "string"
-    },
-    "holder_component_id": {
-      "type": "string"
-    },
     "initialization_state": {
       "type": "string"
     },
@@ -30878,17 +30819,8 @@ Each definition is written once here; a tool's `#/$defs/<name>` or `#/definition
     "max_position": {
       "type": "number"
     },
-    "measured_entity": {
-      "type": "string"
-    },
-    "measured_link": {
-      "type": "string"
-    },
     "min_position": {
       "type": "number"
-    },
-    "model_instance_id": {
-      "type": "string"
     },
     "object_id": {
       "type": "string"
@@ -30899,14 +30831,8 @@ Each definition is written once here; a tool's `#/$defs/<name>` or `#/definition
     "projection_status": {
       "type": "string"
     },
-    "reference_link": {
-      "type": "string"
-    },
     "replay_status": {
       "type": "string"
-    },
-    "rotation_rad": {
-      "type": "number"
     },
     "scene_error_code": {
       "type": "string"
@@ -30922,9 +30848,6 @@ Each definition is written once here; a tool's `#/$defs/<name>` or `#/definition
     },
     "stop_motion": {
       "type": "boolean"
-    },
-    "translation_m": {
-      "type": "number"
     }
   },
   "required": [],
@@ -33384,12 +33307,6 @@ Each definition is written once here; a tool's `#/$defs/<name>` or `#/definition
               "scene_runtime_pose_observation_unretained",
               "scene_runtime_pose_owner_not_open",
               "scene_runtime_pose_policy_unsupported",
-              "scene_runtime_pose_reference_link_unknown",
-              "scene_runtime_pose_reference_missing",
-              "scene_runtime_pose_reference_not_coherent",
-              "scene_runtime_pose_reference_not_fixed",
-              "scene_runtime_pose_reference_unavailable",
-              "scene_runtime_pose_reference_unresolved",
               "scene_runtime_pose_scene_unavailable",
               "scene_runtime_pose_source_not_configured"
             ]
@@ -34429,12 +34346,6 @@ Each definition is written once here; a tool's `#/$defs/<name>` or `#/definition
                   "scene_runtime_pose_observation_unretained",
                   "scene_runtime_pose_owner_not_open",
                   "scene_runtime_pose_policy_unsupported",
-                  "scene_runtime_pose_reference_link_unknown",
-                  "scene_runtime_pose_reference_missing",
-                  "scene_runtime_pose_reference_not_coherent",
-                  "scene_runtime_pose_reference_not_fixed",
-                  "scene_runtime_pose_reference_unavailable",
-                  "scene_runtime_pose_reference_unresolved",
                   "scene_runtime_pose_scene_unavailable",
                   "scene_runtime_pose_source_not_configured",
                   "observed_move_frame_mismatch",
@@ -36255,12 +36166,6 @@ Each definition is written once here; a tool's `#/$defs/<name>` or `#/definition
               "scene_runtime_pose_observation_unretained",
               "scene_runtime_pose_owner_not_open",
               "scene_runtime_pose_policy_unsupported",
-              "scene_runtime_pose_reference_link_unknown",
-              "scene_runtime_pose_reference_missing",
-              "scene_runtime_pose_reference_not_coherent",
-              "scene_runtime_pose_reference_not_fixed",
-              "scene_runtime_pose_reference_unavailable",
-              "scene_runtime_pose_reference_unresolved",
               "scene_runtime_pose_scene_unavailable",
               "scene_runtime_pose_source_not_configured"
             ]
@@ -37295,12 +37200,6 @@ Each definition is written once here; a tool's `#/$defs/<name>` or `#/definition
                   "scene_runtime_pose_observation_unretained",
                   "scene_runtime_pose_owner_not_open",
                   "scene_runtime_pose_policy_unsupported",
-                  "scene_runtime_pose_reference_link_unknown",
-                  "scene_runtime_pose_reference_missing",
-                  "scene_runtime_pose_reference_not_coherent",
-                  "scene_runtime_pose_reference_not_fixed",
-                  "scene_runtime_pose_reference_unavailable",
-                  "scene_runtime_pose_reference_unresolved",
                   "scene_runtime_pose_scene_unavailable",
                   "scene_runtime_pose_source_not_configured",
                   "observed_move_frame_mismatch",
@@ -40751,7 +40650,8 @@ Each definition is written once here; a tool's `#/$defs/<name>` or `#/definition
     "gripper_opening_below_range",
     "gripper_opening_above_range",
     "gripper_no_contact",
-    "gripper_left_held_range"
+    "gripper_left_held_range",
+    "gripper_overclosed_detached_estimate"
   ],
   "type": "string"
 }
@@ -73833,7 +73733,7 @@ Each definition is written once here; a tool's `#/$defs/<name>` or `#/definition
 {
   "additionalProperties": false,
   "properties": {
-    "detach": {
+    "detach_on_overclose": {
       "type": "boolean"
     },
     "raise_alarm": {
@@ -73863,12 +73763,6 @@ Each definition is written once here; a tool's `#/$defs/<name>` or `#/definition
     },
     "carrier_frame_ref": {
       "$ref": "#/definitions/manyforge_link_FrameReference"
-    },
-    "grasp_lost_rotation_rad": {
-      "type": "number"
-    },
-    "grasp_lost_translation_m": {
-      "type": "number"
     },
     "on_grasp_lost": {
       "$ref": "#/definitions/manyforge_link_SceneAttachCarriedObjectOnGraspLost"

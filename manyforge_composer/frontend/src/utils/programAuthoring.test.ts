@@ -260,7 +260,7 @@ describe('Program parameter binding continuity', () => {
     };
     const selected = tree({
       node_id: 'scene.attach_carried_object',
-      parameters: { on_grasp_lost: { raise_alarm: false, stop_motion: false, set_key: null, detach: true } },
+      parameters: { on_grasp_lost: { raise_alarm: false, stop_motion: false, set_key: null } },
     });
     const program: ProgramAuthoringDocument = {
       api_version: 'manyforge.program.v5',

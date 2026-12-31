@@ -2,7 +2,7 @@
 api_version: manyforge.node_catalog.v4
 content_version: 5.3.0
 catalog_id: manyforge_builtin
-catalog_digest: sha256:b42c4bc3d1ebcdbf135622b90ab6d5b357d8b57fecb61574ee8f448d4d56e1fa
+catalog_digest: sha256:b414bb39b43ae6e84619cd118905ad72c9629b1cc07546ba8db31b331ce65e76
 schema_types:
   part_held:
     type: object
@@ -3642,33 +3642,14 @@ entries:
       max_items: 256
       items:
         schema_ref: '#/schema_types/collision_body_reference'
-  - id: grasp_lost_translation_m
-    required: false
-    description: Translation in meters from the attached pose that counts as a lost
-      grasp; must be greater than zero, default 0.03.
-    default: 0.03
-    schema:
-      type: float
-      constraints:
-        min_exclusive: 0.0
-  - id: grasp_lost_rotation_rad
-    required: false
-    description: Rotation in radians from the attached pose that counts as a lost
-      grasp; must be greater than zero, default 0.26.
-    default: 0.26
-    schema:
-      type: float
-      constraints:
-        min_exclusive: 0.0
   - id: on_grasp_lost
     required: false
-    description: 'Response on a lost grasp: raise_alarm, stop_motion, detach and an
-      optional blackboard set_key. Omitted: alarm, stop and detach, no key.'
+    description: On loss of a held grip, optionally Stop, raise an alarm, set a key
+      or detach on excess closure.
     default:
       raise_alarm: true
       stop_motion: true
       set_key: null
-      detach: true
     schema:
       type: object
       properties:
@@ -3680,7 +3661,7 @@ entries:
           type: string
           nullable: true
           semantic_type: blackboard_key
-        detach:
+        detach_on_overclose:
           type: bool
       additional_properties: false
   required_capabilities:

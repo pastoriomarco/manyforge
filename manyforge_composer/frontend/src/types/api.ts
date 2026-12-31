@@ -1683,20 +1683,6 @@ export interface SceneRuntimeObservationPose {
   source_stamp_ns: Nanoseconds | null;
 }
 
-export interface SceneRuntimeObservationReference {
-  controllable_component_id: string;
-  command_target_id: string;
-  gripper_link: string;
-  entity: string;
-  link: string;
-  source_header_frame_id: string;
-  coherent: boolean;
-  pose_in_reference: {
-    orientation_xyzw: QuaternionXyzwTuple;
-    position_m: Vector3Tuple;
-  } | null;
-}
-
 export type SceneRuntimeGoodObservationPayload =
   | {
       api_version: 'manyforge.ros_pose_observation.v2';
@@ -1710,14 +1696,6 @@ export type SceneRuntimeGoodObservationPayload =
       api_version: 'manyforge.ros_pose_observation.v2';
       kind: 'simulation_entity_pose';
       pose: SceneRuntimeObservationPose;
-      source: { entity: string };
-    }
-  | {
-      api_version: 'manyforge.ros_pose_observation.v2';
-      kind: 'simulation_entity_pose_with_references.v1';
-      pose: SceneRuntimeObservationPose;
-      /** Gripper-relative samples, keyed by component and command target. */
-      references: SceneRuntimeObservationReference[];
       source: { entity: string };
     }
   | {
@@ -1738,7 +1716,6 @@ export interface SceneRuntimeUnknownObservationPayload {
   kind:
     | 'joint_state'
     | 'simulation_entity_pose'
-    | 'simulation_entity_pose_with_references.v1'
     | 'detection3d_pose';
   source_error: {
     code: string;
@@ -1747,63 +1724,7 @@ export interface SceneRuntimeUnknownObservationPayload {
   };
 }
 
-export interface SceneRuntimeAttachedPoseReference {
-  holder: {
-    controllable_component_id: string;
-    command_target_id: string;
-    gripper_link: string;
-  };
-  measured_against: {
-    entity: string;
-    link: string;
-  };
-  /** Present only when this differs from the carrier frame's source link name. */
-  source_header_frame_id?: string;
-  /** The attachment carrier frame after the Manager's fixed transform. */
-  frame: {
-    kind: 'component';
-    controllable_component_id: string;
-    model_instance_id: string;
-    frame_role_id: string;
-  };
-  current_offset: {
-    position_m: { x: number; y: number; z: number };
-    orientation_xyzw: QuaternionXyzwTuple;
-  };
-  /** Omitted until the existing grasp-lost check has established a baseline. */
-  baseline_offset?: {
-    position_m: { x: number; y: number; z: number };
-    orientation_xyzw: QuaternionXyzwTuple;
-  };
-  /** Omitted with `baseline_offset`. */
-  drift?: {
-    translation_m: number;
-    rotation_rad: number;
-  };
-}
-
-export interface SceneRuntimeCellPoseMeasurement {
-  measured_against: 'cell frame';
-  /** The carrier frame used by the existing grasp-loss measurement. */
-  frame: SceneRuntimeAttachedPoseReference['frame'];
-  current_offset: SceneRuntimeAttachedPoseReference['current_offset'];
-  baseline_offset?: SceneRuntimeAttachedPoseReference['baseline_offset'];
-  drift?: SceneRuntimeAttachedPoseReference['drift'];
-}
-
-export type SceneRuntimePoseMeasurement =
-  | SceneRuntimeAttachedPoseReference
-  | SceneRuntimeCellPoseMeasurement;
-
-export type SceneRuntimePoseMeasurementFields = Omit<
-  Partial<SceneRuntimeAttachedPoseReference>,
-  'measured_against'
-> & {
-  measured_against?: SceneRuntimeAttachedPoseReference['measured_against']
-    | SceneRuntimeCellPoseMeasurement['measured_against'];
-};
-
-type SceneRuntimePoseSourceBase = SceneRuntimePoseMeasurementFields & {
+type SceneRuntimePoseSourceBase = {
   buffered: boolean;
   expires_at_ns: Nanoseconds;
   object_id: string;
@@ -1847,7 +1768,7 @@ export interface SceneRuntimeCarriedObjectLoss {
   event_id: string;
   error: TypedError;
   on_grasp_lost: {
-    detach: boolean;
+    detach_on_overclose: boolean;
     raise_alarm: boolean;
     set_key: string | null;
     stop_motion: boolean;

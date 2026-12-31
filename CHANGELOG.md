@@ -134,6 +134,13 @@ formats; such changes are listed explicitly.
 
 ### Changed
 
+- Grasp loss now uses the gripper's held range. A lost grip leaves the part
+  attached unless you opt into estimated detach on over-close. For older
+  Scenarios, remove the Attach translation and rotation bounds and the
+  `on_grasp_lost.detach` field. Configure a held range on the grip command.
+  Replace `continuous_relative_to_attached` with `continuous_unattached`
+  for free-object updates and remove `simulation.relative_references`.
+- The Isaac Robotiq 2F-140 checks for a stall over 0.5 seconds.
 - PincOpen uses separate finger and pad models in every Scenario. By default
   only the pads may touch the part.
 

@@ -81,7 +81,6 @@ import {
   runtimeScenePresentation,
   candidateObservationEpoch,
   resolvedPreviewRobotPresentation,
-  type AttachedObjectPresentation,
 } from '../state/runtimeScenePresentation';
 import {
   quaternionFromRpyDegrees,
@@ -787,7 +786,6 @@ export function ProgramSceneEditor({
   onSelectResource,
   deploymentController,
   runtimeCarriedAttachments,
-  runtimeAttachedObjects,
   getDetachUnavailableReason,
   onDetach,
   showRuntimeDetachAction = false,
@@ -808,8 +806,6 @@ export function ProgramSceneEditor({
   deploymentController?: DeploymentWorkspaceController;
   /** Current Scene attachment identities; Draft placement alone never enables detach. */
   runtimeCarriedAttachments?: readonly CarriedObjectAttachment[];
-  /** Current live placement and optional measurement, joined to the runtime attachment. */
-  runtimeAttachedObjects?: readonly AttachedObjectPresentation[];
   getDetachUnavailableReason?: (attachment: CarriedObjectAttachment) => string | null;
   onDetach?: (attachment: CarriedObjectAttachment) => Promise<void>;
   /** The live detach action belongs to the viewer's Program Object inspector. */
@@ -837,20 +833,6 @@ export function ProgramSceneEditor({
       && attachment.carried_object_attachment_revision
         === selectedRuntimePlacement.carried_object_attachment_revision
     )) ?? null;
-  const selectedRuntimeMeasurement = selectedRuntimeAttachment === null
-    ? null
-    : runtimeAttachedObjects?.find((attached) => (
-      attached.object.scene_resource_id === selectedRuntimeAttachment.scene_resource_id
-      && attached.object.placement.kind === 'carried'
-      && attached.object.placement.carried_object_attachment_id
-        === selectedRuntimeAttachment.carried_object_attachment_id
-      && attached.object.placement.carried_object_attachment_revision
-        === selectedRuntimeAttachment.carried_object_attachment_revision
-      && attached.attachmentId
-        === selectedRuntimeAttachment.carried_object_attachment_id
-      && attached.attachmentRevision
-        === selectedRuntimeAttachment.carried_object_attachment_revision
-    ))?.poseMeasurement ?? null;
   const [staged, setStaged] = useState<ProgramSceneResource | null>(selected);
   const [addOpen, setAddOpen] = useState(false);
   const [renaming, setRenaming] = useState<string | null>(null);
@@ -1027,7 +1009,6 @@ export function ProgramSceneEditor({
       {showRuntimeDetachAction && selectedRuntimeAttachment !== null && (
         <CarriedObjectPoseCard
           key={selectedRuntimeAttachment.scene_resource_id}
-          measurement={selectedRuntimeMeasurement}
           attachment={selectedRuntimeAttachment}
           detachUnavailableReason={getDetachUnavailableReason?.(selectedRuntimeAttachment) ?? null}
           onDetach={onDetach}
@@ -2766,7 +2747,6 @@ export function SceneAuthoringWorkspace({
         : { kind: 'program_resource', id: identity })}
       deploymentController={deploymentController}
       runtimeCarriedAttachments={facts?.logicalScene.snapshot?.carried_object_attachments ?? []}
-      runtimeAttachedObjects={runtimePresentation.attachedObjects}
       getDetachUnavailableReason={detachUnavailableReasonFor}
       onDetach={detachCarriedObject}
       showRuntimeDetachAction={showRuntimeDetachAction}
@@ -2828,9 +2808,6 @@ export function SceneAuthoringWorkspace({
           {selectedObject?.placement.kind === 'carried' && (
             <CarriedObjectPoseCard
               key={selectedObject.scene_resource_id}
-              measurement={runtimePresentation.attachedObjects.find((item) => (
-                item.object.scene_resource_id === selectedObject.scene_resource_id
-              ))?.poseMeasurement ?? null}
               attachment={selectedCarriedAttachment}
               detachUnavailableReason={detachUnavailableReason}
               onDetach={detachCarriedObject}

@@ -88,7 +88,6 @@ _GRASP_LOST_RESPONSE_DEFAULTS: Final = MappingProxyType(
         "raise_alarm": True,
         "stop_motion": True,
         "set_key": None,
-        "detach": True,
     }
 )
 _IDENTIFIER_RE: Final = re.compile(r"^[a-z][a-z0-9_.-]*$")

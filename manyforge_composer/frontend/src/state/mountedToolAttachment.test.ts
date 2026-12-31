@@ -168,60 +168,15 @@ const SCENE_RUNTIME_PAYLOAD: Record<string, unknown> = {
     "initialization_token": null,
     "pose_sources": [
       {
-        "baseline_offset": {
-          "orientation_xyzw": [
-            -0.7087738044392737,
-            -0.008892150472314335,
-            0.017758836133112917,
-            0.7051561866280782
-          ],
-          "position_m": {
-            "x": -0.008446422573802681,
-            "y": 0.0032902486306193805,
-            "z": 0.056291417538677224
-          }
-        },
         "buffered": false,
-        "current_offset": {
-          "orientation_xyzw": [
-            -0.7083416976378876,
-            -0.007400778809739253,
-            0.015716129015836265,
-            0.705655915548961
-          ],
-          "position_m": {
-            "x": -0.008478398524457304,
-            "y": 0.0030433953970704,
-            "z": 0.05605514822920987
-          }
-        },
-        "drift": {
-          "rotation_rad": 0.005228112843547426,
-          "translation_m": 0.00034319406598895855
-        },
         "eligible": true,
         "expires_at_ns": 426292300693403,
-        "frame": {
-          "controllable_component_id": "robotiq_2f_140",
-          "frame_role_id": "tcp",
-          "kind": "component",
-          "model_instance_id": "robotiq_2f_140.model"
-        },
         "fresh": true,
-        "holder": {
-          "command_target_id": "gripper",
-          "controllable_component_id": "robotiq_2f_140",
-          "gripper_link": "robotiq_base_link"
-        },
-        "measured_against": {
-          "entity": "/World/ur10e_robotiq2f_140_ROS/ur10e_robotiq2f_140/ee_link/robotiq_arg2f_base_link",
-          "link": "robotiq_base_link"
-        },
         "object_id": "isaac_cheese_box",
         "observed_at_ns": 426290300693403,
         "payload": {
           "api_version": "manyforge.ros_pose_observation.v2",
-          "kind": "simulation_entity_pose_with_references.v1",
+          "kind": "simulation_entity_pose",
           "pose": {
             "frame_id": "universe",
             "frame_kind": "cell_frame",
@@ -238,30 +193,6 @@ const SCENE_RUNTIME_PAYLOAD: Record<string, unknown> = {
             ],
             "source_stamp_ns": 0
           },
-          "references": [
-            {
-              "coherent": true,
-              "command_target_id": "gripper",
-              "controllable_component_id": "robotiq_2f_140",
-              "entity": "/World/ur10e_robotiq2f_140_ROS/ur10e_robotiq2f_140/ee_link/robotiq_arg2f_base_link",
-              "gripper_link": "robotiq_base_link",
-              "link": "robotiq_base_link",
-              "pose_in_reference": {
-                "orientation_xyzw": [
-                  -0.7083416976378876,
-                  -0.007400778809739255,
-                  0.015716129015836265,
-                  0.705655915548961
-                ],
-                "position_m": [
-                  -0.008478398524457304,
-                  0.0030433953970704,
-                  0.2560551482292099
-                ]
-              },
-              "source_header_frame_id": "robotiq_arg2f_base_link"
-            }
-          ],
           "source": {
             "entity": "/mac_n_cheese_centered"
           }
@@ -270,7 +201,6 @@ const SCENE_RUNTIME_PAYLOAD: Record<string, unknown> = {
         "policy_id": "scene",
         "source_epoch": "isaac_scene_objects.47975ae68167d879eb3bd676660bbd09.1",
         "source_epoch_order": 1,
-        "source_header_frame_id": "robotiq_arg2f_base_link",
         "source_id": "isaac_scene_objects",
         "source_sequence": 6036
       },
@@ -283,7 +213,7 @@ const SCENE_RUNTIME_PAYLOAD: Record<string, unknown> = {
         "observed_at_ns": 426290576264783,
         "payload": {
           "api_version": "manyforge.ros_pose_observation.v2",
-          "kind": "simulation_entity_pose_with_references.v1",
+          "kind": "simulation_entity_pose",
           "pose": {
             "frame_id": "universe",
             "frame_kind": "cell_frame",
@@ -300,30 +230,6 @@ const SCENE_RUNTIME_PAYLOAD: Record<string, unknown> = {
             ],
             "source_stamp_ns": 0
           },
-          "references": [
-            {
-              "coherent": true,
-              "command_target_id": "gripper",
-              "controllable_component_id": "robotiq_2f_140",
-              "entity": "/World/ur10e_robotiq2f_140_ROS/ur10e_robotiq2f_140/ee_link/robotiq_arg2f_base_link",
-              "gripper_link": "robotiq_base_link",
-              "link": "robotiq_base_link",
-              "pose_in_reference": {
-                "orientation_xyzw": [
-                  -0.7071296813600123,
-                  0.7063393703937014,
-                  -0.028678780045265768,
-                  -0.015160314859273502
-                ],
-                "position_m": [
-                  0.33176052864656974,
-                  0.08676931827220581,
-                  0.5090466380765155
-                ]
-              },
-              "source_header_frame_id": "robotiq_arg2f_base_link"
-            }
-          ],
           "source": {
             "entity": "/World/small_KLT"
           }
@@ -467,11 +373,10 @@ describe('carried object on a mounted tool (Isaac UR10e light scene)', () => {
     expect(result.facts.sceneRuntime.state.pose_sources[0]).toMatchObject({
       object_id: 'isaac_cheese_box',
       policy_id: 'scene',
-      holder: { controllable_component_id: 'robotiq_2f_140', command_target_id: 'gripper' },
     });
   });
 
-  it('renders the carried box on the mounted tool TCP link with its measurement', () => {
+  it('renders the carried box on the mounted tool TCP link', () => {
     const result = sceneOwnerFacts(headlessRuntime(), sourceModel(), environment());
     if (!result.available) throw new Error(result.reason);
     const presentation = runtimeScenePresentation(
@@ -488,11 +393,6 @@ describe('carried object on a mounted tool (Isaac UR10e light scene)', () => {
       carrierModelInstanceId: 'robotiq_2f_140.model',
       carrierFrameRoleId: 'tcp',
       carrierCompiledFrameName: GRASP_LINK,
-      poseMeasurement: {
-        holder: { controllable_component_id: 'robotiq_2f_140', command_target_id: 'gripper' },
-        frame: { controllable_component_id: 'robotiq_2f_140', frame_role_id: 'tcp' },
-        fresh: true,
-      },
     });
   });
 

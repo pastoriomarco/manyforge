@@ -452,19 +452,6 @@ def test_catalog_projects_direct_frame_and_body_references() -> None:
     assert touch_schema["items"]["x-manyforge-semantic-type"] == "collision_body_reference"
 
 
-def test_attach_node_grasp_lost_bound_parameters_have_defaults() -> None:
-    attach = NodeCatalog(CATALOG_PATH).get("scene.attach_carried_object")
-    parameters = {parameter.id: parameter for parameter in attach.parameters}
-    for parameter_id, default in (
-        ("grasp_lost_translation_m", 0.03),
-        ("grasp_lost_rotation_rad", 0.26),
-    ):
-        parameter = parameters[parameter_id]
-        assert parameter.required is False
-        assert parameter.has_default is True
-        assert parameter.default == default
-
-
 def test_attach_node_on_grasp_lost_defaults_and_nullable_key_schema() -> None:
     catalog = NodeCatalog(CATALOG_PATH)
     parameter = next(
@@ -477,7 +464,6 @@ def test_attach_node_on_grasp_lost_defaults_and_nullable_key_schema() -> None:
         "raise_alarm": True,
         "stop_motion": True,
         "set_key": None,
-        "detach": True,
     }
     assert not validate_value(
         parameter.schema,
@@ -497,24 +483,6 @@ def test_attach_node_on_grasp_lost_defaults_and_nullable_key_schema() -> None:
         },
         {"type": "null"},
     ]
-
-
-@pytest.mark.parametrize("parameter_id", [
-    "grasp_lost_translation_m",
-    "grasp_lost_rotation_rad",
-])
-@pytest.mark.parametrize("value,valid", [
-    (-0.01, False),
-    (0.0, False),
-    (0.01, True),
-])
-def test_attach_node_grasp_lost_bounds_require_positive_values(
-    parameter_id, value, valid,
-) -> None:
-    catalog = NodeCatalog(CATALOG_PATH)
-    attach = catalog.get("scene.attach_carried_object")
-    parameter = next(row for row in attach.parameters if row.id == parameter_id)
-    assert (not validate_value(parameter.schema, value, registry=catalog.schema_registry)) is valid
 
 
 def test_recomputed_catalog_rejects_unknown_semantic_scope_parameter(

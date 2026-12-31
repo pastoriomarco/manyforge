@@ -1662,24 +1662,17 @@ class UpdateSceneObjectPoseRequest(StrictRequest):
         )
 
 
-class CarriedObjectGraspLostBound(StrictRequest):
-    """Attach-node bound around the attach-time carried offset."""
-
-    translation_m: Annotated[float, Field(gt=0, allow_inf_nan=False)]
-    rotation_rad: Annotated[float, Field(gt=0, allow_inf_nan=False)]
-
-
 class CarriedObjectGraspLostResponse(StrictRequest):
     """Attach-node loss response (grasp-lost contract section 6).
 
-    Sent only when it differs from the defaults; all four keys are present.
+    Sent only when it differs from the defaults.
     The scene owner refuses a default-equal member and an alarm without Stop.
     """
 
     raise_alarm: bool
     stop_motion: bool
     set_key: str | None
-    detach: bool
+    detach_on_overclose: bool = False
 
 
 class AttachCarriedObjectRequest(StrictRequest):
@@ -1694,7 +1687,6 @@ class AttachCarriedObjectRequest(StrictRequest):
         list[Annotated[str, Field(pattern=SHA256_PATTERN)]],
         Field(max_length=4096),
     ]
-    grasp_lost_bound: CarriedObjectGraspLostBound | None = None
     on_grasp_lost: CarriedObjectGraspLostResponse | None = None
     # OD-372: the component mounted on the target's robot that owns the
     # carrier frame and touch bodies; absent means the target's own.

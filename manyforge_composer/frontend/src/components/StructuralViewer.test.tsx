@@ -534,7 +534,6 @@ describe('viewer failure isolation', () => {
       carrierModelInstanceId: 'model-instance-1',
       carrierFrameRoleId: 'tcp',
       carrierCompiledFrameName: 'tool0',
-      poseMeasurement: null,
       poseInCarrierFrame: {
         position_m: { x: 0.01, y: -0.02, z: 0.03 },
         orientation_xyzw: [0, 0, 0, 1],

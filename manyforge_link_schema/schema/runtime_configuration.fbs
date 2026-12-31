@@ -8,7 +8,7 @@
 // manyforge_deployment/resources/closed_schema/value/manyforge.value_schema.runtime.io_provider_execution.v1.yaml
 //   schema_revision: sha256:6361d1aba916492a795ee6206dceef5ccf79b514081b34436d26ac1fa367ca6f
 // manyforge_deployment/resources/closed_schema/value/manyforge.value_schema.runtime.pose_source.v2.yaml
-//   schema_revision: sha256:a7e77850ee255f3bfc989e5105e1c37ca7c767fa63768160e75e81bb8e6e7173
+//   schema_revision: sha256:0960c103a5bb7cf956cde720270b5aee95092ccd682b1fa2663589d3f000e51f
 //
 // A runtime unit's `configuration` in the full cell graph (OD-470 (bb)), typed
 // from the value schema its runtime profile selects. Producer: the Manager's
@@ -501,16 +501,6 @@ table RuntimeConfigRos2ControlExecutionV1PoseSourcesItemJointState {
   topic:string (required);
 }
 
-/// ros2_control_execution_runtime_configuration.pose_sources[].simulation_entities[].relative_references[].
-table RuntimeConfigRos2ControlExecutionV1PoseSourcesItemSimulationEntitiesItemRelativeReferencesItem {
-  command_target_id:string (required);
-  controllable_component_id:string (required);
-  entity:string (required);
-  gripper_link:string (required);
-  link:string (required);
-  source_header_frame_id:string (required);
-}
-
 /// ros2_control_execution_runtime_configuration.pose_sources[].simulation_entities[].
 table RuntimeConfigRos2ControlExecutionV1PoseSourcesItemSimulationEntitiesItem {
   eligible:bool;
@@ -523,8 +513,6 @@ table RuntimeConfigRos2ControlExecutionV1PoseSourcesItemSimulationEntitiesItem {
   local_position_xyz:[double] (required, capacity: 3);
   object_id:string (required);
   policy_id:string (required);
-  /// Validator rules: at least 1 items; keyed by (controllable_component_id, command_target_id), sorted.
-  relative_references:[RuntimeConfigRos2ControlExecutionV1PoseSourcesItemSimulationEntitiesItemRelativeReferencesItem] (omittable, capacity: 128);
   source_coordinate_frame_id:string (required);
   source_header_frame_id:string (required);
   target_frame_id:string (required);
@@ -665,29 +653,9 @@ table RuntimeConfigPoseSourceV2RobotOverlay {
   tcp_entity:RuntimeConfigPoseSourceV2RobotOverlayTcpEntity (omittable);
 }
 
-/// pose_source_component_configuration.simulation.relative_reference.
-table RuntimeConfigPoseSourceV2SimulationRelativeReference {
-  entity:string (required);
-  link:string (required);
-  source_header_frame_id:string (required);
-}
-
-/// pose_source_component_configuration.simulation.relative_references[].
-table RuntimeConfigPoseSourceV2SimulationRelativeReferencesItem {
-  command_target_id:string (required);
-  controllable_component_id:string (required);
-  entity:string (required);
-  gripper_link:string (omittable);
-  link:string (required);
-  source_header_frame_id:string (required);
-}
-
 /// pose_source_component_configuration.simulation.
 table RuntimeConfigPoseSourceV2Simulation {
   poll_period_ms:ulong;
-  relative_reference:RuntimeConfigPoseSourceV2SimulationRelativeReference (omittable);
-  /// Validator rules: at least 1 items; keyed by (controllable_component_id, command_target_id), sorted.
-  relative_references:[RuntimeConfigPoseSourceV2SimulationRelativeReferencesItem] (omittable, capacity: 128);
   source_coordinate_frame_id:string (required);
   target_frame_id:string (required);
 }

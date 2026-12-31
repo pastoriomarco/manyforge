@@ -2796,29 +2796,17 @@ class SceneAction final : public AheadAction {
     operation.touch_body_roles = {roles, resolved.touch_body_roles.size()};
     if (!resolved.own)
       operation.carrier_component_id = resolved.carrier_component_id;
-    // on_grasp_lost only when it differs from the defaults (R24, kept): the
-    // authored members over {raise_alarm, stop_motion, detach: true,
-    // set_key: null}.
     link::GraspLostResponseIn lost;
     if (attach.on_grasp_lost.has_value()) {
       const params::SceneAttachCarriedObjectOnGraspLost &authored = *attach.on_grasp_lost;
       lost.raise_alarm = authored.raise_alarm.value_or(true);
       lost.stop_motion = authored.stop_motion.value_or(true);
-      lost.detach = authored.detach.value_or(true);
       if (authored.set_key.has_value() && authored.set_key->value.has_value())
         lost.set_key = std::string_view(*authored.set_key->value);
-      if (!lost.raise_alarm || !lost.stop_motion || !lost.detach || lost.set_key.has_value())
+      if (authored.detach_on_overclose.value_or(false)) lost.detach_on_overclose = true;
+      if (!lost.raise_alarm || !lost.stop_motion || lost.set_key.has_value() ||
+          lost.detach_on_overclose.has_value())
         operation.on_grasp_lost = &lost;
-    }
-    // BEHAVIOUR ROW 1: 0.4.1 sent `grasp_lost_bound` when either member was
-    // set, the other one null; the schema's GraspLostBound has no null
-    // member. Both carry catalog defaults (0.03 m, 0.26 rad), so one without
-    // the other cannot arrive; the bound is sent when both are set.
-    link::GraspLostBoundIn bound;
-    if (attach.grasp_lost_translation_m.has_value() && attach.grasp_lost_rotation_rad.has_value()) {
-      bound.translation_m = *attach.grasp_lost_translation_m;
-      bound.rotation_rad = *attach.grasp_lost_rotation_rad;
-      operation.grasp_lost_bound = &bound;
     }
     return SendCommit(context, projection, {link::SceneOperation::attach_carried_object, &operation},
                       "scene.carried_attachment");

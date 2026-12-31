@@ -656,34 +656,6 @@ TEST(SceneRuntimeStateOwnerSessions, ProviderOriginsFollowTheNewestConfiguration
   EXPECT_TRUE(owner.ReadSceneRuntime().joint_states.empty());
 }
 
-TEST(SceneRuntimeStateOwnerSessions, SceneRuntimeReadsAreNumberedWithMeasuredReplays) {
-  SceneRuntimeStateOwner owner([] { return 10; }, [] { return "token"; });
-  owner.ConfigurePoseSources(1U, SessionConfiguration());
-  const auto identity = RuntimeIdentity(1U);
-  static_cast<void>(
-      owner.EstablishOrAdoptFinalizedOpenRuntime(identity, 1U, "bootstrap"));
-  static_cast<void>(owner.OpenPoseObserver(OpenRequest(identity)));
-  auto record = *owner.ObserveSessionPose(ObserveRequest(identity, 1U)).replay;
-  const auto first = owner.ReadSceneRuntime();
-  EXPECT_TRUE(first.measured_replays.empty());
-  ASSERT_TRUE(first.snapshot.runtime_identity.has_value());
-  record.application = SceneRuntimePoseApplicationResult{
-      SceneRuntimePoseApplicationStatus::kNotRequested, std::nullopt,
-      std::nullopt, std::nullopt,
-      SceneRuntimePoseMeasurement{
-          std::nullopt, std::string("cell frame"), std::nullopt,
-          core::ComponentSceneFrameRefDTO{core::ControllableComponentId("robot"),
-                                          core::ModelInstanceId("model"),
-                                          core::FrameRoleId("frame")},
-          {}, std::nullopt, std::nullopt}};
-  ASSERT_TRUE(owner.StorePoseReplayIfCurrent(record));
-  const auto second = owner.ReadSceneRuntime();
-  EXPECT_GT(second.read_sequence, first.read_sequence);
-  ASSERT_EQ(second.measured_replays.size(), 1U);
-  EXPECT_EQ(second.measured_replays.begin()->second.observation,
-            record.observation);
-}
-
 // OD-497 (20) M5: a read's change mark says when a new read would differ:
 // after any mutating call, or once a fresh source's expiry passed.
 TEST(SceneRuntimeStateOwnerSessions, ChangeMarkFollowsMutationsAndExpiry) {

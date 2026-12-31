@@ -4092,7 +4092,7 @@ ExecutionCommandSurface::WriteEventStreamState(flatbuffers::FlatBufferBuilder &f
     for (const auto &row : io->LostGrips())
       lost.push_back(link::CreateLostGripDirect(
           fbb, row.bundle.c_str(), row.component.c_str(), row.target.c_str(),
-          row.command, row.opening, row.minimum, row.maximum));
+          row.command, row.opening, row.minimum, row.maximum, row.overclosed));
   const auto departures = lost.empty() ? flatbuffers::Offset<
       flatbuffers::Vector<flatbuffers::Offset<link::LostGrip>>>{} : fbb.CreateVector(lost);
   link::ExecutionEventStateBuilder state(fbb);

@@ -1671,8 +1671,6 @@ SCENE_OUTCOME_UNKNOWN: Final = "scene_outcome_unknown"
 SCENE_OWNER_UNAVAILABLE: Final = "scene_owner_unavailable"
 SCENE_POLICY_PROJECTION_AMBIGUOUS: Final = "scene_policy_projection_ambiguous"
 SCENE_POLICY_PROJECTION_INVALID: Final = "scene_policy_projection_invalid"
-SCENE_POSE_SOURCE_RELATIVE_REFERENCE_GRIPPER_LINK_INVALID: Final = "scene_pose_source_relative_reference_gripper_link_invalid"
-SCENE_POSE_SOURCE_RELATIVE_REFERENCES_CONFLICT: Final = "scene_pose_source_relative_references_conflict"
 SCENE_POSE_UNAVAILABLE: Final = "scene_pose_unavailable"
 SCENE_PROGRAM_REQUEST_FAILED: Final = "scene_program_request_failed"
 SCENE_PROJECTION_CALL_FAILED: Final = "scene_projection_call_failed"
@@ -1705,12 +1703,6 @@ SCENE_RUNTIME_POSE_PAYLOAD_INVALID: Final = "scene_runtime_pose_payload_invalid"
 SCENE_RUNTIME_POSE_POLICY_UNSUPPORTED: Final = "scene_runtime_pose_policy_unsupported"
 SCENE_RUNTIME_POSE_PROJECTION_CHANGED: Final = "scene_runtime_pose_projection_changed"
 SCENE_RUNTIME_POSE_PROVIDER_INVALID: Final = "scene_runtime_pose_provider_invalid"
-SCENE_RUNTIME_POSE_REFERENCE_LINK_UNKNOWN: Final = "scene_runtime_pose_reference_link_unknown"
-SCENE_RUNTIME_POSE_REFERENCE_MISSING: Final = "scene_runtime_pose_reference_missing"
-SCENE_RUNTIME_POSE_REFERENCE_NOT_COHERENT: Final = "scene_runtime_pose_reference_not_coherent"
-SCENE_RUNTIME_POSE_REFERENCE_NOT_FIXED: Final = "scene_runtime_pose_reference_not_fixed"
-SCENE_RUNTIME_POSE_REFERENCE_UNAVAILABLE: Final = "scene_runtime_pose_reference_unavailable"
-SCENE_RUNTIME_POSE_REFERENCE_UNRESOLVED: Final = "scene_runtime_pose_reference_unresolved"
 SCENE_RUNTIME_POSE_SCENE_UNAVAILABLE: Final = "scene_runtime_pose_scene_unavailable"
 SCENE_RUNTIME_POSE_SOURCE_NOT_CONFIGURED: Final = "scene_runtime_pose_source_not_configured"
 SCENE_RUNTIME_POSE_WRITER_CONFLICT: Final = "scene_runtime_pose_writer_conflict"
@@ -2308,7 +2300,7 @@ ERROR_TEXT: Final[Mapping[str, tuple[str, str]]] = MappingProxyType({
     "carried_object_attachment_missing": ("Carried object attachment missing", "An internal check failed: a carried object has no attachment record. Collect the logs and report it."),
     "carried_object_carrier_frame_missing": ("Carried object carrier frame missing", "An internal check failed: the frame of the component carrying an object is not known. Collect the logs and report it."),
     "carried_object_carrier_missing": ("Carried object carrier missing", "An internal check failed: the component carrying an object is not known. Collect the logs and report it."),
-    "carried_object_lost": ("Carried object lost", "The carried object moved away from its grasp, so its motion was stopped. Check the part and the gripper before you continue."),
+    "carried_object_lost": ("Carried object lost", "The gripper opening left the held range. Check the part and the gripper before you continue."),
     "carried_object_lost_signal_unavailable": ("Carried-object-lost signal not delivered", "The signal reporting a lost carried object could not be sent to the execution host. Check the gripper, the Scene and the component status before continuing."),
     "carried_object_physical_parent_ambiguous": ("Multiple rigid bodies could carry the object", "The carrier frame has no unique rigid parent. Check the TCP mounting frame and the tool collision bodies."),
     "carried_object_physical_parent_missing": ("Carried object parent missing", "An internal check failed: the physical parent of a carried object is not known. Collect the logs and report it."),
@@ -3250,12 +3242,17 @@ ERROR_TEXT: Final[Mapping[str, tuple[str, str]]] = MappingProxyType({
     "gripper_goal_rejected": ("Gripper rejected the goal", "The gripper controller rejected the gripper goal, so the gripper command was aborted."),
     "gripper_invalid_command": ("Gripper command invalid", "The gripper command is not valid for this gripper, so it was refused."),
     "gripper_journal_owner_missing": ("Gripper journal owner unavailable", "An internal check failed: the gripper's journal owner is unavailable, so the late-cancel journal hook was not installed. Collect the logs and report it."),
+    "gripper_left_held_range": ("Gripper left the held range", "The gripper position left the part held range while the part was carried. Check the part before you detach it."),
     "gripper_lifecycle_authority_changed": ("Gripper state changed during command", "The gripper component was disabled or changed state while the command was running, so the command failed. Check the gripper component's status, then try again."),
     "gripper_lifecycle_unscheduled": ("Gripper step not scheduled", "A gripper state change could not be scheduled, so the gripper command failed. Collect the logs and report it."),
     "gripper_motion_control_unsupported": ("No motion control on gripper", "Motion control is not available on a gripper participant, so the request was refused. Use a gripper command instead."),
+    "gripper_no_contact": ("Grip not confirmed in the held range", "The gripper position is inside the part held range, but the controller did not confirm the grip. Check the part, and check that the controller reports a stall."),
     "gripper_not_configured": ("No gripper configured", "This target has no gripper, so the gripper command was refused. Configure a gripper for it or remove the gripper step."),
     "gripper_observer_activation_failed": ("Gripper connection not started", "The gripper's ROS connection could not be started while the robot connection was rebuilt, so the component is not ready. Recover the component; if it persists, collect the logs and report it."),
+    "gripper_opening_above_range": ("Gripper stopped above the held range", "The gripper stopped at a position above the part held range, so the grip was not accepted. Check the part and the range."),
+    "gripper_opening_below_range": ("Gripper stopped below the held range", "The gripper stopped at a position below the part held range, so the grip was not accepted. Check the part and the range."),
     "gripper_output_mode_invalid": ("Gripper output mode invalid", "No output is only supported for a strict pneumatic gripper target, so the command was refused. Choose a valid output mode for this gripper."),
+    "gripper_overclosed_detached_estimate": ("Part detached after the fingers closed", "The fingers closed past the part held range. The part was detached in the Scene at its last carried pose, which is an estimate. Check where the part is."),
     "gripper_owner_lost_outcome_unknown": ("Gripper outcome unknown", "The gripper's owner was lost and the result of the command is unknown. Check the gripper and the robot by hand before continuing."),
     "gripper_part_not_held": ("Gripper opening outside command requirements", "The gripper did not reach the requested position or confirm contact in the required opening range."),
     "gripper_preset_invalid": ("Gripper configuration invalid", "The configuration of the gripper target could not be used, for example its Deployment differs or its limits, units or durations are invalid. Check the gripper in the Deployment and Apply again."),
@@ -3285,6 +3282,7 @@ ERROR_TEXT: Final[Mapping[str, tuple[str, str]]] = MappingProxyType({
     "gripper_stop_stage_invalid": ("Gripper Stop stage invalid", "An internal check failed: the gripper Stop stage is invalid. Collect the logs and report it."),
     "gripper_stop_target_unavailable": ("Gripper status unavailable during Stop", "The gripper status could not be read, so the gripper Stop did not act. Check the gripper before any further motion."),
     "gripper_stop_unconfirmed": ("Gripper Stop not confirmed", "The gripper did not report idle after the Stop. Check the gripper before any further motion."),
+    "gripper_stopped_short": ("Gripper reported a stall", "The controller reported a stall, and this command has no part held range. Check for an obstruction or a part between the fingers."),
     "gripper_transport_kind_invalid": ("Gripper connection type unsupported", "The gripper's connection type is not supported, so the gripper is not ready. Check the gripper component settings."),
     "gripper_wait_source_unavailable": ("Gripper state source unavailable", "The gripper state could not be read for a wait step, so the step failed. Check that the gripper is connected and reporting."),
     "gripper_wait_stale": ("Gripper wait target replaced", "The gripper command or its state source was replaced while the Program waited for it, so the wait step failed."),
@@ -6478,8 +6476,6 @@ ERROR_TEXT: Final[Mapping[str, tuple[str, str]]] = MappingProxyType({
     "scene_policy_projection_invalid": ("Collision policy changed by component", "An internal check failed: a planning or collision component returned an altered collision policy. Collect the logs and report it."),
     "scene_pose_absent": ("Scene answered without a pose", "An internal check failed: the Scene answered the Program's pose request without exactly one pose, so the node failed. Collect the logs and report it."),
     "scene_pose_malformed": ("Scene answered with an invalid pose", "An internal check failed: the Scene answered the Program's pose request with a pose that is not finite or has no valid orientation, so the node failed. Collect the logs and report it."),
-    "scene_pose_source_relative_reference_gripper_link_invalid": ("Relative reference gripper not found", "The simulation pose source's single relative reference cannot find the robot's gripper link. Set per-robot relative references in the simulation settings and Apply again."),
-    "scene_pose_source_relative_references_conflict": ("Relative references set twice", "The simulation pose source sets both per-robot relative references and the older single relative reference. Keep only the per-robot references and Apply again."),
     "scene_pose_unavailable": ("Scene object pose unavailable", "The pose of a Scene object is not available. Check the Scene and try again."),
     "scene_preparation_admission": ("Scene preparation not admitted", "The authoring admission is not ready for scene preparation. Wait until the cell is idle and try again."),
     "scene_preparation_failed": ("Scene preparation failed", "The Scene could not be prepared. The details give the cause."),
@@ -6554,12 +6550,6 @@ ERROR_TEXT: Final[Mapping[str, tuple[str, str]]] = MappingProxyType({
     "scene_runtime_pose_policy_unsupported": ("Pose update policy not supported", "An internal check failed: a pose observation uses an update policy that is not supported. Collect the logs and report it."),
     "scene_runtime_pose_projection_changed": ("Scene changed during pose update", "The Scene or configuration changed while the pose was being applied. The pose was not applied."),
     "scene_runtime_pose_provider_invalid": ("Pose provider binding invalid", "The pose source's provider binding for this cell is invalid. Check the pose source settings in the Deployment."),
-    "scene_runtime_pose_reference_link_unknown": ("Pose reference link not in model", "The reference link or carrier frame of the pose source is not a link of the robot model. Check the pose source reference settings."),
-    "scene_runtime_pose_reference_missing": ("Gripper reference pose missing", "A pose for an object held by the gripper needs the gripper's reference pose, which the pose source did not report. Check that the pose source sees the gripper."),
-    "scene_runtime_pose_reference_not_coherent": ("Pose reference not from one instant", "The pose source read the object and the holding body at different instants, so the pose was not used."),
-    "scene_runtime_pose_reference_not_fixed": ("Pose reference link not fixed to carrier", "The robot model has no fixed joint path between the pose reference link and the carrier frame, so the pose cannot be placed. Check the pose source reference settings."),
-    "scene_runtime_pose_reference_unavailable": ("Pose reference not available", "The pose source has no pose of the object relative to its holding reference, so the pose was not used. Check that the pose source sees the object and its holder."),
-    "scene_runtime_pose_reference_unresolved": ("Pose reference not resolved", "The pose reference of the attached object could not be resolved against the robot model. Check the pose source reference and the attachment."),
     "scene_runtime_pose_scene_unavailable": ("Scene object for pose unavailable", "The object or its attachment needed for this pose could not be found in the current Scene. Check the Scene object and its attachment."),
     "scene_runtime_pose_source_not_configured": ("Pose source not in the Deployment", "The pose source or one of its bindings is not part of the active Deployment. Add it to the Deployment and apply, or fix the pose source configuration."),
     "scene_runtime_pose_writer_conflict": ("Object already updated by another source", "Another pose source already updates this object in the Scene. Configure only one pose source per object."),
@@ -7153,7 +7143,7 @@ REASONS: Final[Mapping[str, frozenset[str]]] = MappingProxyType({
     "bb_source_not_ready": frozenset({"program_bb_cycle_not_observed", "program_bb_cycle_status_closed", "program_bb_named_apply_pending"}),
     "blackboard_write_failed": frozenset({"group_state_invalid", "interrupt_state_invalid", "key_computed", "key_not_persistent", "key_not_writable", "key_undeclared", "not_node_outcome", "reset_key_missing", "value_refused", "write_incomplete"}),
     "cache_miss": frozenset({"subordinate_terminal_error"}),
-    "carried_object_lost": frozenset({"carried_object_lost", "gripper_left_held_range"}),
+    "carried_object_lost": frozenset({"carried_object_lost", "gripper_left_held_range", "gripper_overclosed_detached_estimate"}),
     "cartesian_incomplete": frozenset({"cartesian_ik_failure", "cartesian_path_incomplete", "cartesian_path_parameter_invalid", "cartesian_path_tolerance_exceeded", "cartesian_resource_budget_exceeded", "cartesian_tracking_stalled", "cartesian_trajectory_interpolant_invalid", "cartesian_trajectory_interpolant_joint_mapping_invalid", "cartesian_waypoint_correspondence_invalid", "subordinate_terminal_error"}),
     "cell_latched": frozenset({"cell_latched"}),
     "collision_detected": frozenset({"subordinate_terminal_error"}),

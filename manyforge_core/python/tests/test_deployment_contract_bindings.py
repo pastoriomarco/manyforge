@@ -1844,7 +1844,7 @@ target: 0.5
         ),
         (
             "manyforge.value_schema.runtime.pose_source.v2",
-            "sha256:a7e77850ee255f3bfc989e5105e1c37ca7c767fa63768160e75e81bb8e6e7173",
+            "sha256:0960c103a5bb7cf956cde720270b5aee95092ccd682b1fa2663589d3f000e51f",
         ),
     }
     assert (

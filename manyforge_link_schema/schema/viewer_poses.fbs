@@ -108,12 +108,6 @@ enum ScenePoseQuality : ubyte { good, unknown }
 /// (scene_runtime section). Consumer: execution_observation_stream.py:756-764
 /// (compared whole), the browser's parseSceneRuntimePoseSource
 /// (frontend/src/api/parsers/scene.ts:1494-1588).
-/// The Manager adds the pose-measurement members (`holder`,
-/// `measured_against`, `frame`, `current_offset`, `source_header_frame_id`,
-/// `baseline_offset`, `drift`; manager_daemon.cpp:1970-2010, :6087-6121) only
-/// to a row with a pose application; the projector refuses every
-/// `viewer.measured_robot` row (scene_runtime_pose_projector.cpp:651-660,
-/// policy not in its set), so no row of this stream carries them.
 table ViewerPoseSourceRow {
   /// Held for replay while the scene runtime opens (:157).
   buffered:bool;

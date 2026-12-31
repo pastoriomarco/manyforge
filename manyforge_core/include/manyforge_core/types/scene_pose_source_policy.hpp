@@ -37,7 +37,7 @@ using ScenePoseSourceKeyDTO =
 /// providing `pose_source` component, how that component finds the object,
 /// and the Deployment-owned application timing. One row per object.
 /// `apply_policy` is one of observe_only, before_planning, between_nodes,
-/// continuous, continuous_unattached or continuous_relative_to_attached.
+/// continuous or continuous_unattached.
 /// A pose change within the deadband counts as unchanged; 0 means exact.
 struct ScenePoseSourcePolicyDTO final {
   std::string source_id;

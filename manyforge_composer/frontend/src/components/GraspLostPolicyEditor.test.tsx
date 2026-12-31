@@ -12,7 +12,7 @@ import {
   type ProgramReferenceSource,
 } from './property/ProgramSchemaValueEditor';
 
-const DEFAULT_POLICY = { raise_alarm: true, stop_motion: true, set_key: null, detach: true };
+const DEFAULT_POLICY = { raise_alarm: true, stop_motion: true, set_key: null };
 const onGraspLost: CatalogParameter = {
   id: 'on_grasp_lost',
   required: false,
@@ -31,7 +31,7 @@ const onGraspLost: CatalogParameter = {
           { type: 'null' },
         ],
       },
-      detach: { type: 'boolean' },
+      detach_on_overclose: { type: 'boolean' },
     },
   },
 };
@@ -146,7 +146,7 @@ describe('Composer attach-node grasp-lost policy', () => {
       expect(mounted.control('Stop motion on grasp loss').checked).toBe(true);
       expect(mounted.control('Stop motion on grasp loss').disabled).toBe(true);
       expect(mounted.control('Set key on grasp loss').checked).toBe(false);
-      expect(mounted.control('Detach object on grasp loss').checked).toBe(true);
+      expect(mounted.control('Detach if fingers close past the held range').checked).toBe(false);
       expect(mounted.onMutate).not.toHaveBeenCalled();
     } finally {
       await mounted.unmount();
@@ -156,14 +156,14 @@ describe('Composer attach-node grasp-lost policy', () => {
   it('shows defaults for omitted children in a partial policy without rewriting it', async () => {
     const node: ProgramTreeNode = {
       ...attachNode,
-      parameters: { on_grasp_lost: { detach: false } },
+      parameters: { on_grasp_lost: { detach_on_overclose: true } },
     };
     const mounted = await mount(node);
     try {
       expect(mounted.control('Raise alarm on grasp loss').checked).toBe(true);
       expect(mounted.control('Stop motion on grasp loss').checked).toBe(true);
       expect(mounted.control('Set key on grasp loss').checked).toBe(false);
-      expect(mounted.control('Detach object on grasp loss').checked).toBe(false);
+      expect(mounted.control('Detach if fingers close past the held range').checked).toBe(true);
       expect(mounted.onMutate).not.toHaveBeenCalled();
     } finally {
       await mounted.unmount();
@@ -177,12 +177,12 @@ describe('Composer attach-node grasp-lost policy', () => {
       await act(() => checkbox('Raise alarm on grasp loss').onChange?.({ target: { checked: false } }));
       await act(() => checkbox('Stop motion on grasp loss').onChange?.({ target: { checked: false } }));
       expect(mutationParameters(mounted)?.on_grasp_lost).toEqual({
-        raise_alarm: false, stop_motion: false, set_key: null, detach: true,
+        raise_alarm: false, stop_motion: false, set_key: null,
       });
 
       await act(() => checkbox('Raise alarm on grasp loss').onChange?.({ target: { checked: true } }));
       expect(mutationParameters(mounted)?.on_grasp_lost).toEqual({
-        raise_alarm: true, stop_motion: true, set_key: null, detach: true,
+        raise_alarm: true, stop_motion: true, set_key: null,
       });
       expect(checkbox('Stop motion on grasp loss').checked).toBe(true);
       expect(checkbox('Stop motion on grasp loss').disabled).toBe(true);
@@ -202,12 +202,26 @@ describe('Composer attach-node grasp-lost policy', () => {
       const picker = mounted.control('Choose blackboard key for on grasp lost.set key');
       await act(() => picker.onChange?.({ target: { value: 'loss_flag' } }));
       expect(mutationParameters(mounted)?.on_grasp_lost).toEqual({
-        raise_alarm: true, stop_motion: true, set_key: 'loss_flag', detach: true,
+        raise_alarm: true, stop_motion: true, set_key: 'loss_flag',
       });
       await act(() => checkbox('Set key on grasp loss').onChange?.({ target: { checked: false } }));
       expect(mutationParameters(mounted)?.on_grasp_lost).toEqual({
-        raise_alarm: true, stop_motion: true, set_key: null, detach: true,
+        raise_alarm: true, stop_motion: true, set_key: null,
       });
+    } finally {
+      await mounted.unmount();
+    }
+  });
+
+  it('opts into estimated detachment and omits the disabled flag', async () => {
+    const mounted = await mount(attachNode);
+    const label = 'Detach if fingers close past the held range';
+    try {
+      expect(mounted.control(label).checked).toBe(false);
+      await act(() => mounted.control(label).onChange?.({ target: { checked: true } }));
+      expect(mutationParameters(mounted)?.on_grasp_lost).toEqual({ ...DEFAULT_POLICY, detach_on_overclose: true });
+      await act(() => mounted.control(label).onChange?.({ target: { checked: false } }));
+      expect(mutationParameters(mounted)?.on_grasp_lost).toEqual(DEFAULT_POLICY);
     } finally {
       await mounted.unmount();
     }
@@ -220,7 +234,7 @@ describe('Composer attach-node grasp-lost policy', () => {
     };
     const mounted = await mount(node);
     try {
-      await act(() => mounted.control('Detach object on grasp loss').onChange?.({ target: { checked: false } }));
+      await act(() => mounted.control('Detach if fingers close past the held range').onChange?.({ target: { checked: true } }));
       expect(mounted.onMutate).not.toHaveBeenCalled();
       expect(mounted.all((props) => props.role === 'alert').length).toBeGreaterThan(0);
       const keyPicker = mounted.control('Choose blackboard key for on grasp lost.set key');
@@ -231,7 +245,7 @@ describe('Composer attach-node grasp-lost policy', () => {
 
       await act(() => mounted.control('Set key on grasp loss').onChange?.({ target: { checked: false } }));
       expect(mutationParameters(mounted)?.on_grasp_lost).toEqual({
-        raise_alarm: true, stop_motion: true, set_key: null, detach: true,
+        raise_alarm: true, stop_motion: true, set_key: null,
       });
     } finally {
       await mounted.unmount();
@@ -241,7 +255,7 @@ describe('Composer attach-node grasp-lost policy', () => {
   it('writes a key created from the picker into set_key only, keeping the other settings', async () => {
     const node: ProgramTreeNode = {
       ...attachNode,
-      parameters: { on_grasp_lost: { ...DEFAULT_POLICY, detach: false } },
+      parameters: { on_grasp_lost: { ...DEFAULT_POLICY, detach_on_overclose: true } },
     };
     const mounted = await mount(node);
     try {
@@ -256,7 +270,7 @@ describe('Composer attach-node grasp-lost policy', () => {
       expect(source).toMatchObject({ nodeId: 'attach_part', parameterId: 'on_grasp_lost' });
       // Regression: the created key used to replace the whole on_grasp_lost value.
       expect(createdReferenceValue(source, node.parameters.on_grasp_lost, 'part_dropped')).toEqual({
-        raise_alarm: true, stop_motion: true, set_key: 'part_dropped', detach: false,
+        raise_alarm: true, stop_motion: true, set_key: 'part_dropped', detach_on_overclose: true,
       });
       expect(createdReferenceValue(source, undefined, 'part_dropped')).toEqual({
         ...DEFAULT_POLICY, set_key: 'part_dropped',

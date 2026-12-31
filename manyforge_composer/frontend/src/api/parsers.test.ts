@@ -3320,7 +3320,7 @@ describe('headless projection parsers', () => {
     const lostRuntime = structuredClone(runtimeWire);
     const lostState = ((lostRuntime.sections as Record<string, Record<string, unknown>>)
       .scene_runtime.payload as Record<string, unknown>).state as Record<string, unknown>;
-    // SceneRuntimeStateValue from the projector's pose and finger loss tests.
+    // Cover both retained attachment and estimated detach on over-close.
     const loss = {
       'carried_object_attachment_id': 'attachment.1',
       'code': 'scene.carried_object_lost',
@@ -3329,23 +3329,22 @@ describe('headless projection parsers', () => {
       'error': {
         'code': 'carried_object_lost',
         'details': {
-          'bound_rotation_rad': 0.26,
-          'bound_translation_m': 0.03,
+          'actual_position': 0.08,
+          'max_position': 0.17,
           'carried_object_attachment_id': 'attachment.1',
           'command_target_id': 'arm',
           'controllable_component_id': 'robot',
           'detach': true,
-          'rotation_rad': 0,
+          'min_position': 0.11,
           'scene_resource_id': 'box',
           'stop_motion': true,
-          'translation_m': 0.10000000000000003
         },
         'producer': 'component_manager',
-        'reason': 'carried_object_lost'
+        'reason': 'gripper_overclosed_detached_estimate'
       },
       'event_id': '40000000000000010000000000000002',
       'on_grasp_lost': {
-        'detach': true,
+        'detach_on_overclose': true,
         'raise_alarm': true,
         'set_key': null,
         'stop_motion': true
@@ -3376,7 +3375,7 @@ describe('headless projection parsers', () => {
       },
       'event_id': '40000000000000010000000000000001',
       'on_grasp_lost': {
-        'detach': false,
+        'detach_on_overclose': false,
         'raise_alarm': true,
         'set_key': null,
         'stop_motion': true
@@ -3545,307 +3544,6 @@ describe('headless projection parsers', () => {
     expect(parsed[0]?.payload.kind).toBe('joint_state');
     expect(parsed[1]?.payload.kind).toBe('simulation_entity_pose');
     expect(parsed[2]?.payload_quality).toBe('unknown');
-  });
-
-  it('parses the versioned gripper-referenced simulation pose payload', () => {
-    const reference = {
-      controllable_component_id: 'robot-1',
-      command_target_id: 'gripper-target',
-      gripper_link: 'tcp',
-      coherent: true,
-      entity: '/World/gripper',
-      link: 'robotiq_base_link',
-      source_header_frame_id: 'robotiq_base_link',
-      pose_in_reference: { orientation_xyzw: [0, 0, 0, 1], position_m: [0.02, 0, 0.25] },
-    };
-    const payload = {
-      api_version: 'manyforge.ros_pose_observation.v2',
-      kind: 'simulation_entity_pose_with_references.v1',
-      pose: {
-        frame_id: 'universe',
-        frame_kind: 'cell_frame',
-        orientation_xyzw: [0, 0, 0, 1],
-        position_m: [0.4, -0.2, 0.1],
-        source_stamp_ns: null,
-      },
-      references: [reference],
-      source: { entity: '/mac_n_cheese_centered' },
-    };
-    const fixture = sceneRuntimeFixture();
-    (fixture.state as Record<string, unknown>).pose_sources = [
-      poseSourceFixture(payload, { eligible: true, object_id: 'isaac_cheese_box' }),
-      poseSourceFixture(
-        {
-          ...payload,
-          references: [{ ...reference, coherent: false, pose_in_reference: null }],
-        },
-        { eligible: true, object_id: 'isaac_other_box', source_sequence: 8 },
-      ),
-    ];
-    const parsed = parseSceneRuntimeProjection(fixture).state.pose_sources;
-    expect(parsed[0]?.payload).toMatchObject({
-      kind: 'simulation_entity_pose_with_references.v1',
-      references: [{
-        controllable_component_id: 'robot-1',
-        command_target_id: 'gripper-target',
-        gripper_link: 'tcp',
-        entity: '/World/gripper',
-        link: 'robotiq_base_link',
-        source_header_frame_id: 'robotiq_base_link',
-        coherent: true,
-        pose_in_reference: { position_m: [0.02, 0, 0.25] },
-      }],
-    });
-    expect(parsed[1]?.payload).toMatchObject({ references: [{ coherent: false, pose_in_reference: null }] });
-
-    const multipleReferences = sceneRuntimeFixture();
-    (multipleReferences.state as Record<string, unknown>).pose_sources = [poseSourceFixture({
-      ...payload,
-      references: [reference, {
-        ...reference,
-        command_target_id: 'second-gripper',
-        gripper_link: 'parallel_jaw',
-      }],
-    })];
-    expect(parseSceneRuntimeProjection(multipleReferences).state.pose_sources[0]?.payload)
-      .toMatchObject({ references: [{ command_target_id: 'gripper-target' }, { command_target_id: 'second-gripper' }] });
-
-    const duplicateTarget = sceneRuntimeFixture();
-    (duplicateTarget.state as Record<string, unknown>).pose_sources = [poseSourceFixture({
-      ...payload,
-      references: [reference, { ...reference, gripper_link: 'parallel_jaw' }],
-    })];
-    expect(() => parseSceneRuntimeProjection(duplicateTarget)).toThrow(
-      /unique controllable_component_id and command_target_id pairs/,
-    );
-
-    const extra = sceneRuntimeFixture();
-    (extra.state as Record<string, unknown>).pose_sources = [
-      poseSourceFixture({ ...payload, kind: 'simulation_entity_pose' }),
-    ];
-    expect(() => parseSceneRuntimeProjection(extra)).toThrow();
-  });
-
-  it('parses complete attached-reference measurements and optional grasp baseline', () => {
-    const payload = {
-      api_version: 'manyforge.ros_pose_observation.v2',
-      kind: 'simulation_entity_pose_with_references.v1',
-      pose: {
-        frame_id: 'universe',
-        frame_kind: 'cell_frame',
-        orientation_xyzw: [0, 0, 0, 1],
-        position_m: [0.4, -0.2, 0.1],
-        source_stamp_ns: null,
-      },
-      references: [{
-        controllable_component_id: 'arm',
-        command_target_id: 'gripper',
-        gripper_link: 'tcp',
-        entity: '/World/gripper',
-        link: 'robotiq_base_link',
-        source_header_frame_id: 'robotiq_header',
-        coherent: true,
-        pose_in_reference: { orientation_xyzw: [0, 0, 0, 1], position_m: [0.02, 0, 0.25] },
-      }],
-      source: { entity: '/mac_n_cheese_centered' },
-    };
-    const holder = {
-      controllable_component_id: 'arm', command_target_id: 'gripper', gripper_link: 'tcp',
-    };
-    const measuredAgainst = { entity: '/World/gripper', link: 'robotiq_base_link' };
-    const frame = {
-      kind: 'component',
-      controllable_component_id: 'arm',
-      model_instance_id: 'arm.model',
-      frame_role_id: 'tcp',
-    };
-    const currentOffset = {
-      position_m: { x: 0.02, y: 0, z: 0.25 },
-      orientation_xyzw: [0, 0, 0, 1],
-    };
-    const baselineOffset = {
-      position_m: { x: 0.01, y: 0, z: 0.24 },
-      orientation_xyzw: [0, 0, 0, 1],
-    };
-    const full = {
-      holder,
-      measured_against: measuredAgainst,
-      source_header_frame_id: 'robotiq_header',
-      frame,
-      current_offset: currentOffset,
-      baseline_offset: baselineOffset,
-      drift: { translation_m: 0.0141, rotation_rad: 0.02 },
-    };
-    const currentOnly = { ...full };
-    delete (currentOnly as Partial<typeof full>).baseline_offset;
-    delete (currentOnly as Partial<typeof full>).drift;
-    delete (currentOnly as Partial<typeof full>).source_header_frame_id;
-
-    const fixture = sceneRuntimeFixture();
-    (fixture.state as Record<string, unknown>).pose_sources = [
-      poseSourceFixture(payload, {
-        ...full,
-        eligible: true,
-        object_id: 'isaac_cheese_box',
-        policy_id: 'continuous_relative_to_attached',
-      }),
-      poseSourceFixture(payload, {
-        ...currentOnly,
-        eligible: true,
-        object_id: 'isaac_other_box',
-        policy_id: 'continuous_relative_to_attached',
-        source_sequence: 8,
-      }),
-    ];
-    const parsed = parseSceneRuntimeProjection(fixture).state.pose_sources;
-    expect(parsed[0]).toMatchObject(full);
-    expect(parsed[1]).toMatchObject({ holder, measured_against: measuredAgainst, current_offset: currentOffset });
-    expect(parsed[1]).not.toHaveProperty('baseline_offset');
-    expect(parsed[1]).not.toHaveProperty('drift');
-
-    const partial = sceneRuntimeFixture();
-    (partial.state as Record<string, unknown>).pose_sources = [poseSourceFixture(payload, {
-      holder,
-      eligible: true,
-      object_id: 'isaac_cheese_box',
-    })];
-    expect(() => parseSceneRuntimeProjection(partial)).toThrow(
-      /measured_against must be present with the pose measurement/,
-    );
-
-    const unpairedBaseline = sceneRuntimeFixture();
-    (unpairedBaseline.state as Record<string, unknown>).pose_sources = [poseSourceFixture(payload, {
-      ...currentOnly,
-      baseline_offset: baselineOffset,
-      eligible: true,
-      object_id: 'isaac_cheese_box',
-    })];
-    expect(() => parseSceneRuntimeProjection(unpairedBaseline)).toThrow(
-      /baseline_offset and drift to be present together/,
-    );
-
-    // Night change 9: the live row carries its observer binding id ("scene").
-    const binding = sceneRuntimeFixture();
-    (binding.state as Record<string, unknown>).pose_sources = [poseSourceFixture(payload, {
-      ...full,
-      eligible: true,
-      object_id: 'isaac_cheese_box',
-      policy_id: 'scene',
-    })];
-    expect(parseSceneRuntimeProjection(binding).state.pose_sources[0])
-      .toMatchObject({ ...full, policy_id: 'scene' });
-
-    const unreferenced = sceneRuntimeFixture();
-    (unreferenced.state as Record<string, unknown>).pose_sources = [poseSourceFixture({
-      api_version: payload.api_version,
-      kind: 'simulation_entity_pose',
-      pose: payload.pose,
-      source: payload.source,
-    }, {
-      ...full,
-      eligible: true,
-      object_id: 'isaac_cheese_box',
-      policy_id: 'scene',
-    })];
-    expect(() => parseSceneRuntimeProjection(unreferenced)).toThrow(
-      /gripper-relative pose measurements only on referenced-pose rows/,
-    );
-
-    const wrongReference = sceneRuntimeFixture();
-    (wrongReference.state as Record<string, unknown>).pose_sources = [poseSourceFixture({
-      ...payload,
-      references: [{
-        controllable_component_id: 'arm',
-        command_target_id: 'gripper',
-        gripper_link: 'tcp',
-        entity: '/World/gripper',
-        link: 'robotiq_left_finger',
-        source_header_frame_id: 'robotiq_base_link',
-        coherent: true,
-        pose_in_reference: {
-          orientation_xyzw: [0, 0, 0, 1],
-          position_m: [0.02, 0, 0.25],
-        },
-      }],
-    }, {
-      ...full,
-      eligible: true,
-      object_id: 'isaac_cheese_box',
-      policy_id: 'continuous_relative_to_attached',
-    })];
-    expect(() => parseSceneRuntimeProjection(wrongReference)).toThrow(
-      /gripper-relative pose measurements to match a coherent reference in the same observation/,
-    );
-  });
-
-  it('parses a continuous grasp-loss measurement against the cell frame', () => {
-    const fixture = sceneRuntimeFixture();
-    const payload = {
-      api_version: 'manyforge.ros_pose_observation.v2',
-      kind: 'simulation_entity_pose',
-      pose: {
-        frame_id: 'cell',
-        frame_kind: 'cell_frame',
-        orientation_xyzw: [0, 0, 0, 1],
-        position_m: [0.4, -0.2, 0.1],
-        source_stamp_ns: null,
-      },
-      source: { entity: '/part' },
-    };
-    (fixture.state as Record<string, unknown>).pose_sources = [poseSourceFixture(payload, {
-      eligible: true,
-      object_id: 'part',
-      policy_id: 'continuous',
-      measured_against: 'cell frame',
-      frame: {
-        kind: 'component',
-        controllable_component_id: 'arm',
-        model_instance_id: 'arm.model',
-        frame_role_id: 'tcp',
-      },
-      current_offset: {
-        position_m: { x: 0.02, y: 0, z: 0.25 },
-        orientation_xyzw: [0, 0, 0, 1],
-      },
-      baseline_offset: {
-        position_m: { x: 0.01, y: 0, z: 0.24 },
-        orientation_xyzw: [0, 0, 0, 1],
-      },
-      drift: { translation_m: 0.0141, rotation_rad: 0.02 },
-    })];
-
-    const parsed = parseSceneRuntimeProjection(fixture).state.pose_sources[0];
-    expect(parsed).toMatchObject({
-      measured_against: 'cell frame',
-      current_offset: { position_m: { x: 0.02, y: 0, z: 0.25 } },
-      baseline_offset: { position_m: { x: 0.01, y: 0, z: 0.24 } },
-      drift: { translation_m: 0.0141, rotation_rad: 0.02 },
-    });
-    expect(parsed).not.toHaveProperty('holder');
-    expect(parsed).not.toHaveProperty('source_header_frame_id');
-
-    // Night change 9: the live row carries its observer binding id ("scene").
-    const binding = sceneRuntimeFixture();
-    (binding.state as Record<string, unknown>).pose_sources = [poseSourceFixture(payload, {
-      eligible: true,
-      object_id: 'part',
-      policy_id: 'scene',
-      measured_against: 'cell frame',
-      frame: {
-        kind: 'component',
-        controllable_component_id: 'arm',
-        model_instance_id: 'arm.model',
-        frame_role_id: 'tcp',
-      },
-      current_offset: {
-        position_m: { x: 0.02, y: 0, z: 0.25 },
-        orientation_xyzw: [0, 0, 0, 1],
-      },
-    })];
-    expect(parseSceneRuntimeProjection(binding).state.pose_sources[0]).toMatchObject({
-      policy_id: 'scene',
-      measured_against: 'cell frame',
-    });
   });
 
   it('rejects ambiguous or dishonest ROS observation shapes', () => {

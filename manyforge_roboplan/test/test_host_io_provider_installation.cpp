@@ -43,6 +43,27 @@
 
 namespace manyforge::roboplan_backend::host_detail {
 namespace {
+TEST(HostIoProviderInstallation, ExcessClosureUsesMasterPresetsAndStrictBounds) {
+  using V = content_identity::CanonicalValue;
+  const auto direction = [](double open, double closed) {
+    return GripperClosingDirection(V(V::Object{
+        {"open_state_ref", V("release")}, {"closed_state_ref", V("hold")},
+        {"named_presets", V(V::Array{
+            V(V::Object{{"name", V("hold")}, {"master_position", V(closed)}}),
+            V(V::Object{{"name", V("release")}, {"master_position", V(open)}})})}}));
+  };
+  const auto decreasing = direction(.25, 0.);
+  const auto increasing = direction(0., .25);
+  EXPECT_TRUE(Overclosed(decreasing, .08, .09, .17));
+  EXPECT_FALSE(Overclosed(decreasing, .18, .09, .17));
+  EXPECT_FALSE(Overclosed(decreasing, .09, .09, .17));
+  EXPECT_TRUE(Overclosed(increasing, .18, .09, .17));
+  EXPECT_FALSE(Overclosed(increasing, .08, .09, .17));
+  EXPECT_FALSE(Overclosed(increasing, .17, .09, .17));
+  EXPECT_FALSE(Overclosed(direction(0., 0.), .08, .09, .17));
+  EXPECT_EQ(GripperClosingDirection(V(V::Object{})), ClosingDirection::unknown);
+}
+
 void checked(bool value, const std::string &message) {
   if (!value)
     throw std::logic_error(message);

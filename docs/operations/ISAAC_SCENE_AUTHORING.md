@@ -109,23 +109,11 @@ Pick the apply policy per object (the object's
 - `continuous_unattached` applies fresh observations at the configured
   source rate only while the object is detached. Once attached, the
   planning-scene object stays at the canonical attachment offset while
-  the external observation remains available for ghost/drift diagnostics.
-- `continuous_relative_to_attached` behaves like `continuous_unattached`
-  while the object is detached. While it is attached, the source must also
-  report the object relative to a gripper reference measured at the same
-  source instant (an entry of `simulation.relative_references` on the
-  pose-source component: the reference `entity`, its
-  `source_header_frame_id`, and the model `link` it shows). The Scene owner sets the attachment offset from that relative
-  pose and the fixed model transform from the link to the carrier frame; no
-  commanded or measured robot pose is used. The Isaac observer reads both
-  in the same simulator read; an observation that is not from one
-  instant, or a link that is not joined to the carrier frame by fixed joints
-  only, is refused and does not update the offset.
+  the external observation remains available as a measured ghost.
 
 For industrial cells, keep `observe_only` as the default while
 commissioning a source, then move individual objects to `before_planning`,
-`between_nodes`, `continuous`, `continuous_unattached`, or
-`continuous_relative_to_attached` only when that
+`between_nodes`, `continuous` or `continuous_unattached` only when that
 source is part of the cell authority model and its stale-data behavior is
 understood.
 

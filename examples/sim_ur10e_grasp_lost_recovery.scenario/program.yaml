@@ -213,10 +213,8 @@
                   "component_id": "robotiq_2f_140",
                   "frame_id": "tcp"
                 },
-                "grasp_lost_rotation_rad": 0.26,
-                "grasp_lost_translation_m": 0.03,
                 "on_grasp_lost": {
-                  "detach": true,
+                  "detach_on_overclose": true,
                   "raise_alarm": false,
                   "set_key": null,
                   "stop_motion": true
@@ -613,6 +611,79 @@
                       "signal_name": "carried_object_lost.gripper"
                     }
                   }
+                },
+                {
+                  "children": [
+                    {
+                      "children": [],
+                      "instance_id": "lost_box_is_free",
+                      "node_id": "scene.check_object",
+                      "parameters": {
+                        "scene_resource_id": "isaac_cheese_box",
+                        "succeed_when": [
+                          "free"
+                        ]
+                      }
+                    },
+                    {
+                      "children": [
+                        {
+                          "children": [],
+                          "instance_id": "lost_box_still_attached",
+                          "node_id": "scene.check_object",
+                          "parameters": {
+                            "scene_resource_id": "isaac_cheese_box",
+                            "target": {
+                              "command_target_id": "gripper",
+                              "component_id": "robotiq_2f_140"
+                            },
+                            "succeed_when": [
+                              "carried"
+                            ]
+                          }
+                        },
+                        {
+                          "children": [],
+                          "instance_id": "open_after_loss",
+                          "node_id": "gripper.command_position",
+                          "parameters": {
+                            "command_duration_s": 1.0,
+                            "completion_timeout_s": 15.0,
+                            "max_effort": {
+                              "kind": "angular_newton_meter",
+                              "value_nm": 40.0
+                            },
+                            "position": {
+                              "kind": "angular_rad",
+                              "value_rad": 0.0
+                            },
+                            "target": {
+                              "command_target_id": "gripper",
+                              "component_id": "robotiq_2f_140"
+                            }
+                          }
+                        },
+                        {
+                          "children": [],
+                          "instance_id": "detach_after_loss",
+                          "node_id": "scene.detach_carried_object",
+                          "parameters": {
+                            "scene_resource_id": "isaac_cheese_box",
+                            "target": {
+                              "command_target_id": "gripper",
+                              "component_id": "robotiq_2f_140"
+                            }
+                          }
+                        }
+                      ],
+                      "instance_id": "release_lost_box",
+                      "node_id": "sequence",
+                      "parameters": {}
+                    }
+                  ],
+                  "instance_id": "ensure_lost_box_free",
+                  "node_id": "fallback",
+                  "parameters": {}
                 },
                 {
                   "children": [],

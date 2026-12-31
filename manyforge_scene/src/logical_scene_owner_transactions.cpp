@@ -670,11 +670,6 @@ ResolveSceneCandidate(const SceneTransactionRequestDTO &request,
             }
             throw SceneRequestRejectionError(std::move(refusal));
           }
-          if (operation.grasp_lost_bound &&
-              !operation.grasp_lost_bound->valid()) {
-            throw core::ProblemError("grasp_lost_bound",
-                                     core::ProblemKind::out_of_range);
-          }
           // The defaults are kept as absent: one form per attachment.
           const auto on_grasp_lost =
               operation.on_grasp_lost && !operation.on_grasp_lost->is_default()
@@ -682,10 +677,6 @@ ResolveSceneCandidate(const SceneTransactionRequestDTO &request,
                   : std::nullopt;
           if (on_grasp_lost && !on_grasp_lost->valid()) {
             throw core::ProblemError("on_grasp_lost",
-                                     core::ProblemKind::missing);
-          }
-          if (!operation.grasp_lost_bound && on_grasp_lost) {
-            throw core::ProblemError("grasp_lost_bound",
                                      core::ProblemKind::missing);
           }
           const auto pose_in_carrier = core::multiply_poses(
@@ -702,10 +693,7 @@ ResolveSceneCandidate(const SceneTransactionRequestDTO &request,
                   carrier->model_instance_id, carrier->frame_role_id},
               pose_in_carrier,
               std::move(touch_roles),
-              operation.grasp_lost_bound
-                  ? std::optional(core::CarriedObjectGraspLostCheckDTO{
-                        *operation.grasp_lost_bound, on_grasp_lost})
-                  : std::nullopt};
+              on_grasp_lost};
           attachment.carried_object_attachment_revision =
               core::logical_scene_identity::
                   ComputeCarriedObjectAttachmentRevision(attachment);

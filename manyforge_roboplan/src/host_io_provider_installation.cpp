@@ -347,16 +347,41 @@ core::ErrorDTO failure(const std::exception &error) {
 }
 } // namespace
 
+ClosingDirection GripperClosingDirection(const content_identity::CanonicalValue &descriptor) {
+  // Resolve the master joint sense once from the same presets as manual control.
+  // Never guess a direction from a command, or detach without known endpoints.
+  const auto *presets = descriptor.find_object_member("named_presets");
+  if (!presets || !presets->is_array()) return ClosingDirection::unknown;
+  const auto position = [&](std::string_view key) -> std::optional<double> {
+    const auto *ref = descriptor.find_object_member(key);
+    if (!ref || !ref->is_string()) return std::nullopt;
+    for (const auto &row : presets->as_array()) {
+      const auto *name = row.find_object_member("name");
+      if (name && name->is_string() && name->as_string() == ref->as_string()) {
+        const auto *master = row.find_object_member("master_position");
+        if (master && master->is_number()) return master->as_number();
+      }
+    }
+    return std::nullopt;
+  };
+  const auto open = position("open_state_ref");
+  const auto closed = position("closed_state_ref");
+  if (!open || !closed || *open == *closed) return ClosingDirection::unknown;
+  return *closed > *open ? ClosingDirection::increasing : ClosingDirection::decreasing;
+}
+
 void HostIoSignalRuntime::BindGripSignals(const std::shared_ptr<RetainedGripperRuntime> &owner,
-                                         const std::string &bundle) {
+                                         const std::string &bundle,
+                                         const content_identity::CanonicalValue &descriptor) {
   if (!owner || grasp_signals_.empty()) return;
   grip_bundle_ = bundle;
   const auto binding = owner->binding();
   const auto &target = binding.value().command_target_id.value();
   const core::IoSignalId id{binding.value().controllable_component_id,
                            std::string(deployment::kWorkpieceGraspedResourceRole) + "." + target};
-  if (std::find(grasp_signals_.begin(), grasp_signals_.end(), id) != grasp_signals_.end())
-    grip_inputs_.push_back({id, target, owner, std::nullopt});
+  if (std::find(grasp_signals_.begin(), grasp_signals_.end(), id) == grasp_signals_.end()) return;
+  auto &input = grip_inputs_.emplace_back(GripInput{id, target, owner, std::nullopt});
+  input.direction = GripperClosingDirection(descriptor);
 }
 
 std::optional<core::ErrorDTO> HostIoSignalRuntime::RefreshGripSignals(
@@ -405,7 +430,8 @@ std::optional<core::ErrorDTO> HostIoSignalRuntime::RefreshGripSignals(
         lost = *command;
         if (input.reported != lost)
           departure = LostGrip{grip_bundle_, input.signal.controllable_component_id.value(),
-                               input.target, lost, *outside, bounds->first, bounds->second};
+                               input.target, lost, *outside, bounds->first, bounds->second,
+                               Overclosed(input.direction, *outside, bounds->first, bounds->second)};
       }
       if (!current) return std::nullopt;
       return lost == 0;
@@ -895,7 +921,8 @@ core::Result<void> PrepareCompositionIoProviderResources(
                   std::move(signal_recorder), rates);
     if (runtime)
       for (const auto *view : views(candidate))
-        runtime->BindGripSignals(view->gripper_runtime, candidate.bundle->retained_bundle_id().value());
+        runtime->BindGripSignals(view->gripper_runtime, candidate.bundle->retained_bundle_id().value(),
+                                 view->direct_control_gripper_descriptor);
     for (const auto &[resource, rows] : aliases) {
       static_cast<void>(rows);
       const auto old = existing.find(resource);

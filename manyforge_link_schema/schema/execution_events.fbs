@@ -180,6 +180,7 @@ table LostGrip {
   opening:double;
   minimum:double;
   maximum:double;
+  overclosed:bool;
 }
 
 /// The non-journal facts (EventStreamState EHS:3334-3382): the `events`

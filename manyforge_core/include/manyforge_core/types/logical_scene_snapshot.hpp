@@ -167,23 +167,7 @@ struct SceneObjectSnapshotDTO final {
                          const SceneObjectSnapshotDTO&) = default;
 };
 
-/// Grasp-lost bound of a carried object whose offset is measured: a measured
-/// offset farther than either bound from the first measured offset of the
-/// attachment means the object is no longer held (`carried_object_lost`).
-struct CarriedObjectGraspLostBoundDTO final {
-  double translation_m{};
-  double rotation_rad{};
-
-  [[nodiscard]] bool valid() const noexcept {
-    return std::isfinite(translation_m) && translation_m > 0.0 &&
-           std::isfinite(rotation_rad) && rotation_rad > 0.0;
-  }
-  friend bool operator==(const CarriedObjectGraspLostBoundDTO&,
-                         const CarriedObjectGraspLostBoundDTO&) = default;
-};
-
 /// What a loss of the attachment does: the attach node's `on_grasp_lost`.
-/// The defaults are the CP9 behaviour (alarm, Stop, detach). The
 /// `carried_object_lost.<command_target_id>` system signal of the gripper is
 /// published on every loss, whatever the flags.
 struct GraspLostResponseDTO final {
@@ -194,8 +178,8 @@ struct GraspLostResponseDTO final {
   /// Blackboard key the Program Runner mirrors the signal into; the scene only
   /// carries it.
   std::optional<std::string> set_key{};
-  /// Detach the object at its observed pose.
-  bool detach{true};
+  /// Use the last carried Scene pose only on excess closure.
+  bool detach_on_overclose{false};
 
   /// Refused: an alarm without the Stop, or an empty key name.
   [[nodiscard]] bool valid() const noexcept {
@@ -208,20 +192,6 @@ struct GraspLostResponseDTO final {
   }
   friend bool operator==(const GraspLostResponseDTO&,
                          const GraspLostResponseDTO&) = default;
-};
-
-/// The attach node's grasp-lost bound and response.
-struct CarriedObjectGraspLostCheckDTO final {
-  CarriedObjectGraspLostBoundDTO bound;
-  /// Absent means the defaults; never present and equal to them, so older
-  /// attachments keep their identity.
-  std::optional<GraspLostResponseDTO> on_grasp_lost{};
-
-  [[nodiscard]] GraspLostResponseDTO response() const {
-    return on_grasp_lost.value_or(GraspLostResponseDTO{});
-  }
-  friend bool operator==(const CarriedObjectGraspLostCheckDTO&,
-                         const CarriedObjectGraspLostCheckDTO&) = default;
 };
 
 /// One canonical scene-owned carried-object attachment row.
@@ -237,8 +207,7 @@ struct CarriedObjectAttachmentDTO final {
   Pose3DTO pose_in_carrier_frame;
   /// Collision-body roles of the carrier frame's component.
   std::vector<CollisionBodyRoleId> touch_body_roles;
-  /// Present when the attach request carried a grasp-lost bound.
-  std::optional<CarriedObjectGraspLostCheckDTO> grasp_lost_check{};
+  std::optional<GraspLostResponseDTO> on_grasp_lost{};
 
   [[nodiscard]] bool locally_valid() const noexcept;
   friend bool operator==(const CarriedObjectAttachmentDTO&,
@@ -442,7 +411,7 @@ inline bool CarriedObjectAttachmentDTO::locally_valid() const noexcept {
       controllable_component_id.empty() || command_target_id.empty() ||
       !logical_scene_detail::ValidFrameRef(carrier_frame_ref) ||
       !logical_scene_detail::FinitePose(pose_in_carrier_frame) ||
-      (grasp_lost_check && !grasp_lost_check->bound.valid()) ||
+      (on_grasp_lost && !on_grasp_lost->valid()) ||
       !logical_scene_detail::StrictlyIncreasing(
           touch_body_roles,
           [](const CollisionBodyRoleId& role) -> const std::string& {

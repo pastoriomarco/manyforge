@@ -29,6 +29,7 @@ describe('operator alarm presentation', () => {
       definitionId: 'scene.carried_object_lost', message: 'Lost', details: { error },
     });
     expect(text).toContain('0.18, expected 0.11 to 0.17');
+    expect(typedErrorText({ ...error, reason: 'gripper_overclosed_detached_estimate' })).toContain('estimated');
   });
 
   it('renders adapter-supplied lifecycle copy and exact-record action context', () => {

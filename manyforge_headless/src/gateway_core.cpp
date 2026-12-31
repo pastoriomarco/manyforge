@@ -584,7 +584,7 @@ CanonicalValue Gateway::SceneCommit(
   for (auto it = transaction.begin(); it != transaction.end(); ++it)
     if (it->first == "operation" && it->second.is_object()) {
       auto operation = it->second.as_object();
-      for (const auto name : {"grasp_lost_bound", "on_grasp_lost", "mass_kg",
+      for (const auto name : {"on_grasp_lost", "mass_kg",
                               "carrier_component_id"})
         EraseNullMember(operation, name);
       it->second = CanonicalValue(std::move(operation));

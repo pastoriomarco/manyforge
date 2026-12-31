@@ -38,7 +38,6 @@ from manyforge_ros.pose_source_sidecar import (
     ObservationNormalizationError,
     SimulationEntityPoseObservation,
     SimulationEntityPoseRequest,
-    relative_pose,
 )
 from manyforge_ros.scene_mirror_probe import PoseSnapshot
 from manyforge_behavior.json_scalars import nonnegative_int64_value
@@ -46,9 +45,6 @@ from manyforge_behavior.json_scalars import nonnegative_int64_value
 
 SITE_CONFIG_VERSION = "manyforge.isaac_pose_observer_site.v1"
 OBSERVATION_PAYLOAD_VERSION = "manyforge.ros_pose_observation.v2"
-# A simulation entity pose with every configured gripper-relative pose from
-# the same source snapshot.
-REFERENCED_SIMULATION_POSES_KIND = "simulation_entity_pose_with_references.v1"
 MAX_SITE_CONFIG_BYTES = 256 * 1024
 MAX_CONFIGURED_OBSERVATIONS = 128
 
@@ -82,17 +78,6 @@ class JointStateBinding:
 
 
 @dataclass(frozen=True)
-class SimulationEntityReference:
-    """One ManyForge gripper target's base and rigid simulator body."""
-
-    controllable_component_id: str
-    command_target_id: str
-    gripper_link: str
-    request: SimulationEntityPoseRequest
-    link: str
-
-
-@dataclass(frozen=True)
 class SimulationEntityBinding:
     request: SimulationEntityPoseRequest
     frame_kind: str
@@ -100,7 +85,6 @@ class SimulationEntityBinding:
     policy_id: str
     lifetime_ns: int
     eligible: bool
-    references: tuple[SimulationEntityReference, ...] = ()
 
     @property
     def key(self) -> tuple[str, str]:
@@ -350,24 +334,6 @@ def load_isaac_pose_observer_site_config(
         raise IsaacPoseObserverConfigError(
             "site config observation object/policy keys must be unique"
         )
-    references: dict[str, SimulationEntityPoseRequest] = {}
-    for binding in simulations:
-        for reference in binding.references:
-            if references.setdefault(
-                reference.request.entity, reference.request
-            ) != reference.request:
-                raise IsaacPoseObserverConfigError(
-                    "relative_reference entities must be read identically"
-                )
-    for binding in simulations:
-        reference_keys = [
-            (reference.controllable_component_id, reference.command_target_id)
-            for reference in binding.references
-        ]
-        if len(set(reference_keys)) != len(reference_keys):
-            raise IsaacPoseObserverConfigError(
-                "relative_references target keys must be unique"
-            )
     return IsaacPoseObserverSiteConfig(
         cell_id=cell_id,
         source_id=source_id,
@@ -415,56 +381,17 @@ def joint_state_observation_intent(
 def simulation_entity_observation_intent(
     binding: SimulationEntityBinding,
     observation: SimulationEntityPoseObservation,
-    *,
-    reference_poses: dict[str, PoseSnapshot] | None = None,
-    coherent: bool = False,
 ) -> PoseObservationIntent:
-    """Emit each configured gripper-relative pose from this source snapshot."""
     if observation.entity != binding.request.entity:
         raise ObservationNormalizationError(
             "simulation_entity_mismatch",
             "simulator observation has a different configured entity",
         )
-    if not binding.references:
-        return _pose_intent(
-            binding=binding,
-            kind="simulation_entity_pose",
-            pose=observation.pose,
-            source={"entity": observation.entity},
-        )
-    measured = reference_poses or {}
-    references = []
-    for reference in binding.references:
-        pose_in_reference = None
-        reference_pose = measured.get(reference.request.entity)
-        if reference_pose is not None:
-            try:
-                pose_in_reference = relative_pose(reference_pose, observation.pose)
-            except ValueError:
-                pose_in_reference = None
-        references.append({
-            "controllable_component_id": reference.controllable_component_id,
-            "command_target_id": reference.command_target_id,
-            "gripper_link": reference.gripper_link,
-            "entity": reference.request.entity,
-            "link": reference.link,
-            "source_header_frame_id": reference.request.source_header_frame_id,
-            "coherent": coherent and pose_in_reference is not None,
-            "pose_in_reference": (
-                None
-                if pose_in_reference is None
-                else {
-                    "orientation_xyzw": list(pose_in_reference.orientation_xyzw),
-                    "position_m": list(pose_in_reference.position_xyz),
-                }
-            ),
-        })
     return _pose_intent(
         binding=binding,
-        kind=REFERENCED_SIMULATION_POSES_KIND,
+        kind="simulation_entity_pose",
         pose=observation.pose,
         source={"entity": observation.entity},
-        references=references,
     )
 
 
@@ -498,8 +425,6 @@ def unknown_observation_intent(
         SimulationEntityBinding: "simulation_entity_pose",
         Detection3dBinding: "detection3d_pose",
     }[type(binding)]
-    if isinstance(binding, SimulationEntityBinding) and binding.references:
-        kind = REFERENCED_SIMULATION_POSES_KIND
     return PoseObservationIntent(
         object_id=binding.object_id,
         policy_id=binding.policy_id,
@@ -897,7 +822,6 @@ def _pose_intent(
     kind: str,
     pose: PoseSnapshot,
     source: dict[str, Any],
-    references: list[dict[str, Any]] | None = None,
 ) -> PoseObservationIntent:
     target_frame_id = (
         binding.request.target_frame_id
@@ -922,8 +846,6 @@ def _pose_intent(
         },
         "source": source,
     }
-    if references is not None:
-        payload["references"] = references
     return PoseObservationIntent(
         object_id=binding.object_id,
         policy_id=binding.policy_id,
@@ -986,8 +908,6 @@ def _simulation_binding(value: object) -> SimulationEntityBinding:
         "target_frame_id",
     }
     # Optional: one measured body mapping for each configured gripper target.
-    if "relative_references" in record:
-        fields.add("relative_references")
     _require_fields(record, fields, label="simulation entity")
     target_frame_id = _text(
         record["target_frame_id"], label="simulation target_frame_id"
@@ -1012,71 +932,6 @@ def _simulation_binding(value: object) -> SimulationEntityBinding:
         policy_id=_text(record["policy_id"], label="simulation policy_id", maximum=256),
         lifetime_ns=_lifetime(record["lifetime_ns"]),
         eligible=_bool(record["eligible"], label="simulation eligible"),
-        references=(
-            tuple(
-                _simulation_reference(row, request)
-                for row in _bounded_array(
-                    record["relative_references"],
-                    label="relative_references",
-                    allow_empty=False,
-                )
-            )
-            if "relative_references" in record
-            else ()
-        ),
-    )
-
-
-def _simulation_reference(
-    value: object,
-    request: SimulationEntityPoseRequest,
-) -> SimulationEntityReference:
-    """The reference is read raw in the object's own coordinate frames."""
-    record = _object(value, label="relative_references row")
-    _require_fields(
-        record,
-        {
-            "controllable_component_id",
-            "command_target_id",
-            "gripper_link",
-            "entity",
-            "link",
-            "source_header_frame_id",
-        },
-        label="relative_references row",
-    )
-    try:
-        reference = SimulationEntityPoseRequest(
-            entity=record["entity"],
-            target_frame_id=request.target_frame_id,
-            source_header_frame_id=_text(
-                record["source_header_frame_id"],
-                label="relative_references source_header_frame_id",
-            ),
-            source_coordinate_frame_id=request.source_coordinate_frame_id,
-        )
-    except (TypeError, ValueError) as exc:
-        raise IsaacPoseObserverConfigError(
-            f"relative_reference request is invalid: {exc}"
-        ) from exc
-    return SimulationEntityReference(
-        controllable_component_id=_text(
-            record["controllable_component_id"],
-            label="relative_references controllable_component_id",
-            maximum=256,
-        ),
-        command_target_id=_text(
-            record["command_target_id"],
-            label="relative_references command_target_id",
-            maximum=256,
-        ),
-        gripper_link=_text(
-            record["gripper_link"],
-            label="relative_references gripper_link",
-            maximum=256,
-        ),
-        request=reference,
-        link=_text(record["link"], label="relative_references link", maximum=256),
     )
 
 

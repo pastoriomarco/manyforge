@@ -3148,7 +3148,8 @@ enum ErrorReason : ushort {
   gripper_opening_below_range (error_codes: "gripper_part_not_held"),
   gripper_opening_above_range (error_codes: "gripper_part_not_held"),
   gripper_no_contact (error_codes: "gripper_part_not_held"),
-  gripper_left_held_range (error_codes: "carried_object_lost")
+  gripper_left_held_range (error_codes: "carried_object_lost"),
+  gripper_overclosed_detached_estimate (error_codes: "carried_object_lost")
 }
 
 /// error_details.arms.apply.outcome.
@@ -5017,29 +5018,12 @@ table ErrorDetailsScenePose {
   initialization_state:string (omittable, capacity: "identity");
   /// manager_daemon.cpp:7882
   policy_id:string (omittable, capacity: "identity");
-  carrier_link:string (omittable, capacity: "identity");
-  reference_link:string (omittable, capacity: "identity");
-  holder_command_target_id:string (omittable, capacity: "identity");
-  holder_component_id:string (omittable, capacity: "identity");
-  gripper_link:string (omittable, capacity: "identity");
-  measured_entity:string (omittable, capacity: "identity");
-  measured_link:string (omittable, capacity: "identity");
-  frame_role_id:string (omittable, capacity: "identity");
-  model_instance_id:string (omittable, capacity: "identity");
   /// OD-525 (1)
   carried_object_attachment_id:string (omittable, capacity: "identity");
   /// OD-525 (1)
   controllable_component_id:string (omittable, capacity: "identity");
   /// OD-525 (1)
   command_target_id:string (omittable, capacity: "identity");
-  /// OD-525 (1)
-  translation_m:double = null (omittable);
-  /// OD-525 (1)
-  rotation_rad:double = null (omittable);
-  /// OD-525 (1)
-  bound_translation_m:double = null (omittable);
-  /// OD-525 (1)
-  bound_rotation_rad:double = null (omittable);
   /// OD-525 (1)
   stop_motion:bool = null (omittable);
   /// OD-525 (1)
@@ -5490,7 +5474,7 @@ union ErrorDetails {
   scenario:ErrorDetailsScenario (json: "cell_layout_invalid scenario_artifact_invalid scenario_artifact_oversized scenario_artifact_target_invalid scenario_artifact_version_unsupported scenario_artifact_write_failed scenario_document_dropped_fields scenario_export_asset_invalid scenario_export_failed scenario_program_draft_invalid scenario_program_profile_renamed scenario_project_incomplete scenario_project_name_invalid scenario_upgrade_conversion_failed"),
   scene_mesh:ErrorDetailsSceneMesh (json: "scene_mesh_bounds_exceeded scene_mesh_unavailable"),
   scene_object:ErrorDetailsSceneObject (json: "draft_scene_resource_duplicate draft_scene_resource_exists draft_scene_resource_not_found live_scene_snapshot_unavailable missing_reference object_already_exists object_not_found scene_object_not_matched scene_object_state_conflict scene_program_request_failed scene_resource_missing"),
-  scene_pose:ErrorDetailsScenePose (json: "carried_object_lost carried_object_tcp_limit_reached scene_runtime_pose_commit_failed scene_runtime_pose_latch_result_invalid scene_runtime_pose_object_missing scene_runtime_pose_observation_missing scene_runtime_pose_observation_stale scene_runtime_pose_observation_unretained scene_runtime_pose_owner_not_open scene_runtime_pose_policy_unsupported scene_runtime_pose_reference_link_unknown scene_runtime_pose_reference_missing scene_runtime_pose_reference_not_coherent scene_runtime_pose_reference_not_fixed scene_runtime_pose_reference_unavailable scene_runtime_pose_reference_unresolved scene_runtime_pose_scene_unavailable scene_runtime_pose_source_not_configured"),
+  scene_pose:ErrorDetailsScenePose (json: "carried_object_lost carried_object_tcp_limit_reached scene_runtime_pose_commit_failed scene_runtime_pose_latch_result_invalid scene_runtime_pose_object_missing scene_runtime_pose_observation_missing scene_runtime_pose_observation_stale scene_runtime_pose_observation_unretained scene_runtime_pose_owner_not_open scene_runtime_pose_policy_unsupported scene_runtime_pose_scene_unavailable scene_runtime_pose_source_not_configured"),
   scene_selection:ErrorDetailsSceneSelection (json: "observed_move_frame_mismatch observed_move_target_unbound observed_move_unavailable observed_scene_unavailable selected_object_not_in_context selection_input_invalid selection_not_held selection_object_pose_unavailable selection_scene_projection_invalid"),
   size_limit:ErrorDetailsSizeLimit (json: "activation_preparation_request_oversized activity_record_invalid composer_authoring_child_capacity_exceeded composer_authoring_forest_depth_exceeded draft_candidate_response_too_large draft_insert_index_invalid engine_link_capacity_exceeded persistent_key_storage_unavailable scene_too_large urgent_link_capacity_exceeded"),
   state_mismatch:ErrorDetailsStateMismatch (json: "ambiguous_reference invalid_state_transition stale_generation"),

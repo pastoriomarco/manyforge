@@ -34,7 +34,7 @@ namespace manyforge.link;
 // names (dimensions_m vs box_dimensions_m, resource_uri/scale vs
 // mesh_resource_uri/mesh_scale), the pose as {orientation_xyzw, position_m:
 // {x,y,z}}, frame kinds "cell"/"component"/"passive_model", and no
-// grasp_lost_check on attachments. Typed here as it is (see the hand-back:
+// on_grasp_lost on attachments. Typed here as it is (see the hand-back:
 // two encodings of one DTO, a decision).
 
 /// owner_publication.cpp:473-503 (Shape), discriminated by `type`.

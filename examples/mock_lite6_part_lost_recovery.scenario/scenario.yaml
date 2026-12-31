@@ -7,11 +7,11 @@
   "description": "Mock Lite6 example of a lost part. The Program sets the key part_lost 7 s into the carry; to simulate the loss earlier, set it yourself in the Keys panel while the robot carries the part. The Deployment rule part_lost_guard stops the carry move, its node fails, and the Fallback opens the gripper, detaches the part, moves to the rest pose and skips the item. The rule applies until the part is placed (part_detached).",
   "members": {
     "deployment.yaml": "sha256:1968b7e0b4187b26b26376224705c2248848d8812f02ba311a210e0a06f22847",
-    "program.yaml": "sha256:2bbf7e224805c6b5f090bd38164aa3644941c4a5bf44c56a6fcbcd4c9558b73a"
+    "program.yaml": "sha256:60bb63f47e2eb210b7eb796536646f83a41dd15368b17f3bf2d10c259f6f20b6"
   },
   "name": "mock_lite6_part_lost_recovery",
   "saved_status": {
-    "checked_content_digest": "sha256:07cf22b8f32e435ab38574702ce8728e6e955586600151306d04d7549e217250",
+    "checked_content_digest": "sha256:bf938719f18e9e7fc7bc3b55cf000937c4ae3f4c65d70bcc8d6700be5b6ef2e9",
     "last_known_status": "unknown",
     "manyforge_version": "0.5.0"
   },

@@ -56,11 +56,6 @@
           },
           "simulation": {
             "poll_period_ms": 250,
-            "relative_reference": {
-              "entity": "/World/ur10e_robotiq2f_140_ROS/ur10e_robotiq2f_140/ee_link/robotiq_arg2f_base_link",
-              "link": "robotiq_base_link",
-              "source_header_frame_id": "robotiq_arg2f_base_link"
-            },
             "source_coordinate_frame_id": "universe",
             "target_frame_id": "universe"
           },
@@ -301,7 +296,7 @@
     ],
     "scene_pose_sources": [
       {
-        "apply_policy": "continuous_relative_to_attached",
+        "apply_policy": "continuous_unattached",
         "scene_resource_id": "isaac_cheese_box",
         "source_id": "isaac_scene_objects",
         "source_key": {
