@@ -45,11 +45,14 @@ def test_every_shipped_example_runs_here_or_in_the_isaac_check_or_hardware_accep
     assert set(runs.PUSH_SUBSET) <= set(runs.mock_examples())
 
 
-def test_every_simulation_example_is_installed_without_the_simulator() -> None:
+def test_every_simulation_example_is_installed_without_the_simulator(monkeypatch: pytest.MonkeyPatch) -> None:
     """A Load composes and installs every sim_* Scenario on the real processes.
-    A device that talks to Isaac Sim directly isn't ready here; the release
-    Isaac live check covers that and the runs."""
+    A device that talks to Isaac Sim directly, or runs in a container of its
+    own, isn't ready here; the release Isaac live check covers that and the
+    runs."""
 
+    # The path the launcher always gives the execution host; no starter serves it here.
+    monkeypatch.setenv("MANYFORGE_CONTAINER_STARTER_SOCKET", "/run/manyforge-container-starter/starter.sock")
     names = [name for name in runs.shipped_examples() if name.startswith("sim_")]
     assert names
     with _dual_robot_stack() as stack, HeadlessHttpClient(stack.composer_url, timeout_seconds=20.0) as client:

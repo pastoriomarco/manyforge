@@ -200,6 +200,12 @@ jobs:
           cache-from: type=gha,scope=manyforge-${{ matrix.arch }}
           cache-to: type=gha,scope=manyforge-${{ matrix.arch }},mode=max,ignore-error=true
 
+      - name: Wait until the registry serves the image
+        env:
+          IMAGE: ${{ needs.inputs.outputs.image }}
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: scripts/ci/wait-for-registry-image.sh "$IMAGE@$DIGEST"
+
       - uses: actions/attest-build-provenance@v2
         with:
           subject-name: ${{ needs.inputs.outputs.image }}
@@ -247,6 +253,12 @@ jobs:
           platforms: ${{ matrix.platform }}
           build-args: MANYFORGE_ROS_IMAGE=${{ needs.inputs.outputs.ros_image }}
           outputs: type=image,name=${{ needs.inputs.outputs.image }}-handeye,push-by-digest=true,name-canonical=true,push=true
+
+      - name: Wait until the registry serves the image
+        env:
+          IMAGE: ${{ needs.inputs.outputs.image }}-handeye
+          DIGEST: ${{ steps.handeye.outputs.digest }}
+        run: scripts/ci/wait-for-registry-image.sh "$IMAGE@$DIGEST"
 
       - uses: actions/attest-build-provenance@v2
         with:
