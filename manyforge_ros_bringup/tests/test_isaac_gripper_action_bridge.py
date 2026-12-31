@@ -195,6 +195,30 @@ def test_orphan_timeout(bridge):
     assert len(b.commands) == count
 
 
+@pytest.mark.parametrize("bridge", ["robotiq_2f_140"], indirect=True)
+def test_stationary_drive_in_tolerance_with_linkage_short_of_target(bridge):
+    b = bridge
+    b.send(0.0)
+    b.wait(lambda: b.ready)
+    goal = b.goal(0.58)
+    assert goal.accepted
+    result = goal.get_result_async()
+    # Isaac box grip. The drive is within 0.04 rad but the right outer
+    # knuckle misses by 0.048 rad and the left inner finger still flexes.
+    for i in range(13):
+        state = b.sample(0.58)
+        state.position = [0.569, 0.6205 + 0.0053 * i / 12, -0.567, -0.567, -0.532, 0.6079]
+        state.header.stamp.nanosec = (i + 1) * 50_000_000
+        b.states.publish(state)
+        rclpy.spin_once(b.node, timeout_sec=0.01)
+        if i == 8:  # 400 ms since the first stationary sample
+            assert not result.done()
+    response = b.done(result)
+    assert response.status == GoalStatus.STATUS_SUCCEEDED
+    assert response.result.stalled and not response.result.reached_goal
+    assert list(response.result.state.position) == [0.569]
+
+
 @pytest.mark.parametrize("bridge", ["pincopen"], indirect=True)
 def test_stall_requires_measured_travel_and_continuous_simulation_time(bridge):
     b = bridge

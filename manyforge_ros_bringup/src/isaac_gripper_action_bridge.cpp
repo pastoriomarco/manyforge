@@ -200,9 +200,9 @@ class Bridge final : public rclcpp::Node {
     announced_ = t;
   }
 
-  bool stalled() {
-    if (!start_position_ || !complete_ || !measured_ ||
-        std::abs(target_ - *measured_) <= tolerance_ ||
+  bool stalled(bool match) {
+    // All required joints decide arrival. Only the drive measures stillness.
+    if (match || !start_position_ || !complete_ || !measured_ ||
         (!stationary_retry_ && std::abs(target_ - *measured_) >=
                                    std::abs(target_ - *start_position_) - kStillRangeRad)) {
       still_samples_ = 0;
@@ -271,7 +271,7 @@ class Bridge final : public rclcpp::Node {
       matches_ = 0;
     else if (++matches_ == 1)
       since_ = t;
-    evaluate(t, false, advances && stalled());
+    evaluate(t, false, advances && stalled(match));
   }
 
   rclcpp_action::GoalResponse admit(const Action::Goal& request) {
