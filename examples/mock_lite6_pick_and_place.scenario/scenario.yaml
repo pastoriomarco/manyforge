@@ -13,7 +13,7 @@
   "saved_status": {
     "checked_content_digest": "sha256:dfd67768d511fdaef5cd0a1f20880d8f26598290d59441069cf407992e1511e4",
     "last_known_status": "unknown",
-    "manyforge_version": "0.5.0"
+    "manyforge_version": "0.5.1"
   },
   "scenario_id": "mock_lite6_pick_and_place",
   "source_snapshot": {

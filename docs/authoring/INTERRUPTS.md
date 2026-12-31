@@ -321,21 +321,19 @@ them.
 **Isaac measured-loss example:**
 [`examples/sim_ur10e_grasp_lost_recovery.scenario`](../../examples/sim_ur10e_grasp_lost_recovery.scenario)
 uses the measured opening of the Robotiq 2F-140. During a carry, loss of the
-box can let the fingers close beyond the held range. The example uses the
-last carried pose as an estimate in that case. Moving the box in Isaac
+box can let the fingers close beyond the held range. Moving the box in Isaac
 without changing the finger opening does not trigger a loss.
 
 The **Attach object** node sets `on_grasp_lost: {stop_motion: true,
-raise_alarm: false, detach_on_overclose: true}`. This covers every move that carries
+raise_alarm: false}`. This covers every move that carries
 the part: the running move's node fails with `carried_object_lost` as an
 ordinary failure (no operator hold, no alarm), so the Fallback runs. The
 **Fallback** has the carry Sequence first and a second sequence guarded by
-**Check input** for the gripper's `carried_object_lost` signal. If the box is
-already free, recovery goes straight to the safe pose. If this gripper still
-carries it, recovery opens the gripper and detaches the box before moving
-away. A missing box, a different holder, a failed open or a failed detach
-prevents that move. A Program detach clears the signal. Automatic detach
-on over-close leaves it set until the next attach by this gripper or Reset.
+**Check input** for the gripper's `carried_object_lost` signal. After a loss
+the box stays attached in the Scene. Recovery opens the gripper, detaches the
+box and then moves to the safe pose. If the box is already free, recovery goes
+straight to the safe pose. A missing box, a different holder, a failed open or
+a failed detach prevents that move. A Program detach clears the signal.
 
 To make a single move react instead, author it as a **Move until signal** that
 reads that signal with `on_signal: failure`, and set `stop_motion: false` on the

@@ -13,7 +13,7 @@
   "saved_status": {
     "checked_content_digest": "sha256:0c4e5ef68cff02fafd79660972170e3b289ba65adea3ce0bef80dea4b7a8ff4e",
     "last_known_status": "unknown",
-    "manyforge_version": "0.5.0"
+    "manyforge_version": "0.5.1"
   },
   "scenario_id": "sim_lite6_pincopen_bin_picking",
   "source_snapshot": {

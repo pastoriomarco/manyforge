@@ -1,10 +1,13 @@
 # Pick markers with a Lite 6 and PincOpen
 
-Use Mock to inspect the pick sequence on one marker. The Isaac Sim setup adds a pile, a wrist-mounted D435 and a separate perception container. Both configurations are for simulation. The adapter dimensions, jaw motion and effort settings have no hardware qualification.
+PincOpen works in Mock and Isaac. ManyForge has no driver for the real gripper.
+Use Mock to inspect the pick sequence on one marker. The Isaac Sim example
+adds a pile, a wrist-mounted D435 and a separate perception container.
+The adapter dimensions, jaw motion and effort settings have no hardware qualification.
 
 ## Long pads and TCP
 
-Use the stage with the `long_pads.usdc` overlay. Both pads extend 30 mm.
+Mock uses the standard pads. For Isaac, use the stage with the `long_pads.usdc` overlay. Both pads extend 30 mm.
 The Scenario selects `long_pad_tcp` 30 mm along local +Z from `po_tcp`
 (148.492 mm from the tool mount) as the gripper default. Pick and place
 use that endpoint and attach uses the same frame. The marker grasp offset
@@ -42,7 +45,10 @@ For two machines follow the [ROS discovery instructions](DEVELOPMENT_WORKBENCH.m
 | Optical frame | `camera_color_optical_frame` at (0.06746, −0.03250, 0.02370) m relative to the flange |
 | Time | RGB-D uses system time. Joint feedback uses simulation time. |
 
-The standard bracket carries the camera and keeps the PincOpen flange frame unchanged. The Program moves to a stationary observation pose before detection. At this pose the optical centre is approximately (0.301, 0, 0.525) m in the cell. The 80 mm rim should fit completely inside the image. Verify detector masks again at this distance. The markers project about 26% larger than at the original 0.65 m camera height.
+The D435 moves with the wrist. The Program moves the arm to the observation
+pose before **Observe parts** captures the pile. The optical centre there is
+approximately (0.301, 0, 0.525) m in the cell. Check that
+the entire bin rim fits in the image and the detector masks follow the markers.
 
 ## 2. Prepare Isaac ROS on Jetson
 
@@ -61,18 +67,18 @@ Place these files under `/var/lib/manyforge/models` on the perception host. Chec
 (cd /var/lib/manyforge/models && sha256sum rfdetr-seg-medium.onnx refine_model.onnx score_model.onnx)
 ```
 
-Add `"model_folders": ["/var/lib/manyforge/models"]` to the Jetson’s
-[v4 site settings](DEVELOPMENT_WORKBENCH.md#model-folders). Set
-`MANYFORGE_DEV_SITE_SETTINGS` to that file’s absolute path in the shell
-that starts the workbench. Unset `MANYFORGE_DEV_MODEL_ROOTS` if present.
-Restart the workbench after changing the folders.
+In the Jetson’s [v4 site settings](DEVELOPMENT_WORKBENCH.md#model-folders),
+add `/var/lib/manyforge/models` to `model_folders`. The perception and engine
+builder containers read the models at that same path. In the shell that
+starts the workbench, set `MANYFORGE_DEV_SITE_SETTINGS` to the absolute path
+of the settings file and unset `MANYFORGE_DEV_MODEL_ROOTS`. Restart the
+workbench after changing the folders.
 
 Check hashes against the model suppliers' records. The detector uses two overlapping 720-pixel tiles, 25 ordered classes and a 0.5 score threshold. Check label order and mesh mapping before preparing engines. Preparation can take longer on a cold cache. Inspect component status for the first failure before enabling perception.
 
 ## 3. Start the Isaac Scenario
 
-The Isaac example runs one pick and place. End-to-end qualification of the
-direct launch and the pick with the wrist-camera occupancy map is pending.
+The Isaac Program runs one pick and place, then moves the arm clear.
 
 Start the [development workbench](DEVELOPMENT_WORKBENCH.md#first-start-and-what-to-check)
 on the Jetson from the same shell as the model checks.
@@ -108,14 +114,17 @@ Plan pick sequence tries both jaw orientations matching the marker slope,
 then straight down if distinct, then −5° and +5° about the barrel axis.
 An undefined heading or missing axis prevents this search.
 
-Use **Execute** then **Run** for one simulated cycle. If pick planning
-fails, the Program marks that part as failed and selects another from
-the same observation. It makes up to 16 attempts. Once the approach
-starts, any failure ends the run. Inspect the bin and gripper before
-trying again.
+Use **Execute** then **Run** for one simulated cycle. The Program makes
+up to 16 attempts to select a marker and plan the pick from one observation.
+If planning fails, **Mark part failed** tells **Select next part** to skip
+that marker. A plain Reset keeps the marks. A Reset that successfully
+reloads the Scene clears them.
 
-In History, check
-**Observe parts** and **Select next part**. Compare the selected part in
+The retry ends before the approach. If a move or grip fails, inspect the
+bin and gripper before trying again.
+
+In History, check **Observe parts** and **Select next part**.
+Compare the selected part in
 the Scene with the wrist image at capture time. Check cap state, axis,
 depth and scale. In the last 25 mm of the
 descent the pads may overlap anything in the Scene by up to 5 mm: the

@@ -107,8 +107,9 @@ card. Leave a side alone to keep its stock finger.
    position, payload and TCP stay as configured. You are responsible for
    mechanical clearance, including the jaw and pad pairs excluded from
    self-collision checks. Verify the grip centre at the intended opening.
-5. The stock TCP selects `gripper_pads`. Both bin-picking examples use
-   that TCP for planning and descent. Attach names the pads separately.
+5. The stock TCP selects `gripper_pads`. The Mock bin-picking example uses
+   it for planning and descent; the Isaac example uses its own `long_pad_tcp`
+   with the same pads. Attach names the pads separately.
    For a one-piece jaw, select `gripper_fingers` on a [custom TCP](TCPS.md)
    and update Attach. Select both groups only if both should touch the part.
    Removing a pad grants no permission to the support.
@@ -277,8 +278,11 @@ replacement of the gripper owner invalidate the watch without reporting a drop.
 The first measured position outside the range clears the signal. Returning
 inside the range cannot restore it. Run a new range step to confirm a new
 grip. If the part is attached, the configured grasp loss response applies.
-By default a finger report leaves the part attached in the Scene. For manual
-recovery, open the gripper before detaching the part.
+By default the part stays attached in the Scene. This is the recommended
+setting. After the arm has stopped, open the gripper, detach the part and
+then move to a safe pose. The
+[UR10e recovery example](INTERRUPTS.md#grasp-lost-as-a-program-event)
+does these steps in its Program.
 
 On **Attach object**, enable **Detach if fingers close past the held range**
 to use the last carried Scene pose as an estimate. Only the first departure
@@ -286,6 +290,11 @@ counts. Opening too far, an unknown closing direction or an unavailable pose
 leaves the part attached. The gripper's open and closed presets determine
 which side means closed. The estimated pose cannot tell you where a dropped
 part landed. Check the cell before continuing.
+
+This option detaches while the arm is still slowing down. In the Scene the
+part is then a free object between the closed fingers. The collision check
+can turn the Stop into a fault, and the next move can be refused because it
+starts in a collision. Use the option only if your recovery handles both.
 
 A deliberate release command ends monitoring of the previous grip.
 

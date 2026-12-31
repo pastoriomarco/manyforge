@@ -1,6 +1,7 @@
 # Pollen Robotics PincOpen
 
-Mock and Isaac tool with a provisional UFACTORY Lite 6 adapter.
+PincOpen works in Mock and Isaac. ManyForge has no driver for the real gripper.
+The UFACTORY Lite 6 adapter is provisional.
 Mount po_mount at identity on the flange. The default po_tcp
 is a closed-jaw reference on the midplane, 118.492 mm ahead of the flange.
 The 10 mm adapter envelope and servo box are provisional. They have no

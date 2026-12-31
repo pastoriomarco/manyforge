@@ -91,6 +91,8 @@ joint commands on ROS topics.
 | Robotiq 2F-140 | `gripper_transport: ros_gripper_command`, bridge `gripper_bridges/robotiq_2f_140.yaml` |
 | Isaac Sim | `adapter: simulation_interfaces` with the standard service names at the root, a 10 s response timeout and a 1 s state poll |
 
+PincOpen works in Mock and Isaac. ManyForge has no driver for the real gripper.
+
 The arrival tolerances and goal times are the values the Isaac lane ran with
 before v2.
 

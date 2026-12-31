@@ -82,7 +82,9 @@ controller, so what you rehearse in Mock or Isaac is what the robot executes.
   hardware), with their controller and tool I/O.
 - **Universal Robots**: UR5e and UR10e in Mock, UR10e in Isaac.
 - **Grippers**: UFACTORY Lite gripper (pneumatic) and xArm gripper, Robotiq
-  2F-85 and 2F-140, and generic valve-driven pneumatic grippers.
+  2F-85 and 2F-140, generic valve-driven pneumatic grippers, and
+  [PincOpen](docs/operations/ISAAC_LITE6_PINCOPEN_BIN_PICKING.md).
+  PincOpen works in Mock and Isaac. ManyForge has no driver for the real gripper.
 
 The Real lane drives UFACTORY robots only; Universal Robots arms and Robotiq
 grippers run in Mock and Isaac.
@@ -238,11 +240,11 @@ stop the runtime.
 - **Version:** [VERSION](VERSION) (SemVer). Every package declares the same
   version; `./scripts/ci/verify-version-sync.sh` checks it.
 - **Release notes:** [CHANGELOG.md](CHANGELOG.md). Releases are `vX.Y.Z` tags
-  on `main`: `v0.1.0`, `v0.2.0`, `v0.2.1`, `v0.3.0`, `v0.3.1`, `v0.4.0`, `v0.4.1`, `v0.4.2`, then `v0.5.0`.
+  on `main`: `v0.1.0`, `v0.2.0`, `v0.2.1`, `v0.3.0`, `v0.3.1`, `v0.4.0`, `v0.4.1`, `v0.4.2`, `v0.5.0`, then `v0.5.1`.
 - **Pinned companions:** a release builds the UFACTORY xArm driver from the
   fork `pastoriomarco/xarm_ros2`, branch `lyrical-no-gazebo`, at the commit in
   `Dockerfile.ros-lyrical-full` (`XARM_SOURCE_COMMIT`) and
-  `manyforge_xarm_control/vendor/driver.yaml`; for `v0.5.0` that is
+  `manyforge_xarm_control/vendor/driver.yaml`; for `v0.5.1` that is
   `3654c9afef9c51c3bd6723d65ccecca166bc38b0`. The release procedure is in
   [CONTRIBUTING.md](CONTRIBUTING.md#releases).
 - **Reference image:** each release publishes the workbench's ROS image as

@@ -7,13 +7,13 @@
   "description": "In Isaac Sim, run the UR10e Program and pull the box out of the closed fingers during a carry. The Robotiq gripper reports loss when its opening leaves the held range. The arm stops. Recovery checks whether the box is free, opens and detaches it if still carried by this gripper, then moves to the safe pose.",
   "members": {
     "deployment.yaml": "sha256:63eab8204c4166151f23e3da79169341b7e47ff5089755b8767b5633b2d05b7d",
-    "program.yaml": "sha256:0252eae1af2ca383f10394a91d1bb2fed77e9a6f57575de2c598a17754a8a7c2"
+    "program.yaml": "sha256:99a2ba437d6b3da0118aae6662d35827cc6e9dfbba410ac0391f79dad1d43bce"
   },
   "name": "sim_ur10e_grasp_lost_recovery",
   "saved_status": {
-    "checked_content_digest": "sha256:4f9c06f88f5cd5e4a677ff8d7d4178c5a9440f6bc0ebb75c74777ef45384e713",
+    "checked_content_digest": "sha256:bcbc9f60a9ceb40984207b94180bfcac8b45973cb24f4f598cf939d5b7e5db82",
     "last_known_status": "unknown",
-    "manyforge_version": "0.5.0"
+    "manyforge_version": "0.5.1"
   },
   "scenario_id": "sim_ur10e_grasp_lost_recovery",
   "source_snapshot": {

@@ -9,6 +9,35 @@
       "children": [
         {
           "children": [],
+          "instance_id": "play_simulation",
+          "node_id": "simulation.set_state",
+          "parameters": {
+            "state": "play"
+          }
+        },
+        {
+          "children": [],
+          "instance_id": "open_gripper_start",
+          "node_id": "gripper.command_position",
+          "parameters": {
+            "command_duration_s": 1.0,
+            "completion_timeout_s": 15.0,
+            "max_effort": {
+              "kind": "angular_newton_meter",
+              "value_nm": 40.0
+            },
+            "position": {
+              "kind": "angular_rad",
+              "value_rad": 0.0
+            },
+            "target": {
+              "command_target_id": "gripper",
+              "component_id": "robotiq_2f_140"
+            }
+          }
+        },
+        {
+          "children": [],
           "instance_id": "set_cheese_initial_pose",
           "node_id": "simulation.set_entity_pose",
           "parameters": {
@@ -34,39 +63,10 @@
         },
         {
           "children": [],
-          "instance_id": "play_simulation",
-          "node_id": "simulation.set_state",
-          "parameters": {
-            "state": "play"
-          }
-        },
-        {
-          "children": [],
           "instance_id": "wait_for_simulation",
           "node_id": "timer",
           "parameters": {
             "duration_s": 1.0
-          }
-        },
-        {
-          "children": [],
-          "instance_id": "open_gripper_start",
-          "node_id": "gripper.command_position",
-          "parameters": {
-            "command_duration_s": 1.0,
-            "completion_timeout_s": 15.0,
-            "max_effort": {
-              "kind": "angular_newton_meter",
-              "value_nm": 40.0
-            },
-            "position": {
-              "kind": "angular_rad",
-              "value_rad": 0.0
-            },
-            "target": {
-              "command_target_id": "gripper",
-              "component_id": "robotiq_2f_140"
-            }
           }
         },
         {
@@ -186,9 +186,14 @@
                   "kind": "angular_newton_meter",
                   "value_nm": 40
                 },
+                "part_held": {
+                  "expected_position": 0.53,
+                  "max_position": 0.62,
+                  "min_position": 0.45
+                },
                 "position": {
                   "kind": "angular_rad",
-                  "value_rad": 0.55
+                  "value_rad": 0.65
                 },
                 "target": {
                   "command_target_id": "gripper",
@@ -214,7 +219,7 @@
                   "frame_id": "tcp"
                 },
                 "on_grasp_lost": {
-                  "detach_on_overclose": true,
+                  "detach_on_overclose": false,
                   "raise_alarm": false,
                   "set_key": null,
                   "stop_motion": true
