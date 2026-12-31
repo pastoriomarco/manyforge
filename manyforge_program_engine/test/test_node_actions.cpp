@@ -221,6 +221,7 @@ TEST(MotionNode, AnEligibleFailureIsClosedThenRetriedAfterTheDelayWithAFreshSubm
                                            {{"recovery_assessment",
                                              Obj({{"execution_state", Text("Failed")},
                                                   {"eligible_close", Flag(true)},
+                                                  {"assessment_revision", Num(7.0)},
                                                   {"retry_eligibility", Obj({{"eligible", Flag(true)},
                                                                              {"cause", Text("planning_no_effect")}})}})}}))
                   .running());
@@ -228,8 +229,9 @@ TEST(MotionNode, AnEligibleFailureIsClosedThenRetriedAfterTheDelayWithAFreshSubm
   // the close is accepted (v2_owner.py `_after_close`).
   ASSERT_TRUE(JudgeAct(*action, context, CompleteResultOf(context, first, {{"outcome", Text("failed")}})).running());
   ASSERT_EQ(context.sent.size(), 2U);
-  EXPECT_EQ(context.Last().command, "apply_operation_recovery");
-  EXPECT_EQ(Member(M(context.Last(), "request").as_object(), "action"), Text("close_operation"));
+  EXPECT_EQ(context.Last().command, "close_operation");
+  // The retry was decided on this assessment, so its close names it.
+  EXPECT_EQ(M(context.Last(), "expected_assessment_revision"), Num(7.0));
   const LeafStep backoff =
       JudgeAct(*action, context, CompleteResultOf(context, context.LastRef(), {{"result", Obj({{"accepted", Flag(true)}})}}));
   ASSERT_TRUE(backoff.running());
@@ -1539,7 +1541,7 @@ TEST(EveryRowJudged_OD470au, ATransientDecidableAssessmentDuringAPauseDecidesThe
   // At the resume the decidable row decides: the close before the retry.
   ASSERT_TRUE(action->Act(context).running());
   ASSERT_EQ(context.sent.size(), sent + 1U);
-  EXPECT_EQ(context.Last().command, "apply_operation_recovery");
+  EXPECT_EQ(context.Last().command, "close_operation");
 }
 
 // 0.4.1 (DropHaltReports): a status judged during a failure pause and not
@@ -1601,7 +1603,7 @@ TEST(EveryRowJudged_OD470au, AWaitingProgramStopClosesOnlyOnTheDecidedRow) {
   EXPECT_EQ(context.sent.size(), sent);
   ASSERT_TRUE(JudgeAct(*action, context, CompleteFactOf(submit, "operation_assessment", StopAssessment(false))).running());
   ASSERT_EQ(context.sent.size(), sent + 1U);
-  EXPECT_EQ(context.Last().command, "apply_operation_recovery");
+  EXPECT_EQ(context.Last().command, "close_operation");
 }
 
 TEST(EveryRowJudged_OD470au, InterruptWaitUsesStatusEvenForANonCleanupReason) {
@@ -1717,7 +1719,7 @@ TEST(EveryRowJudged_OD470au, RowsJudgedBeforeTheResultAreWhatTheResultReads) {
   const std::size_t sent = context.sent.size();
   ASSERT_TRUE(action->Act(context).running());
   ASSERT_EQ(context.sent.size(), sent + 1U);
-  EXPECT_EQ(context.Last().command, "apply_operation_recovery");
+  EXPECT_EQ(context.Last().command, "close_operation");
 }
 
 // E1, C11: an assessment the Kernel read while its own claim was in flight
@@ -1773,7 +1775,7 @@ TEST(EveryRowJudged_OD470au, AnAssessmentReadUnderAKernelClaimKeepsTheFailedNode
   ASSERT_TRUE(JudgeAct(*action, context, assessment("retry_ready", "failed_validation_retryable", true, false))
                   .running());
   ASSERT_EQ(context.sent.size(), sent + 1U);
-  EXPECT_EQ(context.Last().command, "apply_operation_recovery");
+  EXPECT_EQ(context.Last().command, "close_operation");
 }
 
 TEST(EveryRowJudged_OD470au, TheFirstOperatorAnswerDuringAPauseDecides) {

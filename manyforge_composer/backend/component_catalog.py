@@ -69,6 +69,7 @@ from .deployment_intent import (
     DEPLOYMENT_INTENT_API_VERSION,
     DeploymentIntentError,
     iter_source_references,
+    jaw_meshes,
     rebase_deployment_intent_sources,
     resolve_source_reference,
     validate_deployment_intent,
@@ -176,9 +177,15 @@ def profile_sensor_kinds() -> Mapping[str, str]:
     return _profile_selections()[2]
 
 
+def profile_jaw_slots(profile_id: str) -> Mapping[str, Mapping[str, str]] | None:
+    """Installed card slots for Draft validation. Mesh files remain live."""
+    return _profile_selections()[3].get(profile_id)
+
+
 @cache
 def _profile_selections() -> tuple[
-    frozenset[str], Mapping[str, tuple[str, ...]], Mapping[str, str]
+    frozenset[str], Mapping[str, tuple[str, ...]], Mapping[str, str],
+    Mapping[str, Mapping[str, Mapping[str, str]]],
 ]:
     """Read the installed catalog once, outside repeated Draft projections."""
 
@@ -204,7 +211,11 @@ def _profile_selections() -> tuple[
         for model in descriptors
         if model.get("kind") == "sensor" and isinstance(model.get("sensor"), str)
     }
-    return tools, MappingProxyType(offers), MappingProxyType(sensors)
+    jaws = {
+        model["id"]: model["gripper"]["jaw_slots"] for model in descriptors
+        if model["id"] in tools and model.get("gripper", {}).get("jaw_slots")
+    }
+    return tools, MappingProxyType(offers), MappingProxyType(sensors), MappingProxyType(jaws)
 
 
 def _arm_row(
@@ -645,6 +656,9 @@ def _profiles() -> tuple[list[str], dict[str, str], dict[str, dict[str, Any]]]:
             ], key=lambda target: target["commandTargetId"]),
             "collisionBodyTargets": _collision_body_targets(component_type),
         }
+        slots = descriptor.get("gripper", {}).get("jaw_slots")
+        if slots:
+            model_facts["jawSlots"] = slots
         has_motion_target = _has_motion_target(component_type)
         if has_motion_target is not None:
             model_facts["hasMotionTarget"] = has_motion_target
@@ -728,6 +742,10 @@ def _located_rows(
                 resolve_source_reference(reference, project_root=scenario_root)
             )
         }
+    for mesh in jaw_meshes(located):
+        mesh["path"] = rebase_scene_mesh_path(
+            mesh["path"], source_project_folder=scenario_root, destination_project_folder=None
+        )
     # A perception workpiece mesh (a scene mesh path) becomes absolute too.
     for model in perception_workpiece_models(located):
         model["mesh_resource_uri"] = rebase_scene_mesh_path(

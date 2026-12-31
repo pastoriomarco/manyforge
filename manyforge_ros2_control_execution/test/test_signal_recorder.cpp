@@ -822,11 +822,12 @@ TEST(SeqRingTest, ReadsOnlyRowsStillHeldAndNeverATornRow) {
     for (std::uint64_t i = 0; !stop.load(); ++i)
       busy.Write(std::array<std::uint64_t, 3U>{i, i, i});
   });
+  // The reads can end before the writer thread has started.
+  while (busy.Written() == 0U)
+    std::this_thread::yield();
   std::uint64_t seen = 0;
   for (int pass = 0; pass < 200000; ++pass) {
     const auto written = busy.Written();
-    if (written == 0U)
-      continue;
     if (busy.Read(written - 1U, row)) {
       EXPECT_EQ(row[0], row[1]);
       EXPECT_EQ(row[1], row[2]);

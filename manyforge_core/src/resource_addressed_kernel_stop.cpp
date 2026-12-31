@@ -1170,7 +1170,10 @@ std::uint32_t ResourceAddressedExecutionKernel::request_stop_locked(const StopRe
         mark_component(participant.binding.value().controllable_component_id.value());
         if (stop.phase == StopPhase::kStopping) {
           // Covered, not restarted: only attribution rises.
-          if (attribution_less(stop.attribution, rank)) stop.attribution = rank;
+          if (attribution_less(stop.attribution, rank)) {
+            stop.attribution = rank;
+            mark_recovery_assessment_locked(operation);
+          }
           participant.stop_work.ends_move = participant.stop_work.ends_move && request.ends_move;
           if (record.covered_count < record.covered.size()) {
             auto& entry = record.covered[record.covered_count++];

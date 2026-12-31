@@ -33,16 +33,10 @@ Value Numbers(std::initializer_list<double> values) {
   return Value(std::move(result));
 }
 
-Value Simulation(bool relative = false) {
+Value Simulation() {
   Object simulation{{"poll_period_ms", Value(250.0)},
                     {"source_coordinate_frame_id", Value("universe")},
                     {"target_frame_id", Value("universe")}};
-  if (relative)
-    simulation.emplace_back(
-        "relative_reference",
-        Value(Object{{"entity", Value("/World/robot/tool_base")},
-                     {"link", Value("tool_link")},
-                     {"source_header_frame_id", Value("gripper_frame")}}));
   return Value(std::move(simulation));
 }
 
@@ -267,8 +261,6 @@ TEST(ActivationPoseSource, ModelFreeComponentCompilesToOneProviderDomain) {
   EXPECT_EQ(entities[1].find_object_member("source_header_frame_id")
                 ->as_string(),
             "tcp_frame");
-  // Overlay rows never carry the gripper reference.
-  EXPECT_EQ(entities[1].find_object_member("relative_references"), nullptr);
   EXPECT_EQ(contract::find_pose_source(
                 configuration, c::ControllableComponentId("scene_objects")),
             &source);
@@ -280,7 +272,7 @@ TEST(ActivationPoseSource, ModelFreeComponentCompilesToOneProviderDomain) {
 TEST(ActivationPoseSource, AbsentJointStateDecodesAsNone) {
   const auto materialized = Materialize(
       Intent(Array{PoseSource("scene_objects",
-                              Object{{"simulation", Simulation(false)}})},
+                              Object{{"simulation", Simulation()}})},
              Array{EntityLink("box", "observe_only")}));
   ASSERT_NE(materialized.bundle, nullptr);
   const auto &graph = materialized.bundle->value().cell_graph;
@@ -291,13 +283,6 @@ TEST(ActivationPoseSource, AbsentJointStateDecodesAsNone) {
   EXPECT_FALSE(source.joint_state.has_value());
   ASSERT_EQ(source.bindings.size(), 1U);
   EXPECT_EQ(source.bindings.front().lifetime_ns, 1'000'000'000LL);
-  // No relative reference on the component: none in the expanded row.
-  EXPECT_EQ(source.observer_configuration
-                .find_object_member("simulation_entities")
-                ->as_array()
-                .front()
-                .find_object_member("relative_references"),
-            nullptr);
 }
 
 TEST(ActivationPoseSource, Detection3dLinkExpandsWithTheComponentTopic) {
@@ -350,9 +335,9 @@ TEST(ActivationPoseSource, InvalidLinksAndComponentsAreRefused) {
   const auto refused = [](const Value &authored, std::string_view identity) {
     EXPECT_EQ(Refusal(authored), identity);
   };
-  const auto simulated = [](bool relative = false) {
+  const auto simulated = []() {
     return Array{PoseSource("scene_objects",
-                            Object{{"simulation", Simulation(relative)}})};
+                            Object{{"simulation", Simulation()}})};
   };
   const auto detected = [] {
     return Array{
@@ -367,15 +352,6 @@ TEST(ActivationPoseSource, InvalidLinksAndComponentsAreRefused) {
   refused(Intent(Array{PoseSource("scene_objects",
                                   Object{{"robot_overlay", Overlay()}})}),
           "simulation");
-  refused(Intent(simulated(false),
-                 Array{EntityLink("box", "continuous_relative_to_attached")}),
-          "simulation.relative_references");
-  // A legacy source-wide reference cannot be mapped without a gripper target.
-  refused(Intent(simulated(true), Array{EntityLink("box", "continuous")}),
-          "simulation.relative_reference");
-  refused(Intent(detected(),
-                 Array{DetectionLink("part", "continuous_relative_to_attached")}),
-          "policies.scene_pose_sources.apply_policy");
   refused(Intent(simulated(), Array{EntityLink("box", "continuous"),
                                     EntityLink("box", "observe_only")}),
           "policies.scene_pose_sources[1].scene_resource_id");

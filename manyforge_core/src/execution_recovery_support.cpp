@@ -75,8 +75,6 @@ const char* recovery_action_name(RecoveryAction action) {
       return "replan_from_stopped_state";
     case RecoveryAction::kResetCycle:
       return "reset_cycle";
-    case RecoveryAction::kCloseOperation:
-      return "close_operation";
   }
   return "unknown";
 }
@@ -530,7 +528,6 @@ KernelRecoveryAssessmentDTO build_recovery_assessment(const RecoveryAuthorityCap
       !assessment.retry_admissible && assessment.eligible_close) {
     assessment.status = RecoveryAssessmentStatus::kActionRequired;
     assessment.reason_code = "contained_failure_acknowledgement_required";
-    assessment.allowed_actions.push_back(RecoveryAction::kCloseOperation);
   }
   finish_assessment(assessment, previous_revision);
   return assessment;
@@ -631,12 +628,7 @@ RecoveryAdmissionDecision evaluate_recovery_admission(
   }
   const auto allowed = std::find(assessment.allowed_actions.begin(),
                                  assessment.allowed_actions.end(), request.action);
-  const bool close = request.action == RecoveryAction::kCloseOperation;
-  if (close && (!assessment.eligible_close || request.fresh_motion_attempt)) {
-    decision.rejection_reason = reason_codes::kRecoveryActionNotAllowed;
-    return decision;
-  }
-  if (!close && assessment.status != RecoveryAssessmentStatus::kRetryReady &&
+  if (assessment.status != RecoveryAssessmentStatus::kRetryReady &&
       assessment.status != RecoveryAssessmentStatus::kActionRequired) {
     if (assessment.reason_code.empty()) {
       decision.rejection_reason = reason_codes::kRecoveryStopNotCertified;
@@ -645,7 +637,7 @@ RecoveryAdmissionDecision evaluate_recovery_admission(
     }
     return decision;
   }
-  if (!close && allowed == assessment.allowed_actions.end()) {
+  if (allowed == assessment.allowed_actions.end()) {
     decision.rejection_reason = reason_codes::kRecoveryActionNotAllowed;
     return decision;
   }
@@ -659,6 +651,23 @@ RecoveryAdmissionDecision evaluate_recovery_admission(
   }
   decision.admitted = true;
   return decision;
+}
+
+RecoveryAdmissionDecision evaluate_close_admission(const KernelCloseRequestDTO& request,
+                                                   const KernelRecoveryAssessmentDTO& assessment) {
+  const auto rejected = [](const std::string_view reason) {
+    return RecoveryAdmissionDecision{false, reason};
+  };
+  if (request.expected_control_command_epoch != assessment.control_command_epoch)
+    return rejected(reason_codes::kRecoveryStaleEpoch);
+  if (request.expected_assessment_revision
+          ? *request.expected_assessment_revision != assessment.assessment_revision
+          : assessment.execution_state == ExecutionState::kInterventionRequired)
+    return rejected(reason_codes::kRecoveryStaleAssessment);
+  if (!assessment.eligible_close) return rejected(reason_codes::kRecoveryActionNotAllowed);
+  if (request.expected_execution_id != assessment.execution_id)
+    return rejected(reason_codes::kRecoveryExecutionChanged);
+  return RecoveryAdmissionDecision{true, {}};
 }
 
 namespace {
@@ -675,15 +684,15 @@ template <typename Enum, std::size_t Count>
   return std::nullopt;
 }
 
-}  // namespace
-
-ErrorDTO recovery_action_rejection_error(const KernelRecoveryActionRequestDTO& request,
-                                         const KernelRecoveryAssessmentDTO& assessment,
-                                         std::string_view rejection_reason) {
+/// `command`: the recovery action's name, or the close's.
+template <typename Request>
+[[nodiscard]] ErrorDTO rejection_error(const Request& request, const char* command,
+                                       const KernelRecoveryAssessmentDTO& assessment,
+                                       std::string_view rejection_reason) {
   using Arm = link::ErrorDetailsRecoveryT;
   Arm details;
   details.request_key = RequestKeyText(request.request_key);
-  details.action = recovery_action_name(request.action);
+  details.action = command;
   details.principal_id = request.principal_id;
   details.expected_assessment_revision = request.expected_assessment_revision;
   details.current_assessment_revision = assessment.assessment_revision;
@@ -724,6 +733,21 @@ ErrorDTO recovery_action_rejection_error(const KernelRecoveryActionRequestDTO& r
     error.reason = *typed;
   }
   return error;
+}
+
+}  // namespace
+
+ErrorDTO recovery_action_rejection_error(const KernelRecoveryActionRequestDTO& request,
+                                         const KernelRecoveryAssessmentDTO& assessment,
+                                         std::string_view rejection_reason) {
+  return rejection_error(request, recovery_action_name(request.action), assessment,
+                         rejection_reason);
+}
+
+ErrorDTO close_rejection_error(const KernelCloseRequestDTO& request,
+                               const KernelRecoveryAssessmentDTO& assessment,
+                               std::string_view rejection_reason) {
+  return rejection_error(request, "close_operation", assessment, rejection_reason);
 }
 
 }  // namespace manyforge::core

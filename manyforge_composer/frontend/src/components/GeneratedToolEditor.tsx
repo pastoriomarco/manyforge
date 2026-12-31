@@ -50,7 +50,7 @@ type Path = Array<string | number>;
 type Refusal = { code: string; message: string; field: string | null } | null;
 
 /** Edit context shared by the sections: the parameters, how to change them, the refusal. */
-interface Edit {
+export interface Edit {
   parameters: JsonObject;
   disabled: boolean;
   refusal: Refusal;
@@ -103,8 +103,8 @@ function NumberField({ edit, label, path, unit, min, exclusiveMin, optional }: {
   );
 }
 
-function Vector({ edit, label, path, values, unit, onCommit }: {
-  edit: Edit; label: string; path: Path; values: number[]; unit: string;
+export function Vector({ edit, label, path, values, unit, exclusiveMin, onCommit }: {
+  edit: Edit; label: string; path: Path; values: number[]; unit: string; exclusiveMin?: number;
   onCommit: (values: [number, number, number]) => void;
 }) {
   return (
@@ -112,7 +112,7 @@ function Vector({ edit, label, path, values, unit, onCommit }: {
       <legend>{label}</legend>
       {(['x', 'y', 'z'] as const).map((axis, index) => (
         <NumberDraft key={axis} label={`${label} ${axis}`} value={values[index] ?? 0} unit={unit}
-          disabled={edit.disabled} onCommit={(next) => {
+          disabled={edit.disabled} exclusiveMin={exclusiveMin} onCommit={(next) => {
             const copy = [values[0] ?? 0, values[1] ?? 0, values[2] ?? 0] as [number, number, number];
             copy[index] = next;
             onCommit(copy);
@@ -123,7 +123,7 @@ function Vector({ edit, label, path, values, unit, onCommit }: {
   );
 }
 
-function Pose({ edit, label, path }: { edit: Edit; label: string; path: Path }) {
+export function Pose({ edit, label, path }: { edit: Edit; label: string; path: Path }) {
   const { position, rpy } = poseFields(at(edit.parameters, path));
   return (
     <div className="deployment-focused-form-grid">
@@ -163,12 +163,12 @@ function geometryKind(geometry: JsonValue | undefined): GeometryKind | null {
   return (GEOMETRY_KINDS as readonly string[]).includes(kind) ? kind as GeometryKind : null;
 }
 
-function MeshPath({ edit, path }: { edit: Edit; path: Path }) {
+export function MeshPath({ edit, path, label = 'Mesh path' }: { edit: Edit; path: Path; label?: string }) {
   const [browserOpen, setBrowserOpen] = useState(false);
   const { meshFolder } = edit;
   return (
     <>
-      <Text edit={edit} label="Mesh path" path={path}
+      <Text edit={edit} label={label} path={path}
         validate={(value) => (/\.(stl|dae)$/i.test(value.trim()) ? null : 'Name an .stl or .dae file.')} />
       <button
         type="button"

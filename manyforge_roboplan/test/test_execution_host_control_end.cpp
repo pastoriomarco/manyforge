@@ -83,10 +83,9 @@ struct ExecutionHostControlEndTestAccess {
     flatbuffers::FlatBufferBuilder fbb;
     return surface.SendResponse(client, fbb, reply, std::nullopt);
   }
-  /// One request on the observation lane (`read_stop`, OD-537), as its
-  /// thread serves it.
-  static void ServeObservation(ExecutionCommandSurface &surface, FileDescriptor &client) {
-    static_cast<void>(surface.ServeRequest(client, CommandLane::kObservation, {}));
+  /// Serve one Stop status read on the component lane.
+  static void ServeComponent(ExecutionCommandSurface &surface, FileDescriptor &client) {
+    static_cast<void>(surface.ServeRequest(client, CommandLane::kComponent, {}));
   }
   /// The held Stop reads' two threads, as Run starts them.
   static std::array<std::jthread, 2> StartHeldStopReads(ExecutionCommandSurface &surface) {
@@ -241,35 +240,43 @@ void CheckRetirement(const ResetTiming timing) {
   const auto last = [&] {
     return link::GetL1Frame(rows.back().data())->message_as_fact()->fact_as_operation_assessment()->value();
   };
-  auto &assessment = participant.recovery_assessment;
   publisher.BindOperation(1U, id.value());
+  std::uint64_t waiting_revision{};
   if (timing != ResetTiming::StartsStop) {
-    const auto decided = assessment;  // the participant's actual Stop decision
+    const auto decided = participant.get_recovery_assessment();  // its actual Stop decision
     ASSERT_EQ(decided.status, core::RecoveryAssessmentStatus::kRetryReady);
-    assessment.assessment_revision = 4U;
-    assessment.status = core::RecoveryAssessmentStatus::kWaiting;
-    assessment.retry_admissible = false;
-    assessment.allowed_actions = {core::RecoveryAction::kResetCycle};
-    assessment.stronger_authority_active = timing == ResetTiming::DuringAuthority;
-    assessment.reason_code = assessment.stronger_authority_active ? "stronger_authority_active"
-                                                                : "terminal_cleanup_pending";
+    participant.change_recovery_assessment([&](auto &stored) {
+      stored.assessment_revision = decided.assessment_revision + 1U;
+      stored.status = core::RecoveryAssessmentStatus::kWaiting;
+      stored.retry_admissible = false;
+      stored.allowed_actions = {core::RecoveryAction::kResetCycle};
+      stored.stronger_authority_active = timing == ResetTiming::DuringAuthority;
+      stored.reason_code = stored.stronger_authority_active ? "stronger_authority_active"
+                                                            : "terminal_cleanup_pending";
+    });
+    const auto waiting = published_recovery(*kernel, id);
+    ASSERT_TRUE(waiting.ok()) << core::ErrorJson(waiting.error());
+    waiting_revision = waiting.value().assessment.assessment_revision;
     publisher.RunOnce();
     ASSERT_EQ(rows.size(), 1U);
     ASSERT_TRUE(last()->resident());
     ASSERT_NE(last()->recovery_assessment(), nullptr);
     ASSERT_EQ(last()->recovery_assessment()->status(), link::RecoveryAssessmentStatus::waiting);
-    ASSERT_EQ(last()->recovery_assessment()->assessment_revision(), 4U);
+    ASSERT_EQ(last()->recovery_assessment()->assessment_revision(), waiting_revision);
     // No host read between decision and retirement. In the late cases
     // Reset itself finishes cleanup before the participant returns Idle.
-    const auto decide = [&assessment, decided] {
-      assessment = decided;
-      assessment.assessment_revision = 5U;
+    const auto decide = [&participant, decided] {
+      participant.change_recovery_assessment([&](auto &stored) {
+        stored = decided;
+        stored.assessment_revision = decided.assessment_revision + 2U;
+      });
     };
     if (timing == ResetTiming::AfterDecision)
       decide();
     else
       participant.reset_effect_hook = decide;
   } else {
+    ASSERT_TRUE(published_recovery(*kernel, id).ok());
     publisher.RunOnce();
     ASSERT_EQ(rows.size(), 1U);
     ASSERT_TRUE(last()->resident());
@@ -284,10 +291,11 @@ void CheckRetirement(const ResetTiming timing) {
   const auto retired = kernel->get_operation_projection(id);
   ASSERT_TRUE(retired.ok());
   ASSERT_TRUE(retired.value().operation.stop_event_id);
-  ASSERT_NE(retired.value().retirement_recovery, nullptr);
-  EXPECT_EQ(retired.value().retirement_recovery->operation_revision,
+  ASSERT_NE(retired.value().recovery, nullptr);
+  EXPECT_EQ(retired.value().recovery->operation_revision,
             retired.value().operation.operation_revision);
-  participant.recovery_assessment = core::KernelRecoveryAssessmentDTO{};
+  participant.change_recovery_assessment(
+      [](auto &stored) { stored = core::KernelRecoveryAssessmentDTO{}; });
   ASSERT_TRUE(wait_until([&] {
     publisher.RunOnce();
     return rows.size() >= 2U;
@@ -301,7 +309,9 @@ void CheckRetirement(const ResetTiming timing) {
   EXPECT_EQ(decided->status(), link::RecoveryAssessmentStatus::retry_ready);
   EXPECT_EQ(decided->recovery_class(), link::RecoveryClass::ordinary_operator_stop);
   if (timing != ResetTiming::StartsStop) {
-    EXPECT_EQ(decided->assessment_revision(), 5U);
+    EXPECT_EQ(decided->assessment_revision(),
+              retired.value().recovery->assessment.assessment_revision);
+    EXPECT_GT(decided->assessment_revision(), waiting_revision);
   }
   core::execution_fact_marks().Post(core::kFactMarkOperations);
   publisher.RunOnce();
@@ -1162,9 +1172,9 @@ TEST(ExecutionReplyTyped, AnOversizedReplyIsRefusedWithTheCellAdmissionCommand) 
 
 // OD-499 (48): a held `read_stop` (it names the state its client knows) is
 // answered once the Stop's state differs, woken by the Kernel's change, off
-// the observation lane (OD-537; W2-STOP-1); at once when it already differs;
-// a read without a known state is answered at once; a closed connection ends
-// a held read.
+// the component lane. An already changed state is returned at once.
+// A read without a known state returns immediately. Closing the connection
+// ends a held read.
 std::vector<std::uint8_t> ReadStopFrame(const std::uint64_t event_id,
                                         const std::optional<link::StopStatusState> known) {
   flatbuffers::FlatBufferBuilder fbb;
@@ -1192,7 +1202,7 @@ struct StopReadClient {
     ::setsockopt(client.get(), SOL_SOCKET, SO_RCVTIMEO, &bound, sizeof(bound));
     EXPECT_EQ(::send(client.get(), frame.data(), frame.size(), MSG_NOSIGNAL),
               static_cast<ssize_t>(frame.size()));
-    ExecutionHostControlEndTestAccess::ServeObservation(surface, server);
+    ExecutionHostControlEndTestAccess::ServeComponent(surface, server);
   }
   /// Whether an answer is already there (never waits).
   [[nodiscard]] bool Answered() const {
@@ -1247,7 +1257,7 @@ TEST(HeldStopRead, IsAnsweredWhenTheStopCompletesAndAtOnceWhenItAlreadyDiffers) 
   EXPECT_EQ(plain.State(), pending);
   StopReadClient differs(surface, ReadStopFrame(event, complete));
   EXPECT_EQ(differs.State(), pending);
-  // Known pending: held; the observation lane is free (the connection was handed over).
+  // Known pending: held; the component lane is free (the connection was handed over).
   StopReadClient held(surface, ReadStopFrame(event, pending));
   EXPECT_FALSE(held.server);
   EXPECT_EQ(ExecutionHostControlEndTestAccess::HeldStopReads(surface), 1U);
@@ -1256,7 +1266,7 @@ TEST(HeldStopRead, IsAnsweredWhenTheStopCompletesAndAtOnceWhenItAlreadyDiffers) 
   ASSERT_TRUE(wait_stop_complete(*kernel, stopped.event_id));
   EXPECT_EQ(held.State(), complete);
   EXPECT_TRUE(wait_until([&] { return ExecutionHostControlEndTestAccess::HeldStopReads(surface) == 0U; }));
-  // Already complete, known pending: at once, on the observation lane.
+  // Already complete, known pending: at once, on the component lane.
   StopReadClient done(surface, ReadStopFrame(event, pending));
   EXPECT_EQ(done.State(), complete);
 }

@@ -16,7 +16,6 @@ _DEFAULT = {
     "raise_alarm": True,
     "stop_motion": True,
     "set_key": None,
-    "detach": True,
 }
 
 
@@ -84,6 +83,14 @@ def test_omitted_response_keeps_defaults_and_legacy_program_shape() -> None:
     assert "on_grasp_lost" not in attach["parameters"]
 
 
+def test_estimated_detach_is_optional() -> None:
+    policy = {"detach_on_overclose": True}
+    parsed = _program(on_grasp_lost=policy)
+    assert _attach(parsed.to_dict())["parameters"]["on_grasp_lost"] == policy
+    with pytest.raises(ProgramValidationError):
+        _program(on_grasp_lost={"detach_on_overclose": "yes"})
+
+
 def test_set_key_requires_a_declared_writable_bool_key() -> None:
     _program(
         keys=(_key("part_lost", "bool", initial=False),),
@@ -147,7 +154,6 @@ def test_response_flags_are_independent_when_alarm_is_disabled() -> None:
         on_grasp_lost={
             "raise_alarm": False,
             "stop_motion": False,
-            "detach": False,
         }
     )
 

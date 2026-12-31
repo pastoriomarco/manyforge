@@ -214,21 +214,6 @@ table ObservedPose {
   source_stamp_ns:ulong = null (nullable);
 }
 
-/// One reference-relative pose (DecodeReference SRP:178-222): exactly 8
-/// members; references unique by (controllable_component_id,
-/// command_target_id).
-table ObservedPoseReference {
-  coherent:bool;
-  command_target_id:string (required, capacity: 1024);
-  controllable_component_id:string (required, capacity: 1024);
-  entity:string (required, capacity: 1024);
-  gripper_link:string (required, capacity: 1024);
-  link:string (required, capacity: 1024);
-  /// Exactly {position_m[3], orientation_xyzw[4]} or null.
-  pose_in_reference:PlacementPose (nullable);
-  source_header_frame_id:string (required, capacity: 1024);
-}
-
 table Detection3dPoseObservation {
   pose:ObservedPose (required);
   source:Detection3dPoseSource (required);
@@ -237,20 +222,15 @@ table SimulationEntityPoseObservation {
   pose:ObservedPose (required);
   source:SimulationPoseSource (required);
 }
-table ReferencedSimulationEntityPoseObservation {
-  pose:ObservedPose (required);
-  references:[ObservedPoseReference] (required);   // non-empty
-  source:SimulationPoseSource (required);
-}
 /// The observation kind (SRP:226-240), discriminated by `kind`.
+// Tag 3 is retired. Assign the next kind an explicit value of 4.
 union PoseObservationKind {
   detection3d_pose:Detection3dPoseObservation,
-  simulation_entity_pose:SimulationEntityPoseObservation,
-  simulation_entity_pose_with_references:ReferencedSimulationEntityPoseObservation (json: "simulation_entity_pose_with_references.v1")
+  simulation_entity_pose:SimulationEntityPoseObservation
 }
 
 /// manyforge.ros_pose_observation.v2 (SRP:31-32, DecodePose SRP:224-250):
-/// 4 members, 5 with references. Producer: ROS pose sources
+/// Four members. Producer: ROS pose sources
 /// (manager_scene_runtime.py:55-72, 545-550). Today the Manager stores the
 /// payload unread and decodes it only when it is applied
 /// (scene_runtime_pose_projector.cpp:224-250; I-216); typed, a malformed

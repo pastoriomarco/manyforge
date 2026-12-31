@@ -22,7 +22,7 @@
 #
 # Build (context = the ManyForge checkout; on the Thor, JetPack 7.2, arm64):
 #   docker buildx build -f Dockerfile.perception-isaac-ros \
-#     -t isaac-ros-perception-slim:0.5.0 --load .
+#     -t isaac-ros-perception-slim:0.5.1 --load .
 # (the repository name the container starter allows for the perception template;
 # the product version is the tag, the Isaac ROS release is in this file)
 #
@@ -46,14 +46,17 @@ ARG ISAAC_ROS_DEB_VERSION=5.1.0-0noble.20261116021426000
 # FoundationPose pulls the DNN image encoder, image processing, tensor
 # processing and TensorRT nodes; yolov8 gives YoloV8DecoderNode (the box
 # detector kind, OD-472 X2). RealSense millimetre depth is converted by the
-# sequencer (no depth-image-proc).
+# sequencer (no depth-image-proc). The base's own ROS packages are updated in
+# the same step: the repository serves only its newest build, and packages of
+# two builds do not load together.
 RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
     set -eu; \
     test "${ROS_DISTRO:-lyrical}" = lyrical; \
     apt-get update; \
     apt-get install -y --no-install-recommends \
       "ros-lyrical-isaac-ros-foundationpose=${ISAAC_ROS_DEB_VERSION}" \
-      "ros-lyrical-isaac-ros-yolov8=${ISAAC_ROS_DEB_VERSION}"; \
+      "ros-lyrical-isaac-ros-yolov8=${ISAAC_ROS_DEB_VERSION}" \
+      "?and(?upgradable,?name(^ros-lyrical-))"; \
     rm -rf /var/lib/apt/lists/*
 COPY manyforge_perception_interfaces /tmp/mf_ws/src/manyforge_perception_interfaces
 COPY manyforge_perception_provider /tmp/mf_ws/src/manyforge_perception_provider
@@ -85,5 +88,7 @@ ENV ROS_DISTRO=${ROS_DISTRO} \
     PATH=/usr/local/cuda/bin:/usr/src/tensorrt/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
     LANG=C.UTF-8
 LABEL org.opencontainers.image.title="ManyForge perception (Isaac ROS)"
+# ros2 launch shuts its nodes down on SIGINT only.
+STOPSIGNAL SIGINT
 ENTRYPOINT ["/usr/local/bin/manyforge_perception_entrypoint.sh"]
 CMD ["bash"]

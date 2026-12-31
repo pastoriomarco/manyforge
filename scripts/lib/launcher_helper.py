@@ -27,43 +27,28 @@ from scripts.lib import workbench_session
 from scripts.lib.export_retention import run_session
 
 
-def _validate_site_project_folders(site_path: Path) -> tuple[list[str], list[str], str]:
-    """Read site settings disk limits and project folders; return (folders, roots, mappings_json)."""
+def _validate_site_folders(site_path: Path) -> tuple[list[str], list[str], str, list[str]]:
+    """Read project mappings and model folders from the same site document."""
     try:
         if not os.path.isabs(str(site_path)):
             raise ValueError("site settings path must be absolute")
         site = run_session.read_site_document(site_path)
         run_session.site_disk_limits(site)
-        folders = site.get("project_folders", [])
-        if not isinstance(folders, list):
-            raise ValueError("project_folders must be a list of absolute host paths")
-        seen: set[str] = set()
-        validated: list[str] = []
+        folders = run_session.site_folders(site, "project_folders")
         roots: list[str] = []
         taken: set[str] = set()
         mappings: list[dict[str, str]] = []
         for folder in folders:
-            if not isinstance(folder, str) or not os.path.isabs(folder):
-                raise ValueError(f"project folder must be an existing absolute directory: {folder!r}")
-            if folder in seen:
-                raise ValueError(f"project_folders repeats {folder!r}")
-            seen.add(folder)
             name = os.path.basename(os.path.normpath(folder)) or "/"
-            if ":" in folder or "," in name or name != name.strip():
-                raise ValueError(
-                    f"unsupported project folder {folder!r}: paths cannot contain ':', "
-                    "and folder names cannot contain ',' or start or end with whitespace; rename the folder"
-                )
             project_root = f"/projects/{name}"
             suffix = 2
             while project_root in taken:
                 project_root = f"/projects/{name}-{suffix}"
                 suffix += 1
             taken.add(project_root)
-            validated.append(folder)
             roots.append(project_root)
             mappings.append({"hostPath": folder, "containerPath": project_root})
-        return validated, roots, json.dumps(mappings, separators=(",", ":"))
+        return folders, roots, json.dumps(mappings, separators=(",", ":")), site.get("model_folders", [])
     except (OSError, ValueError, TypeError, AttributeError) as error:
         print(f"project_folder_invalid: {error}", file=sys.stderr)
         raise SystemExit(64)
@@ -119,9 +104,10 @@ def _cmd_start_prep(args: argparse.Namespace) -> int:
 
     folders: list[str] = []
     roots: list[str] = []
+    models: list[str] = []
     mappings_json = ""
     if args.site_settings is not None:
-        folders, roots, mappings_json = _validate_site_project_folders(args.site_settings)
+        folders, roots, mappings_json, models = _validate_site_folders(args.site_settings)
 
     if "running_inspect" in blocks and blocks["running_inspect"].strip():
         try:
@@ -194,12 +180,14 @@ def _cmd_start_prep(args: argparse.Namespace) -> int:
         print("development_workbench_session_unavailable: " + str(error)[:1024], file=sys.stderr)
         return 69
 
-    # Emit NUL-delimited project records so host bash parses arbitrary paths without host python3:
-    # record 0: mappings_json, then pairs of (host_folder, container_root).
+    # NUL-delimited mappings JSON followed by (host folder, project root)
+    # pairs. Model folders have no Composer project root.
     out = sys.stdout.buffer
     out.write(mappings_json.encode("utf-8") + b"\0")
     for folder, root_path in zip(folders, roots):
         out.write(os.fsencode(folder) + b"\0" + os.fsencode(root_path) + b"\0")
+    for folder in models:
+        out.write(os.fsencode(folder) + b"\0\0")
     out.flush()
     return 0
 

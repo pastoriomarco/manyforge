@@ -345,34 +345,65 @@ core::ProgramSignalReferenceDTO DecodeSignal(const link::SignalReference &value)
 
 /// A direct component, scene, or inline-pose reference.
 core::ReferenceDTO DecodeReference(const link::MotionReference type, const void *value) {
+  const auto aligned = [](const link::VerticalAlignment *a, core::ReferenceDTO ref) {
+    if (!a) return ref;
+    if ((a->axis() != link::ReferenceAxis::x && a->axis() != link::ReferenceAxis::y) ||
+        (a->mode() != link::AlignmentMode::slope_matched && a->mode() != link::AlignmentMode::straight_down))
+      RefuseField("motion.reference.vertical_alignment", core::ProblemKind::invalid_value);
+    using Alignment = core::VerticalAlignmentDTO;
+    ref.vertical_alignment = Alignment{
+        a->axis() == link::ReferenceAxis::x ? Alignment::Axis::kX : Alignment::Axis::kY,
+        a->mode() == link::AlignmentMode::straight_down ? Alignment::Mode::kStraightDown
+                                                       : Alignment::Mode::kSlopeMatched,
+        a->roll_deg().value_or(0.0)};
+    return ref;
+  };
   switch (type) {
-    case link::MotionReference::cell_frame:
-      return core::ReferenceDTO(core::ReferenceDTO::Type::kCellFrame, std::string{});
-    case link::MotionReference::component_frame:
-      return core::ReferenceDTO(
-          DecodeFrame(*static_cast<const link::ComponentFrameReference *>(value)->frame()));
-    case link::MotionReference::component_body: {
-      const auto &body = *static_cast<const link::ComponentBodyReference *>(value)->body();
-      return core::ReferenceDTO(core::ProgramCollisionBodyReferenceDTO{
-          core::ControllableComponentId(Str(body.component_id(), "component_id")),
-          core::CollisionBodyRoleId(Str(body.collision_body_id(), "collision_body_id"))});
+    case link::MotionReference::cell_frame: {
+      const auto *arm = static_cast<const link::MotionCellFrameReference *>(value);
+      return aligned(arm->vertical_alignment(), core::ReferenceDTO(core::ReferenceDTO::Type::kCellFrame, std::string{}));
     }
-    case link::MotionReference::scene_resource:
-      return core::ReferenceDTO(
+    case link::MotionReference::component_frame: {
+      const auto *arm = static_cast<const link::MotionComponentFrameReference *>(value);
+      return aligned(arm->vertical_alignment(), core::ReferenceDTO(
+          DecodeFrame(*arm->frame())));
+    }
+    case link::MotionReference::component_body: {
+      const auto *arm = static_cast<const link::ComponentBodyReference *>(value);
+      const auto &body = *arm->body();
+      return aligned(arm->vertical_alignment(), core::ReferenceDTO(core::ProgramCollisionBodyReferenceDTO{
+          core::ControllableComponentId(Str(body.component_id(), "component_id")),
+          core::CollisionBodyRoleId(Str(body.collision_body_id(), "collision_body_id"))}));
+    }
+    case link::MotionReference::scene_resource: {
+      const auto *arm = static_cast<const link::MotionSceneResourceReference *>(value);
+      return aligned(arm->vertical_alignment(), core::ReferenceDTO(
           core::ReferenceDTO::Type::kSceneResource,
-          Str(static_cast<const link::SceneResourceReference *>(value)->scene_resource_id(),
-              "scene_resource_id"));
-    case link::MotionReference::runtime_object:
-      return core::ReferenceDTO(
+          Str(arm->scene_resource_id(),
+              "scene_resource_id")));
+    }
+    case link::MotionReference::runtime_object: {
+      const auto *arm = static_cast<const link::RuntimeObjectReference *>(value);
+      return aligned(arm->vertical_alignment(), core::ReferenceDTO(
           core::ReferenceDTO::Type::kRuntimeObject,
-          Str(static_cast<const link::RuntimeObjectReference *>(value)->runtime_object_id(),
-              "runtime_object_id"));
-    case link::MotionReference::pose:
-      return core::ReferenceDTO(DecodePose(*static_cast<const link::PoseReference *>(value)->pose()));
+          Str(arm->runtime_object_id(),
+              "runtime_object_id")));
+    }
+    case link::MotionReference::pose: {
+      const auto *arm = static_cast<const link::PoseReference *>(value);
+      return aligned(arm->vertical_alignment(), core::ReferenceDTO(DecodePose(*arm->pose())));
+    }
     default:
       break;
   }
   RefuseField("motion.reference", core::ProblemKind::unsupported);
+}
+
+core::ReferenceDTO DecodeTransformFrame(const link::MotionReference type, const void *value) {
+  auto frame = DecodeReference(type, value);
+  if (frame.vertical_alignment)
+    RefuseField("frame_transform.vertical_alignment", core::ProblemKind::not_allowed);
+  return frame;
 }
 
 std::optional<core::ReferenceDTO> DecodeOptionalReference(const link::MotionReference type,
@@ -711,6 +742,7 @@ core::MotionParticipantIntentDTO DecodeMotionPayload(const link::MotionPayload &
     if (!(target_mode == core::MotionTargetModeDTO::kAbsolute &&
           (std::holds_alternative<core::PoseGoalDTO>(decoded_motion) ||
            std::holds_alternative<core::CartesianPathDTO>(decoded_motion)) &&
+          !goal_frame_reference->vertical_alignment &&
           goal_frame_reference->type != core::ReferenceDTO::Type::kPose))
       RefuseField("motion.goal_frame_reference", core::ProblemKind::mismatch);
   }
@@ -827,6 +859,10 @@ core::CapabilityCommandIntentDTO DecodeCapabilityCommandPayload(
   core::GripperPositionCommandValueDTO decoded_value{
       DecodeCoordinatePosition(command_value.position_type(), command_value.position()),
       std::move(max_effort)};
+  if (const auto *range = command_value.part_held()) {
+    decoded_value.part_held = core::PartHeldRangeDTO{range->min_position(), range->max_position(),
+                                                     range->expected_position()};
+  }
   const std::optional<double> completion_timeout_s =
       Finite(value.completion_timeout_s(), "completion_timeout_s");
 
@@ -925,6 +961,10 @@ core::PickCandidateSynthesisIntentDTO DecodePickSynthesis(const link::PickSynthe
   const auto min_tcp_z = OptFinite(value.min_tcp_z_m(), "min_tcp_z_m");
   if (!(translation_step > 0.0 && rotation_step > 0.0 && (!min_tcp_z.has_value() || *min_tcp_z >= 0.0)))
     RefuseField("pick.synthesis", core::ProblemKind::out_of_range);
+  std::optional<core::VerticalPlaneDTO> plane;
+  if (const auto *v = value.vertical_plane()) {
+    plane = core::VerticalPlaneDTO{v->include_straight_down(), v->max_roll_deg(), v->roll_step_deg()};
+  }
   return core::PickCandidateSynthesisIntentDTO{
       DecodePickEnvelope(*value.pick_offset_envelope()),
       DecodePickEnvelope(*value.approach_offset_envelope()),
@@ -936,7 +976,7 @@ core::PickCandidateSynthesisIntentDTO DecodePickSynthesis(const link::PickSynthe
       value.force_vertical_pick(),
       min_tcp_z,
       static_cast<std::size_t>(maximum),
-      strategy};
+      strategy, plane};
 }
 
 core::PickSequencePlanningIntentDTO DecodePickPlanningIntent(
@@ -1095,8 +1135,6 @@ core::RecoveryAction DecodeRecoveryAction(const link::RecoveryAction value) {
       return core::RecoveryAction::kRetryAfterSceneRepair;
     case link::RecoveryAction::replan_from_stopped_state:
       return core::RecoveryAction::kReplanFromStoppedState;
-    case link::RecoveryAction::close_operation:
-      return core::RecoveryAction::kCloseOperation;
     case link::RecoveryAction::reset_cycle:
       return core::RecoveryAction::kResetCycle;
     default:
@@ -1466,8 +1504,8 @@ Command QueryTarget(const link::QueryTargetCommand &command) {
           std::nullopt,
           std::nullopt,
           FrameTransformQuery{DecodePose(*query.pose()),
-                              DecodeReference(query.source_frame_type(), query.source_frame()),
-                              DecodeReference(query.target_frame_type(), query.target_frame()),
+                              DecodeTransformFrame(query.source_frame_type(), query.source_frame()),
+                              DecodeTransformFrame(query.target_frame_type(), query.target_frame()),
                               Member(echo, "pose"), Member(echo, "source_frame"),
                               Member(echo, "target_frame")}};
       return decoded;
@@ -2143,6 +2181,21 @@ Command DecodeCommand(const link::Command type, const void *body) {
       decoded.operation_recovery = DecodeOperationRecoveryRequest(*command.request());
       return decoded;
     }
+    case Command::close_operation: {
+      const auto &command = Body<link::CloseOperationCommand>(body);
+      host_detail::Command decoded{CommandKind::kCloseOperation};
+      decoded.operation_id = core::OperationNumber(Count(command.operation_id(), "operation_id", 1U));
+      decoded.expected_operation_revision = core::OperationRevision(
+          Count(command.expected_operation_revision(), "expected_operation_revision", 1U));
+      decoded.operation_close = core::KernelCloseRequestDTO{
+          Key(command.request_key(), "request_key"),
+          Str(command.principal_id(), "principal_id", true),
+          OptCount(command.expected_assessment_revision(), "expected_assessment_revision", 1U),
+          Count(command.expected_control_command_epoch(), "expected_control_command_epoch", 0U),
+          Count(command.expected_execution_id(), "expected_execution_id", 1U),
+          Str(command.reason(), "reason", true)};
+      return decoded;
+    }
     case Command::get_runtime_scale_control: {
       host_detail::Command decoded{CommandKind::kGetRuntimeScaleControl};
       decoded.runtime_scale_control_selector =
@@ -2380,7 +2433,7 @@ Command DecodeCommand(const link::Command type, const void *body) {
 }
 
 /// The in-memory Stop-progression read of the stable Kernel. It is served on
-/// the observation socket (OD-537), never on the ordinary one.
+/// the component socket, never on the ordinary one.
 [[nodiscard]] bool IsStopStatusRead(const CommandKind kind) noexcept {
   return kind == CommandKind::kReadStop;
 }

@@ -12,14 +12,13 @@ export interface GraspLostPolicy {
   raise_alarm: boolean;
   stop_motion: boolean;
   set_key: string | null;
-  detach: boolean;
+  detach_on_overclose?: boolean;
 }
 
 const DEFAULT_POLICY: GraspLostPolicy = {
   raise_alarm: true,
   stop_motion: true,
   set_key: null,
-  detach: true,
 };
 
 export const GRASP_LOST_KEY_SCHEMA: CatalogJsonSchema = {
@@ -38,19 +37,14 @@ export function graspLostPolicyValue(value: JsonValue | undefined): GraspLostPol
     raise_alarm: typeof row.raise_alarm === 'boolean' ? row.raise_alarm : DEFAULT_POLICY.raise_alarm,
     stop_motion: typeof row.stop_motion === 'boolean' ? row.stop_motion : DEFAULT_POLICY.stop_motion,
     set_key: typeof row.set_key === 'string' ? row.set_key : null,
-    detach: typeof row.detach === 'boolean' ? row.detach : DEFAULT_POLICY.detach,
+    ...(row.detach_on_overclose === true ? { detach_on_overclose: true } : {}),
   };
 }
 
 /** The whole policy with only `set_key` changed (a key created from the picker). */
 export function graspLostPolicyWithKey(current: JsonValue | undefined, key: string): JsonValue {
   const policy = graspLostPolicyValue(current);
-  return {
-    raise_alarm: policy.raise_alarm,
-    stop_motion: policy.stop_motion,
-    set_key: key,
-    detach: policy.detach,
-  };
+  return { ...policy, set_key: key };
 }
 
 /** Declared writable bool keys, and their picker choices grouped by namespace. */
@@ -105,8 +99,9 @@ export function GraspLostPolicyEditor({
     onCommit(next as unknown as JsonValue);
   };
 
-  const setBoolean = (field: 'raise_alarm' | 'stop_motion' | 'detach', checked: boolean) => {
+  const setBoolean = (field: 'raise_alarm' | 'stop_motion' | 'detach_on_overclose', checked: boolean) => {
     const next: GraspLostPolicy = { ...policy, [field]: checked };
+    if (field === 'detach_on_overclose' && !checked) delete next.detach_on_overclose;
     // The catalog/capture contract refuses the invalid alarm-without-Stop pair.
     // Keep the editor on the valid side of that rule as the user checks Alarm.
     if (field === 'raise_alarm' && checked) next.stop_motion = true;
@@ -184,10 +179,16 @@ export function GraspLostPolicyEditor({
         </div>
       )}
       <label>
-        <input type="checkbox" aria-label="Detach object on grasp loss" checked={policy.detach}
-          disabled={disabled} onChange={(event) => setBoolean('detach', event.target.checked)} />
-        Detach object
+        <input type="checkbox" aria-label="Detach if fingers close past the held range"
+          checked={policy.detach_on_overclose === true} disabled={disabled}
+          onChange={(event) => setBoolean('detach_on_overclose', event.target.checked)} />
+        Detach if fingers close past the held range
       </label>
+      {policy.detach_on_overclose && (
+        <p className="program-form-hint" role="note">
+          This uses the last carried Scene pose as an estimate. Without a pose, the part stays attached.
+        </p>
+      )}
       {error !== null && <p className="program-form-error inline-message severity-error" role="alert">{error}</p>}
     </fieldset>
   );

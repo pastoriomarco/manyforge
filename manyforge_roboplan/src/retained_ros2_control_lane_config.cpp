@@ -560,6 +560,7 @@ void configure_retained_mock_gripper_action(
   ros2_control_execution::Ros2GripperActionConfig gripper_config;
   // The stock parallel gripper action controller's ParallelGripperCommand action.
   gripper_config.transport_kind = "ros_gripper_command";
+  gripper_config.simulate_part_held = true;
   gripper_config.feedback_rate_hz = artifacts.gripper_feedback_rate_hz;
   gripper_config.action_name = retained_ros2_control_scoped_name(
       runtime_namespace, controller + "/gripper_cmd");

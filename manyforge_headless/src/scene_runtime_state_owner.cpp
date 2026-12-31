@@ -114,8 +114,7 @@ bool IsPending(const SceneInitializationState state) noexcept {
 }
 
 bool IsImmediatePosePolicy(const std::string_view policy_id) noexcept {
-  return policy_id == "continuous" || policy_id == "continuous_unattached" ||
-         policy_id == "continuous_relative_to_attached";
+  return policy_id == "continuous" || policy_id == "continuous_unattached";
 }
 
 CanonicalValue Number(const std::uint64_t value, const std::string_view label,
@@ -1041,8 +1040,9 @@ bool SceneRuntimeStateOwner::StorePoseReplayIfCurrent(
 }
 
 PoseSessionState SceneRuntimeStateOwner::ReadPoseSessions() const {
+  const auto now = Now();
   std::lock_guard lock(mutex_);
-  return {pose_observer_sessions_, pose_observation_replays_,
+  return {SnapshotLocked(now), pose_observer_sessions_, pose_observation_replays_,
           pose_provider_origins_};
 }
 
@@ -1122,21 +1122,13 @@ SceneRuntimeRead SceneRuntimeStateOwner::ReadSceneRuntime() const {
   const auto now = Now();
   std::lock_guard lock(mutex_);
   SceneRuntimeRead read{++scene_runtime_read_sequence_, {change_revision_, std::nullopt},
-                        SnapshotLocked(now), {}, configured_pose_sources_.joint_states};
+                        SnapshotLocked(now), configured_pose_sources_.joint_states};
   // The value changes with time only when a fresh source's expiry passes.
   for (const auto &source : read.snapshot.pose_sources) {
     if (!source.fresh) continue;
     const auto expiry = source.observation.expires_at_ns;
     if (!read.change.fresh_until_ns.has_value() || expiry < *read.change.fresh_until_ns)
       read.change.fresh_until_ns = expiry;
-  }
-  if (runtime_identity_.has_value()) {
-    for (const auto &[key, replay] : pose_observation_replays_) {
-      if (replay.runtime_identity == *runtime_identity_ &&
-          replay.application.has_value() &&
-          replay.application->pose_measurement.has_value())
-        read.measured_replays.emplace(key, replay);
-    }
   }
   return read;
 }
@@ -1195,7 +1187,7 @@ SceneRuntimeStateValue(const SceneRuntimeStateSnapshot &snapshot) {
           {"error", core::ErrorCanonicalValue(loss.error)},
           {"on_grasp_lost",
            CanonicalValue(CanonicalValue::Object{
-               {"detach", CanonicalValue(response.detach)},
+               {"detach_on_overclose", CanonicalValue(response.detach_on_overclose)},
                {"raise_alarm", CanonicalValue(response.raise_alarm)},
                {"set_key", response.set_key
                                ? CanonicalValue(*response.set_key)
@@ -1283,19 +1275,6 @@ bool SceneRuntimePoseApplicationRetainsPlanningEvidence(
 }
 
 bool SceneRuntimePoseApplicationResult::valid() const noexcept {
-  if (pose_measurement &&
-      (pose_measurement->baseline_offset.has_value() !=
-           pose_measurement->drift.has_value() ||
-       (std::holds_alternative<SceneRuntimeMeasuredBody>(
-            pose_measurement->measured_against) !=
-        pose_measurement->holder.has_value()) ||
-       (std::holds_alternative<std::string>(
-            pose_measurement->measured_against) &&
-        (std::get<std::string>(pose_measurement->measured_against) !=
-             "cell frame" ||
-         pose_measurement->source_header_frame_id.has_value())))) {
-    return false;
-  }
   switch (status) {
   case SceneRuntimePoseApplicationStatus::kNotRequested:
   case SceneRuntimePoseApplicationStatus::kDeferredBeforePlanning:

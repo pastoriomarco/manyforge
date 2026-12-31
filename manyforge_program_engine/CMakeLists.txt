@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.14)
-project(manyforge_program_engine VERSION 0.5.0 LANGUAGES CXX)
+project(manyforge_program_engine VERSION 0.5.1 LANGUAGES CXX)
 
 # The Program engine (engine-receiver contract §1): one event loop that owns
 # every run's tree, its kept links to the execution host and the Manager,
@@ -142,8 +142,7 @@ target_include_directories(manyforge_program_engine_core PUBLIC
   $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
   $<INSTALL_INTERFACE:include>)
 target_link_libraries(manyforge_program_engine_core PUBLIC
-  # First: core's headers need the object-API readers ahead of the plain ones.
-  manyforge::link_schema_object_api
+  manyforge::link_schema
   manyforge::engine_link
   manyforge::content_identity
   manyforge::deployment_verification_core

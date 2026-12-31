@@ -977,6 +977,35 @@ TEST(ProgramBindingCompilerTest, DirectMotionOmitsAnUnboundDefaultCollisionBody)
   EXPECT_EQ(inventory.motion.front().binding->canonical_bytes(), binding->canonical_bytes());
 }
 
+TEST(ProgramBindingCompilerTest, DirectGripperIncludesCustomTcp) {
+  ScopedTrustedRoot root;
+  const auto materialized =
+      manyforge::deployment::test::materialize_lite6_retained_consumer_fixture_from(
+          root.path(), manyforge::deployment::test::make_lite_gripper_only_retention_fixture(
+              manyforge::deployment::test::kWithLifecycleOffers, "pneumatic", std::nullopt,
+              "commanded", true, manyforge::deployment::test::map_gripper_custom_tcp<30>,
+              manyforge::deployment::test::map_gripper_tcp_component));
+  const auto context = load_context(root.path(), materialized.bundle);
+  FilesystemCatalogArtifactStore catalog(root.path());
+  const auto binding = compile_direct_control_gripper_program_binding(
+      manyforge::core::ControllableComponentId(std::string(kLiteGripperComponentId)),
+      manyforge::core::CommandTargetId(std::string(kLite6GripperTargetId)),
+      *context.bundle, context.model_map, catalog);
+  ASSERT_NE(binding, nullptr);
+  // A command receives the frames of its target, not every frame of the binding.
+  ASSERT_EQ(binding->value().target_bindings.size(), 1U);
+  const auto &frames = binding->value().target_bindings.front().frame_references;
+  for (const auto *name : {"tcp", "long_pad_tcp"}) {
+    EXPECT_EQ(std::count_if(frames.begin(), frames.end(), [&](const auto &row) {
+                return row.frame_id.value() == name;
+              }), 1) << name;
+  }
+  const auto inventory = compile_direct_control_program_binding_inventory(
+      *context.bundle, context.model_map, catalog);
+  ASSERT_EQ(inventory.gripper.size(), 1U);
+  EXPECT_EQ(inventory.gripper.front().binding->canonical_bytes(), binding->canonical_bytes());
+}
+
 TEST(ProgramBindingCompilerTest, DirectGripperOmitsAnUnboundDefaultCollisionBody) {
   ScopedTrustedRoot root;
   const auto structural =

@@ -381,7 +381,8 @@ private:
 
 class JointStateSubscriber {
 public:
-  explicit JointStateSubscriber(const std::string &topic) {
+  explicit JointStateSubscriber(const std::string &topic,
+                                const rclcpp::QoS &qos = rclcpp::SystemDefaultsQoS()) {
     context_ = std::make_shared<rclcpp::Context>();
     int argc = 0;
     char **argv = nullptr;
@@ -392,7 +393,7 @@ public:
     node_ = std::make_shared<rclcpp::Node>(
         "manyforge_joint_state_sub_test_" + unique_suffix(), options);
     subscription_ = node_->create_subscription<sensor_msgs::msg::JointState>(
-        topic, rclcpp::SystemDefaultsQoS(),
+        topic, qos,
         [](const sensor_msgs::msg::JointState::SharedPtr) {});
   }
 
@@ -403,6 +404,11 @@ public:
     subscription_.reset();
     node_.reset();
     context_.reset();
+  }
+
+  bool take(sensor_msgs::msg::JointState &message) const {
+    rclcpp::MessageInfo info;
+    return subscription_->take(message, info);
   }
 
   bool wait_for_publisher() const {

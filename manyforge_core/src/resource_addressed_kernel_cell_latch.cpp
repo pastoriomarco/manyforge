@@ -167,6 +167,7 @@ void ResourceAddressedExecutionKernel::request_component_fault_stop_locked(
     for (auto& participant : operation->participants) {
       if (participant.stop.started_by != event_id) continue;
       participant.component_fault_cause = cause;
+      mark_recovery_assessment_locked(*operation);
     }
   }
 }
@@ -236,6 +237,8 @@ void ResourceAddressedExecutionKernel::rebuild_stop_component_table_locked() {
   stop_component_table_ = std::move(shared);
   grow_stop_scratch_component_words_locked(
       (stop_component_count_.load(std::memory_order_relaxed) + 63U) / 64U);
+  // The cell's latch, which every retry eligibility reads, covers these components.
+  mark_recovery_assessments_locked();
 }
 
 std::optional<std::size_t> ResourceAddressedExecutionKernel::stop_component_index_locked(
@@ -421,11 +424,14 @@ void ResourceAddressedExecutionKernel::refresh_cell_latch_locked(const bool arm)
   if (!cell_latch_armed_) return;
   if (!cell_settled_locked()) {
     note_cell_latch_causes_locked();
-    return;
+  } else {
+    cell_latch_armed_ = false;
+    if (std::exchange(cell_latch_episode_open_, false))
+      post_cell_latch_row_locked(false, clock_.now());
   }
-  cell_latch_armed_ = false;
-  if (std::exchange(cell_latch_episode_open_, false))
-    post_cell_latch_row_locked(false, clock_.now());
+  // Every operation's retry eligibility reads the latch.
+  const bool latched = cell_latched_locked();
+  if (std::exchange(cell_latch_assessed_, latched) != latched) mark_recovery_assessments_locked();
 }
 
 bool ResourceAddressedExecutionKernel::cell_latched_locked() const {

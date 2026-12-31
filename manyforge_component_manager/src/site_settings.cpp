@@ -326,13 +326,35 @@ std::uint64_t CoreDumpLimitBytes(const CanonicalValue &root) {
              : 0U;
 }
 
+// Host paths need not exist inside the Manager container. The launcher
+// checks each directory on the host before starting any services.
+std::vector<std::string> HostFolders(const CanonicalValue &root, const char *member) {
+  const auto *folders = root.find_object_member(member);
+  if (folders == nullptr) return {};
+  const std::string path = std::string("site settings ") + member;
+  if (!folders->is_array())
+    throw SiteSettingsError(path, core::ProblemKind::wrong_type);
+  std::vector<std::string> result;
+  for (const auto &value : folders->as_array()) {
+    const std::string folder = Text(value, path + "[]");
+    if (folder.empty() || folder.front() != '/' || folder.find('\0') != std::string::npos)
+      throw SiteSettingsError(path + "[" + folder + "]", core::ProblemKind::invalid_value);
+    if (std::find(result.begin(), result.end(), folder) != result.end())
+      throw SiteSettingsError(path + "[" + folder + "]", core::ProblemKind::duplicate);
+    result.push_back(folder);
+  }
+  return result;
+}
+
 } // namespace
 
 SiteSettings::SiteSettings(DeviceAddresses device_addresses,
                            std::vector<std::string> project_folders,
+                           std::vector<std::string> model_folders,
                            const std::uint64_t core_dump_limit_bytes)
     : device_addresses_(std::move(device_addresses)),
       project_folders_(std::move(project_folders)),
+      model_folders_(std::move(model_folders)),
       core_dump_limit_bytes_(core_dump_limit_bytes) {}
 
 std::uint64_t SiteSettings::core_dump_limit_bytes() const noexcept {
@@ -341,6 +363,10 @@ std::uint64_t SiteSettings::core_dump_limit_bytes() const noexcept {
 
 const std::vector<std::string> &SiteSettings::project_folders() const noexcept {
   return project_folders_;
+}
+
+const std::vector<std::string> &SiteSettings::model_folders() const noexcept {
+  return model_folders_;
 }
 
 const SiteSettings::DeviceAddresses &
@@ -362,7 +388,8 @@ SiteSettings ParseSiteSettings(std::string_view bytes) {
   for (const auto &[name, ignored] : fields) {
     static_cast<void>(ignored);
     if (name != "schema" && name != "device_addresses" &&
-        name != "project_folders" && name != "disk_always_free_bytes" &&
+        name != "project_folders" && name != "model_folders" &&
+        name != "disk_always_free_bytes" &&
         name != "disk_machine_minimum_bytes" && name != "core_dumps" &&
         name != "ros" && name != "client_origins")
       throw SiteSettingsError("site_settings." + name,
@@ -370,7 +397,6 @@ SiteSettings ParseSiteSettings(std::string_view bytes) {
   }
   const auto *schema = root.find_object_member("schema");
   const auto *addresses = root.find_object_member("device_addresses");
-  const auto *folders = root.find_object_member("project_folders");
   if (schema == nullptr)
     throw SiteSettingsError("schema", core::ProblemKind::missing);
   const auto schema_name = Text(*schema, "site settings schema");
@@ -400,27 +426,11 @@ SiteSettings ParseSiteSettings(std::string_view bytes) {
       throw SiteSettingsError(label, core::ProblemKind::invalid_value);
     device_addresses.emplace(ref, address);
   }
-  // Carried only; the launcher reads the folders (batch E).
-  std::vector<std::string> project_folders;
-  if (folders != nullptr) {
-    if (!folders->is_array())
-      throw SiteSettingsError("site settings project_folders",
-                              core::ProblemKind::wrong_type);
-    for (const auto &value : folders->as_array()) {
-      const std::string folder = Text(value, "site settings project_folders[]");
-      if (folder.empty() || folder.front() != '/' ||
-          folder.find('\0') != std::string::npos)
-        throw SiteSettingsError("site settings project_folders[" + folder + "]",
-                                core::ProblemKind::invalid_value);
-      if (std::find(project_folders.begin(), project_folders.end(), folder) !=
-          project_folders.end())
-        throw SiteSettingsError("site settings project_folders[" + folder + "]",
-                                core::ProblemKind::duplicate);
-      project_folders.push_back(folder);
-    }
-  }
-  return SiteSettings(std::move(device_addresses), std::move(project_folders),
-                      core_dump_limit_bytes);
+  auto projects = HostFolders(root, "project_folders");
+  if (schema_name != "manyforge.site.v4" && root.find_object_member("model_folders") != nullptr)
+    throw SiteSettingsError("model_folders", core::ProblemKind::not_allowed);
+  return SiteSettings(std::move(device_addresses), std::move(projects),
+                      HostFolders(root, "model_folders"), core_dump_limit_bytes);
 }
 
 core::Result<std::string>

@@ -51,6 +51,19 @@ using ReferenceIdentityDTO = std::variant<std::monostate, ProgramFrameReferenceD
                                           ProgramCollisionBodyReferenceDTO,
                                           SceneResourceId, RuntimeObjectId>;
 
+struct VerticalAlignmentDTO {
+  enum class Axis { kX, kY };
+  enum class Mode { kSlopeMatched, kStraightDown };
+  Axis axis;
+  Mode mode;
+  double roll_deg{};
+
+  constexpr VerticalAlignmentDTO(Axis selected_axis, Mode selected_mode, double roll = 0.0)
+      : axis(selected_axis), mode(selected_mode), roll_deg(roll == 0.0 ? 0.0 : roll) {}
+
+  friend bool operator==(const VerticalAlignmentDTO&, const VerticalAlignmentDTO&) = default;
+};
+
 /// A direct component reference, Scene identity or inline pose.
 struct ReferenceDTO {
   enum class Type {
@@ -64,6 +77,8 @@ struct ReferenceDTO {
   Type type{Type::kPose};
   ReferenceIdentityDTO id;
   std::optional<Pose3DTO> pose;
+
+  std::optional<VerticalAlignmentDTO> vertical_alignment;
 
   ReferenceDTO() = default;
   ReferenceDTO(Type selected_type, std::string selected_id) : type(selected_type) {

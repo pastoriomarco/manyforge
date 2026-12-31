@@ -25,8 +25,10 @@ void ResourceAddressedExecutionKernel::mark_motion_retry_run_end_locked(
   for (auto& [id, operation] : active_operations_) {
     static_cast<void>(id);
     if (operation->state.program_run_id == run_id &&
-        fresh_motion_node_indices_locked(*operation))
+        fresh_motion_node_indices_locked(*operation)) {
       operation->retry_run_ended = true;
+      mark_recovery_assessment_locked(*operation);
+    }
   }
 }
 
@@ -351,7 +353,7 @@ bool ResourceAddressedExecutionKernel::stopped_gripper_cancel_pending(
                                         participant.binding.value().command_target_id.value());
   }
   return std::any_of(cancelled_commands.begin(), cancelled_commands.end(), [](const auto& command) {
-    return command.first->get_gripper_status(command.second).cancellation_pending;
+    return command.first->AdvanceGripperCommand(command.second).cancellation_pending;
   });
 }
 

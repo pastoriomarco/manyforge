@@ -2014,13 +2014,41 @@ def test_start_waits_for_the_ready_line_and_reads_the_status_once(tmp_path: Path
     ]
 
 
+def test_removed_model_roots_names_replacement(tmp_path: Path) -> None:
+    result, _ = _run_launcher(tmp_path, "start", MANYFORGE_DEV_MODEL_ROOTS="/old")
+    assert result.returncode == 64
+    assert "MANYFORGE_DEV_MODEL_ROOTS is no longer read: set model_folders" in result.stderr
+
+
+@pytest.mark.parametrize("folders, reason", [
+    (["relative"], "existing absolute directory"),
+    (["/missing/model-folder"], "existing absolute directory"),
+    (["/models", "/models"], "model_folders repeats"),
+    ("invalid", "model_folders must be a list"),
+])
+def test_start_refuses_invalid_model_folders(tmp_path: Path, folders, reason: str) -> None:
+    site = tmp_path / "site.json"
+    site.write_text(json.dumps({"schema": "manyforge.site.v4", "model_folders": folders}))
+    completed, env = _run_launcher(
+        tmp_path, "start", MANYFORGE_DEV_IMAGE="sha256:test", FAKE_CONTAINER_PRESENT="false",
+        MANYFORGE_DEV_SITE_SETTINGS=str(site))
+    assert completed.returncode == 64, completed.stderr
+    assert reason in completed.stderr
+    assert "run --detach " not in Path(env["FAKE_DOCKER_CALLS"]).read_text()
+
+
 def test_starter_owns_docker_socket_and_stops_after_the_workbench(tmp_path: Path) -> None:
     runtime = tmp_path / "runtime"
     model_root = tmp_path / "models"
     model_root.mkdir()
+    second = tmp_path / "other models"
+    second.mkdir()
+    site = tmp_path / "site.json"
+    site.write_text(json.dumps({"schema": "manyforge.site.v4",
+                                "model_folders": [str(model_root), str(second)]}))
     completed, environment = _run_launcher(
         tmp_path, "start", MANYFORGE_DEV_IMAGE="sha256:test", FAKE_CONTAINER_PRESENT="false",
-        MANYFORGE_DEV_MODEL_ROOTS=str(model_root), MANYFORGE_DEV_RUNTIME_STATE_ROOT=str(runtime),
+        MANYFORGE_DEV_SITE_SETTINGS=str(site), MANYFORGE_DEV_RUNTIME_STATE_ROOT=str(runtime),
         FAKE_ACTUAL_STATE_ROOT=str(runtime))
     assert completed.returncode == 0, completed.stderr
     calls = Path(environment["FAKE_DOCKER_CALLS"])
@@ -2031,7 +2059,9 @@ def test_starter_owns_docker_socket_and_stops_after_the_workbench(tmp_path: Path
     assert "--security-opt no-new-privileges:true" in starter
     assert "--privileged" not in starter
     assert f"{tmp_path / 'docker.sock'}:/var/run/docker.sock" in starter
-    assert f"--model-root {model_root}" in starter
+    assert f"--model-root {model_root} --model-root {second}" in starter
+    assert starter.count("--model-root ") == 2
+    assert "MANYFORGE_DEV_PROJECT_ROOTS" not in workbench
     assert f"--mesh-store {runtime}/current/artifacts/raw-artifacts/sha256" in starter
     # The socket path inside the starter is short and fixed, whatever the host cache path.
     assert ":/run/manyforge-container-starter " in starter

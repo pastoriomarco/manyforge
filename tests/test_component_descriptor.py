@@ -25,6 +25,7 @@ ROBOTS = {
 }
 TOOLS = {
     "lite_gripper": "ufactory.lite_gripper",
+    "pincopen": "pollen.pincopen",
     "xarm_gripper": "ufactory.xarm_gripper",
     "robotiq_2f_140": "robotiq.robotiq_2f_140",
     "robotiq_2f_85": "robotiq.robotiq_2f_85",
@@ -1871,3 +1872,62 @@ def test_bracket_frames_must_name_links(tmp_path: Path, key: str) -> None:
     _edit(folder, lambda data: data["roles"]["frames"].update({key: "no_such_link"}))
     lines = [error.line() for error in descriptor.check(ROOT, folder)[0].errors]
     assert any(f"roles.frames.{key}" in line and "no_such_link" in line for line in lines)
+
+
+@pytest.mark.parametrize("problem", ["duplicate", "absent", "permanent", "unknown", "missing", "empty"])
+def test_card_rejects_invalid_jaw_slots(tmp_path, problem):
+    root = _workspace(tmp_path, "pincopen")
+    folder = _tool("pincopen", root)
+
+    def invalidate(card):
+        slots = card["gripper"]["jaw_slots"]
+        if problem == "duplicate":
+            slots["left"]["finger"] = slots["right"]["finger"]
+        elif problem == "absent":
+            slots["left"]["finger"] = "missing"
+        elif problem == "permanent":
+            del card["roles"]["optional_collision_bodies"]
+        elif problem == "missing":
+            del slots["left"]["pad"]
+        elif problem == "unknown":
+            slots["left"]["wrong"] = "unknown"
+        else:
+            slots.clear()
+
+    _edit(folder, invalidate)
+    report, _ = descriptor.check(root, folder)
+    assert report.errors
+    field = {
+        "permanent": "roles.collision_bodies.gripper_pads",
+        "duplicate": "gripper.jaw_slots.right.finger",
+        "empty": "gripper.jaw_slots",
+    }.get(problem, "gripper.jaw_slots.left")
+    assert field in str(report.errors)
+
+
+def test_pincopen_scenario_checks_jaw_geometry(tmp_path):
+    root = _workspace(tmp_path, "pincopen", "lite6", "d435_bracket")
+    scenario = root / "examples" / "sim_lite6_pincopen_bin_picking.scenario"
+    shutil.copytree(ROOT / "examples" / scenario.name, scenario)
+    folder = _tool("pincopen", root)
+    report, _ = descriptor.check(root, folder, scenario)
+    assert not report.errors
+    path = scenario / "deployment.yaml"
+    data = yaml.safe_load(path.read_text(encoding="utf-8"))
+    source = next(c["model_source"] for c in data["components"] if c["component_id"] == "pincopen")
+    del source["jaw_geometry"]["right"]["pad"]["collision"]
+    path.write_text(yaml.safe_dump(data), encoding="utf-8")
+    report, _ = descriptor.check(root, folder, scenario)
+    assert any("jaw_geometry.right.pad" in error.line() for error in report.errors)
+
+
+def test_jaw_geometry_requires_slots(tmp_path):
+    root = _workspace(tmp_path, "lite6", "lite_gripper")
+
+    def change(data):
+        tool = next(c for c in data["components"] if c["component_id"] == "lite_gripper")
+        tool["model_source"]["jaw_geometry"] = {"left": {"pad": {"removed": True}}}
+
+    scenario = _mounted_scenario(tmp_path, change=change)
+    report, _ = descriptor.check(root, _tool("lite_gripper", root), scenario)
+    assert any("requires a gripper with jaw slots" in error.line() for error in report.errors)

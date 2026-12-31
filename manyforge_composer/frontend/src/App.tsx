@@ -1,3 +1,4 @@
+import { collisionBodyLabel, CollisionBodyLabelContext } from './state/collisionBodyLabels';
 import { LANE_LABELS } from './types/deploymentLanes';
 import { useReferenceValidation } from './hooks/useReferenceValidation';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
@@ -86,7 +87,7 @@ import { useStructuralResource } from './state/structuralResource';
 import { deriveProgramMotionConfiguration, programBlackboardKeys } from './utils/programAuthoring';
 import { globalRuleIds } from './utils/interruptAuthoring';
 import { isRuleHoldsRefusal, programRuntimeErrorTitle } from './state/commandRefusal';
-import { CARRIED_OBJECT_LOST_SIGNAL_PREFIX } from './utils/systemSignalAuthoring';
+import { isGripperSystemSignal } from './utils/systemSignalAuthoring';
 import {
   useOperationalErrorMirror,
   useOperationalErrors,
@@ -274,7 +275,7 @@ export default function App() {
     readOnlyReason: string | null;
   }>({ active: false, title: 'Program inspector', readOnlyReason: null });
   const [viewerInspectorPanel, setViewerInspectorPanel] = useState<
-    'tools' | 'robot' | 'object' | 'io' | 'keys' | null
+    import('./components/StructuralViewer').ViewerInspectorPanel
   >(null);
   const [inspectorHeight, setInspectorHeight] = useState(() => (
     typeof window === 'undefined' ? 720 : Math.max(320, window.innerHeight - 52)
@@ -561,6 +562,9 @@ export default function App() {
     try { return parseLogicalSceneProjection(section.payload).snapshot; }
     catch { return null; }
   }, [headlessSnapshot]);
+  const bodyLabel = useCallback((identity: string) => collisionBodyLabel(
+    identity, sourceModel.status === 'ready' ? sourceModel.data : null, liveScene?.objects ?? [],
+  ), [sourceModel, liveScene]);
   const sceneResourceIds = useMemo(
     () => liveScene?.objects.map((item) => item.scene_resource_id) ?? [],
     [liveScene]);
@@ -584,6 +588,7 @@ export default function App() {
     headlessStateSource,
     deploymentUnapplied(deploymentController.workspace),
     assistantTurnRunning,
+    bodyLabel,
   );
   const assistant = assistantAvailability(assistantModes, cellState.components, programRuntime.active);
   // Manual motion uses Applied defaults; Draft changes wait for Apply.
@@ -630,7 +635,7 @@ export default function App() {
   );
   const systemSignalChoices = useMemo(() => (referenceValidation.selectorFacts?.signals ?? [])
     .filter((row) => !row.ambiguous && row.target !== null && row.value_type === 'bool'
-      && row.direction === 'input' && row.reference.signal_name.startsWith(CARRIED_OBJECT_LOST_SIGNAL_PREFIX))
+      && row.direction === 'input' && isGripperSystemSignal(row.reference.signal_name, row.target.command_target_id))
     .map((row) => ({ controllableComponentId: row.target!.component_id,
       commandTargetId: row.target!.command_target_id, signalName: row.reference.signal_name,
       direction: 'input' as const, valueType: 'bool' as const })), [referenceValidation.selectorFacts]);
@@ -993,7 +998,7 @@ export default function App() {
     const notices: WorkbenchNotice[] = [
       ...requiredComponentFaultNotices(headlessSnapshot),
       ...authoringContainmentNotices(headlessSnapshot),
-      ...isaacJointStreamNotices(headlessSnapshot?.runtime.sections.sceneRuntime ?? null),
+      ...isaacJointStreamNotices(cellState.components, appliedLanes),
     ];
     const openResetReload = () => {
       setActiveWorkspace('program');
@@ -1059,6 +1064,8 @@ export default function App() {
     return notices;
   }, [
     authoringCause,
+    appliedLanes,
+    cellState.components,
     initialSceneFailure,
     authoringWorkspace.unavailableReason,
     controlNotices.length,
@@ -1513,6 +1520,7 @@ export default function App() {
   );
 
   return (
+    <CollisionBodyLabelContext.Provider value={bodyLabel}>
     <AuthoringAdmissionTooltipProvider tooltip={authoringAdmissionTooltipText}>
     <DraftInputResetProvider scope="scenario" resetKey={`${programController.scenarioDraftInputResetEpoch}:${deploymentController.scenarioDraftInputResetEpoch}`}>
     <main className="app-shell">
@@ -1931,5 +1939,6 @@ export default function App() {
     )}
     </DraftInputResetProvider>
     </AuthoringAdmissionTooltipProvider>
+    </CollisionBodyLabelContext.Provider>
   );
 }

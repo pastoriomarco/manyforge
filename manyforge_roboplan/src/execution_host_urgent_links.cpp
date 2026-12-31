@@ -137,8 +137,9 @@ void ExecutionCommandSurface::RunUrgentLinks(const std::stop_token stop_token) n
   while (!stop_token.stop_requested() && !LanesWoken()) {
     descriptors[0] = {lane_wake_.get(), POLLIN, 0};
     for (std::size_t index = 0U; index < urgent_links_.size(); ++index) {
-      // A negative descriptor (no such link) is ignored by poll().
-      descriptors[1U + index] = {urgent_links_[index].fd ? urgent_links_[index].fd.get() : -1, POLLIN, 0};
+      // A negative descriptor (no such link, or ended) is ignored by poll().
+      const auto &urgent = urgent_links_[index];
+      descriptors[1U + index] = {urgent.fd && !urgent.ended ? urgent.fd.get() : -1, POLLIN, 0};
     }
     int ready = -1;
     do {
@@ -193,6 +194,10 @@ void ExecutionCommandSurface::ServeUrgentFrame(const std::size_t index, const sh
   if (count < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) return;
   if (count <= 0) {
     // EOF: the producer closed its end (it exited).
+    if (count == 0 && urgent.producer == link::UrgentProducer::engine && PlannedStopComplete()) {
+      urgent.ended = true;
+      return;
+    }
     UrgentLinkLost(index, core::ErrorReason::closed_by_peer);
     return;
   }
@@ -261,9 +266,13 @@ void ExecutionCommandSurface::ServeUrgentFrame(const std::size_t index, const sh
         response = RefuseKernel(core::MakeError(runtime_scale_lane_.busy_code));
       } else {
         const auto &decoded = urgent_stop_decoder_.decode(*command);
-        response = composition_access_.addressed_kernel.load() == nullptr
-                       ? OwnerNotReadyResponse(decoded)
-                       : UrgentStop(decoded, request->engine(), fbb);
+        if (composition_access_.addressed_kernel.load() == nullptr) {
+          response = OwnerNotReadyResponse(decoded);
+        } else {
+          response = UrgentStop(decoded, request->engine(), fbb);
+          if (decoded.kind == CommandKind::kHalt && urgent.producer == link::UrgentProducer::manager)
+            planned_stop_ = urgent_acceptance_.accepted.stop.event_id;
+        }
       }
     } catch (const std::exception &error) {
       fbb.Clear();
@@ -275,6 +284,13 @@ void ExecutionCommandSurface::ServeUrgentFrame(const std::size_t index, const sh
     // request unanswered, so its producer can no longer be served.
     UrgentLinkLost(index, core::ErrorReason::frame_not_verified);
   }
+}
+
+bool ExecutionCommandSurface::PlannedStopComplete() const {
+  if (!planned_stop_) return false;
+  const auto stop = StableKernel().read_stop(*planned_stop_);
+  return stop.ok() && stop.value().complete &&
+         stop.value().result != core::StopEventResult::kSomeFailed;
 }
 
 ReplyOutcome ExecutionCommandSurface::UrgentStop(const Command &command,

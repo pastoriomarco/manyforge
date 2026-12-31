@@ -708,6 +708,25 @@ void fill_collision_failure_diagnostics(std::unique_ptr<CollisionResultMember>& 
     out->first_failure_pair = pair_member(first_failure_pair->pair);
     out->first_failure_classification =
         collision_pair_classification_member(first_failure_pair->classification);
+    // A depth must be measured for this very pair at the selected sample.
+    // The runtime abort diagnostic has a separate contract.
+    if constexpr (requires { out->penetration_depth_m; }) {
+      const auto pair = canonical_collision_pair(first_failure_pair->pair);
+      if (std::any_of(result.normalized_pairs.begin(), result.normalized_pairs.end(),
+                      [&](const auto& p) { return canonical_collision_pair(p) == pair; })) {
+        for (const auto& item : result.pair_clearances) {
+          if (canonical_collision_pair(item.pair) == pair && std::isfinite(item.signed_clearance_m) &&
+              item.signed_clearance_m <= 0.0) {
+            out->penetration_depth_m = -item.signed_clearance_m;
+            break;
+          }
+        }
+        if (!out->penetration_depth_m && result.min_clearance_pair && result.min_clearance_m &&
+            canonical_collision_pair(*result.min_clearance_pair) == pair &&
+            std::isfinite(*result.min_clearance_m) && *result.min_clearance_m <= 0.0)
+          out->penetration_depth_m = -*result.min_clearance_m;
+      }
+    }
     // A pair that collides only through its clearance margin keeps the
     // validation_collision code; `signed_clearance_m` tells it apart.
     const auto clearance = std::find_if(

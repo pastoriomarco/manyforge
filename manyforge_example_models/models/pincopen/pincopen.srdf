@@ -1,0 +1,51 @@
+<?xml version='1.0' encoding='utf-8'?>
+<robot name="pincopen">
+  <group name="pincopen">
+    <link name="po_body" />
+    <link name="po_right_inner" />
+    <joint name="po_right_inner_joint" />
+    <link name="po_right_rocker" />
+    <joint name="po_right_rocker_joint" />
+    <link name="po_right_jaw" />
+    <joint name="po_right_jaw_joint" />
+    <link name="po_left_inner" />
+    <joint name="po_left_inner_joint" />
+    <link name="po_left_rocker" />
+    <joint name="po_left_rocker_joint" />
+    <link name="po_left_jaw" />
+    <joint name="po_left_jaw_joint" />
+    <link name="po_tcp" />
+    <link name="po_left_pad" />
+    <link name="po_right_pad" />
+  </group>
+  <group_state name="closed" group="pincopen">
+    <joint name="po_right_inner_joint" value="0" />
+  </group_state>
+  <group_state name="open" group="pincopen">
+    <joint name="po_right_inner_joint" value="1.1" />
+  </group_state>
+  <end_effector name="pincopen" group="pincopen" parent_link="po_mount" />
+  <disable_collisions link1="po_mount" link2="po_tcp" reason="Adjacent" />
+  <disable_collisions link1="po_tcp" link2="po_left_inner" reason="Adjacent" />
+  <disable_collisions link1="po_left_inner" link2="po_left_jaw" reason="Adjacent" />
+  <disable_collisions link1="po_tcp" link2="po_left_rocker" reason="Adjacent" />
+  <disable_collisions link1="po_left_rocker" link2="po_left_jaw" reason="Adjacent" />
+  <disable_collisions link1="po_tcp" link2="po_left_jaw" reason="Default" />
+  <disable_collisions link1="po_tcp" link2="po_right_inner" reason="Adjacent" />
+  <disable_collisions link1="po_right_inner" link2="po_right_jaw" reason="Adjacent" />
+  <disable_collisions link1="po_tcp" link2="po_right_rocker" reason="Adjacent" />
+  <disable_collisions link1="po_right_rocker" link2="po_right_jaw" reason="Adjacent" />
+  <disable_collisions link1="po_tcp" link2="po_right_jaw" reason="Default" />
+  <disable_collisions link1="po_left_jaw" link2="po_right_jaw" reason="Default" />
+  <disable_collisions link1="po_left_inner" link2="po_left_pad" reason="Adjacent" />
+  <disable_collisions link1="po_left_rocker" link2="po_left_pad" reason="Adjacent" />
+  <disable_collisions link1="po_tcp" link2="po_left_pad" reason="Default" />
+  <disable_collisions link1="po_right_inner" link2="po_right_pad" reason="Adjacent" />
+  <disable_collisions link1="po_right_rocker" link2="po_right_pad" reason="Adjacent" />
+  <disable_collisions link1="po_tcp" link2="po_right_pad" reason="Default" />
+  <disable_collisions link1="po_left_jaw" link2="po_right_pad" reason="Default" />
+  <disable_collisions link1="po_left_pad" link2="po_right_jaw" reason="Default" />
+  <disable_collisions link1="po_left_pad" link2="po_right_pad" reason="Default" />
+  <disable_collisions link1="po_left_jaw" link2="po_left_pad" reason="Adjacent" />
+  <disable_collisions link1="po_right_jaw" link2="po_right_pad" reason="Adjacent" />
+</robot>

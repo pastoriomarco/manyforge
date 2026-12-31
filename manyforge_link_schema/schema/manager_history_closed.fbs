@@ -424,14 +424,15 @@ table HistAlarmDetailsManyforgeIoOutputExternallySet {
 
 /// alarm_details.scene.carried_object_lost.
 table HistAlarmDetailsSceneCarriedObjectLost {
-  /// HAC:3181; scene_runtime_state_owner.cpp:807-808 kCarriedObjectLostRow.code (carried_object_lost.hpp:23-24)
   code:HistAlarmDetailsSceneCarriedObjectLostCode;
-  /// HAC:3182
   event_id:string (required);
-  /// HAC:3183
-  full_text:string (required);
-  /// HAC:3185-3186; only on a failed publication (scene_runtime_state_owner.cpp:823-829)
+  full_text:string (deprecated);
+  /// Signal publication failure code
   signal_error:string (omittable);
+  /// Gripper opening and held range
+  error:LinkError (required);
+  /// Carrier Stop failure code
+  stop_error:string (omittable);
 }
 
 /// alarm_details.operator_alarms_acknowledged.members[].

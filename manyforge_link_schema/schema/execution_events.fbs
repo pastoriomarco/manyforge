@@ -171,6 +171,18 @@ table PlanningJobStreamRow {
   state:PlanningJobState;
 }
 
+/// One measured departure per active held command, retained across reconnect.
+table LostGrip {
+  retained_bundle_id:string (required, capacity: "identity");
+  component:string (required, capacity: "identity");
+  target:string (required, capacity: "identity");
+  command_id:ulong;
+  opening:double;
+  minimum:double;
+  maximum:double;
+  overclosed:bool;
+}
+
 /// The non-journal facts (EventStreamState EHS:3334-3382): the `events`
 /// reply's facts (execution_reply.fbs EventsReply without event_page and
 /// operation_progress) plus `operations` and `planning_jobs`. Sent when its
@@ -205,6 +217,7 @@ table ExecutionEventState {
   /// a change is sent within the heartbeat period.
   dropped_host_notice_lines:ulong;
   dropped_host_notice_bytes:ulong;
+  lost_grips:[LostGrip] (omittable);
 }
 
 /// `health_revision`: up by one at every change of a native projection

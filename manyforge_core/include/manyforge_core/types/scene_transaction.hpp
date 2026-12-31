@@ -87,10 +87,7 @@ struct AttachCarriedObjectRequestDTO final {
   FrameRoleId frame_role_id;
   std::vector<CollisionBodyRoleId> touch_body_roles;
   std::vector<ComponentAttachmentRevision> expected_component_attachment_revisions;
-  /// Optional Program attach-node bound, kept with the attachment.
-  std::optional<CarriedObjectGraspLostBoundDTO> grasp_lost_bound{};
-  /// The attach node's `on_grasp_lost`; absent means the defaults. A
-  /// non-default response needs a bound and is never encoded equal to them.
+  /// Absent means the default finger-loss response.
   std::optional<GraspLostResponseDTO> on_grasp_lost{};
   /// OD-372: the component that owns `frame_role_id` and the touch bodies,
   /// mounted on the target's robot; absent means the target's own component.

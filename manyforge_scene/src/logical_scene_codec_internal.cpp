@@ -614,23 +614,6 @@ core::SceneObjectSnapshotDTO DecodeObject(const CanonicalValue &value) {
   return result;
 }
 
-CanonicalValue
-GraspLostBound(const core::CarriedObjectGraspLostBoundDTO &value) {
-  return CanonicalValue(CanonicalValue::Object{
-      {"rotation_rad", CanonicalValue(value.rotation_rad)},
-      {"translation_m", CanonicalValue(value.translation_m)},
-  });
-}
-
-core::CarriedObjectGraspLostBoundDTO
-DecodeGraspLostBound(const CanonicalValue &value) {
-  // Positivity is the scene owner's attach rule; a durably recorded
-  // rejected request must still decode.
-  ExactObject(value, 2U, "grasp-lost bound");
-  return {Number(Member(value, "translation_m"), "grasp-lost translation_m"),
-          Number(Member(value, "rotation_rad"), "grasp-lost rotation_rad")};
-}
-
 /// `on_grasp_lost` is encoded only when it differs from the defaults, so
 /// every older request and attachment keeps its bytes and identity.
 void EmplaceGraspLostResponse(
@@ -639,28 +622,30 @@ void EmplaceGraspLostResponse(
   if (!value || value->is_default()) {
     return;
   }
-  object.emplace_back(
-      "on_grasp_lost",
-      CanonicalValue(CanonicalValue::Object{
-          {"detach", CanonicalValue(value->detach)},
-          {"raise_alarm", CanonicalValue(value->raise_alarm)},
-          {"set_key", value->set_key ? CanonicalValue(*value->set_key)
-                                     : CanonicalValue(nullptr)},
-          {"stop_motion", CanonicalValue(value->stop_motion)},
-      }));
+  CanonicalValue::Object fields{
+      {"raise_alarm", CanonicalValue(value->raise_alarm)},
+      {"set_key", value->set_key ? CanonicalValue(*value->set_key)
+                                 : CanonicalValue(nullptr)},
+      {"stop_motion", CanonicalValue(value->stop_motion)},
+  };
+  if (value->detach_on_overclose)
+    fields.emplace_back("detach_on_overclose", CanonicalValue(true));
+  object.emplace_back("on_grasp_lost", CanonicalValue(std::move(fields)));
 }
 
-/// One canonical form: all four keys, never equal to the defaults, and never
-/// an alarm without the Stop.
+/// Default responses are omitted.
 core::GraspLostResponseDTO DecodeGraspLostResponse(const CanonicalValue &value) {
-  ExactObject(value, 4U, "on_grasp_lost");
+  const auto *extra = value.find_object_member("detach_on_overclose");
+  ExactObject(value, extra ? 4U : 3U, "on_grasp_lost");
+  if (extra && !Boolean(*extra, "on_grasp_lost.detach_on_overclose"))
+    Fail("on_grasp_lost.detach_on_overclose", core::ProblemKind::not_canonical);
   const auto &key = Member(value, "set_key");
   core::GraspLostResponseDTO result{
       Boolean(Member(value, "raise_alarm"), "on_grasp_lost.raise_alarm"),
       Boolean(Member(value, "stop_motion"), "on_grasp_lost.stop_motion"),
       key.is_null() ? std::nullopt
                     : std::optional(String(key, "on_grasp_lost.set_key")),
-      Boolean(Member(value, "detach"), "on_grasp_lost.detach"),
+      extra != nullptr,
   };
   CheckGraspLostResponse(result);
   return result;
@@ -680,30 +665,13 @@ CanonicalValue Attachment(const core::CarriedObjectAttachmentDTO &value) {
       {"scene_resource_id", CanonicalValue(value.scene_resource_id.value())},
       {"touch_body_roles", StrongArray(value.touch_body_roles)},
   };
-  // Absent for attachments without a bound, so older rows encode unchanged;
-  // `on_grasp_lost` only when not the defaults, for the same reason.
-  if (value.grasp_lost_check) {
-    CanonicalValue::Object check{
-        {"bound", GraspLostBound(value.grasp_lost_check->bound)},
-    };
-    EmplaceGraspLostResponse(check, value.grasp_lost_check->on_grasp_lost);
-    result.emplace_back("grasp_lost_check", CanonicalValue(std::move(check)));
-  }
+  EmplaceGraspLostResponse(result, value.on_grasp_lost);
   return CanonicalValue(std::move(result));
 }
 
 core::CarriedObjectAttachmentDTO DecodeAttachment(const CanonicalValue &value) {
-  const auto *check = value.find_object_member("grasp_lost_check");
-  ExactObject(value, check ? 9U : 8U, "carried attachment");
-  std::optional<core::CarriedObjectGraspLostCheckDTO> grasp_lost_check;
-  if (check) {
-    const auto *response = check->find_object_member("on_grasp_lost");
-    ExactObject(*check, response ? 2U : 1U, "grasp-lost check");
-    grasp_lost_check = core::CarriedObjectGraspLostCheckDTO{
-        DecodeGraspLostBound(Member(*check, "bound")),
-        response ? std::optional(DecodeGraspLostResponse(*response))
-                 : std::nullopt};
-  }
+  const auto *response = value.find_object_member("on_grasp_lost");
+  ExactObject(value, response ? 9U : 8U, "carried attachment");
   return {
       core::CarriedObjectAttachmentId(
           String(Member(value, "carried_object_attachment_id"),
@@ -722,7 +690,7 @@ core::CarriedObjectAttachmentDTO DecodeAttachment(const CanonicalValue &value) {
       DecodePose(Member(value, "pose_in_carrier_frame")),
       DecodeStrongArray<core::CollisionBodyRoleId>(
           Member(value, "touch_body_roles"), "touch_body_roles"),
-      std::move(grasp_lost_check),
+      response ? std::optional(DecodeGraspLostResponse(*response)) : std::nullopt,
   };
 }
 
@@ -937,10 +905,6 @@ CanonicalValue RequestOperation(const core::SceneOperationRequestDTO &value,
                CanonicalValue(request.scene_resource_id.value())},
               {"touch_body_roles", StrongArray(request.touch_body_roles)},
           };
-          if (request.grasp_lost_bound) {
-            object.emplace_back("grasp_lost_bound",
-                                GraspLostBound(*request.grasp_lost_bound));
-          }
           EmplaceGraspLostResponse(object, request.on_grasp_lost);
           if (request.carrier_component_id) {
             object.emplace_back(
@@ -1085,11 +1049,10 @@ DecodeRequestOperation(const CanonicalValue &value) {
     };
   }
   if (kind == "attach_carried_object") {
-    const auto *bound = value.find_object_member("grasp_lost_bound");
     const auto *response = value.find_object_member("on_grasp_lost");
     const auto *carrier = value.find_object_member("carrier_component_id");
     ExactObject(value,
-                8U + (bound ? 1U : 0U) + (response ? 1U : 0U) +
+                8U + (response ? 1U : 0U) +
                     (carrier ? 1U : 0U),
                 "attach-carried-object request");
     return core::AttachCarriedObjectRequestDTO{
@@ -1110,7 +1073,6 @@ DecodeRequestOperation(const CanonicalValue &value) {
         DecodeStrongArray<core::ComponentAttachmentRevision>(
             Member(value, "expected_component_attachment_revisions"),
             "expected_component_attachment_revisions"),
-        bound ? std::optional(DecodeGraspLostBound(*bound)) : std::nullopt,
         response ? std::optional(DecodeGraspLostResponse(*response))
                  : std::nullopt,
         carrier ? std::optional(core::ControllableComponentId(

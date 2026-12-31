@@ -227,6 +227,11 @@ struct Run::Impl {
     void ReleaseRequest(const RequestRef request) override {
       run_.services.ReleaseRequest(run_.setup.program_run_id, request);
     }
+    void OnAutomaticRetry(const NodeFailure &failure, std::uint64_t number, std::uint64_t limit,
+                          const link::RejectedPose *pose) override {
+      if (run_.setup.observer != nullptr)
+        run_.setup.observer->OnAutomaticRetry(attempt(), failure, number, limit, pose);
+    }
 
    private:
     Impl &run_;
@@ -957,7 +962,8 @@ struct Run::Impl {
     }
     if (setup.observer != nullptr && node.action)
       if (const LeafHistoryFacts facts = node.action->HistoryFacts();
-          facts.changed_values || facts.matched_when_armed || facts.timed_wait_completed)
+          facts.changed_values || facts.matched_when_armed || facts.timed_wait_completed ||
+          facts.rejected_pose || facts.pick_evidence)
         setup.observer->OnLeafHistoryFacts(node.attempt, facts);
     if (setup.observer != nullptr)
       setup.observer->OnLeafFinished(node.attempt, end_of_leaf, ended || late, failure,

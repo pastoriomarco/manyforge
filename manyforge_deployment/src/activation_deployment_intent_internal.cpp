@@ -161,7 +161,7 @@ void require_model_source(const CanonicalValue &value, bool captured_has_srdf,
       fail(std::string(label) + ".srdf", core::ProblemKind::mismatch);
     return;
   }
-  require_fields(value, {"package_roots", "urdf"}, {"srdf"}, label);
+  require_fields(value, {"package_roots", "urdf"}, {"srdf", "jaw_geometry"}, label);
   require_source_reference(member(value, "urdf", label),
                            std::string(label) + ".urdf");
   const auto *srdf = value.find_object_member("srdf");
@@ -184,6 +184,10 @@ void require_model_source(const CanonicalValue &value, bool captured_has_srdf,
     require_source_reference(
         reference, std::string(label) + ".package_roots." + package_name);
   }
+  // Capture validates the slot selection against the card and bakes the
+  // chosen meshes and links into the captured model.
+  if (const auto *jaw = value.find_object_member("jaw_geometry"))
+    static_cast<void>(object(*jaw, std::string(label) + ".jaw_geometry"));
 }
 
 void require_pose(const CanonicalValue &value, std::string_view label) {

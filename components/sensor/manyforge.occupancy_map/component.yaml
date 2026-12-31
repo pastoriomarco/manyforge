@@ -30,12 +30,14 @@
 #                         nodes: the working tree, a removal's survivor tree,
 #                         the current and next snapshot and each snapshot a
 #                         reader pins (collision 3, planner 1, viewer 1)
-#   publish_period_s      a changed map is published at most this often,
-#                         by image stamps [0.1]
+#   publish_period_s      ordinary image publication period,
+#                         by image stamps [0.1]. New map-frame Scene masks
+#                         can publish corrections immediately during integration.
 #   retention             permanent | expire, with retention_s: occupied
 #                         space no camera sees again [permanent]
 #   at_capacity           evict_oldest | refuse [evict_oldest]
-#   mask_scene_objects    also mask the known scene objects [true]
+#   mask_scene_objects    mask known Scene objects and clear occupied cells
+#                         touching their unpadded shapes [true]
 #   clear_robot_volume    clear old evidence inside the robot, tools and
 #                         carried objects [true]
 #   viewer_failure        report_only | component_fault: a failure of the

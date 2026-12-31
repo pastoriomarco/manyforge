@@ -196,7 +196,7 @@ class _Headless(HeadlessHttpClient):
 
     def source_model(self) -> dict[str, Any]:
         return {
-            "schema_version": "manyforge.source_model_projection.v4",
+            "schema_version": "manyforge.source_model_projection.v5",
             "components": [{"component_id": "robot", "mounted_on": None}],
             "targets": [{"component_id": "robot", "target_id": "arm",
                          "frames": [{"frame_role_id": "tcp"}]}],

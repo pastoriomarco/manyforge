@@ -2030,7 +2030,7 @@ class HeadlessService:
         source = projection.get("source")
         if projection.get(
             "schema_version"
-        ) != "manyforge.source_model_projection.v4" or not isinstance(source, dict):
+        ) != "manyforge.source_model_projection.v5" or not isinstance(source, dict):
             raise HeadlessApiError(
                 "source_model_projection_invalid",
                 "native core returned an unsupported source model projection",
@@ -2048,7 +2048,7 @@ class HeadlessService:
             or context["node_environment"].get("schema_version")
             != "manyforge.node_environment_projection.v4"
             or context["source_model"].get("schema_version")
-            != "manyforge.source_model_projection.v4"
+            != "manyforge.source_model_projection.v5"
         ):
             raise HeadlessApiError(
                 "source_model_context_invalid",
@@ -2078,7 +2078,7 @@ class HeadlessService:
             or context["node_environment"].get("schema_version")
             != "manyforge.node_environment_projection.v4"
             or context["source_model"].get("schema_version")
-            != "manyforge.source_model_projection.v4"
+            != "manyforge.source_model_projection.v5"
         ):
             raise HeadlessApiError(
                 "assistant_mode_context_invalid",

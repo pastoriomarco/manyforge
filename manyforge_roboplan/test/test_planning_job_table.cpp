@@ -336,7 +336,7 @@ TEST(PlanningJobCommandCodec, DecodesTheThreeMemoryOnlyCommands) {
   for (const auto kind : {CommandKind::kReadPlanningJob,
                           CommandKind::kCancelPlanningJob,
                           CommandKind::kReleasePlanningJob}) {
-    // Memory only, on the control socket: never on a deferred lane, never a
+    // Memory only, on the component socket: never on a deferred lane, never a
     // planning preemption.
     EXPECT_TRUE(IsPlanningJobControl(kind));
     EXPECT_FALSE(IsSubmissionOrdered(kind));

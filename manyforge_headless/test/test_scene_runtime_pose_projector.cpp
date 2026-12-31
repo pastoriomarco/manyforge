@@ -22,7 +22,6 @@ namespace {
 
 namespace content_identity = manyforge::content_identity;
 namespace core = manyforge::core;
-namespace deployment = manyforge::deployment;
 
 using content_identity::CanonicalValue;
 
@@ -508,61 +507,14 @@ TEST(SceneRuntimePoseProjector, CommitsChangedPoseOrOtherOrigin) {
   EXPECT_EQ(scene.commit_count, 4U);
 }
 
-CanonicalValue WithMember(const CanonicalValue &payload, const std::string &name,
-                          CanonicalValue value) {
-  auto members = payload.as_object();
-  const auto found =
-      std::find_if(members.begin(), members.end(),
-                   [&](const auto &member) { return member.first == name; });
-  if (found != members.end()) {
-    found->second = std::move(value);
-  } else {
-    members.emplace_back(name, std::move(value));
-  }
-  return CanonicalValue(std::move(members));
-}
-
-CanonicalValue ReferencedPayload(const bool coherent = true,
-                                 const bool relative = true,
-                                 const double reference_x = 0.02,
-                                 const double reference_yaw = 0.0) {
-  return WithMember(
-      WithMember(PosePayload(), "kind",
-                 CanonicalValue("simulation_entity_pose_with_references.v1")),
-      "references",
-      CanonicalValue(CanonicalValue::Array{CanonicalValue(CanonicalValue::Object{
-          {"controllable_component_id", CanonicalValue("robot")},
-          {"command_target_id", CanonicalValue("arm")},
-          {"gripper_link", CanonicalValue("gripper_base")},
-          {"coherent", CanonicalValue(coherent)},
-          {"entity", CanonicalValue("/gripper")},
-          {"link", CanonicalValue("gripper_base")},
-          {"source_header_frame_id", CanonicalValue("gripper_base")},
-          {"pose_in_reference",
-           relative
-               ? CanonicalValue(CanonicalValue::Object{
-                     {"orientation_xyzw",
-                      CanonicalValue(CanonicalValue::Array{
-                          CanonicalValue(0.0), CanonicalValue(0.0),
-                          CanonicalValue(std::sin(reference_yaw / 2.0)),
-                          CanonicalValue(std::cos(reference_yaw / 2.0))})},
-                     {"position_m", CanonicalValue(CanonicalValue::Array{
-                                        CanonicalValue(reference_x),
-                                        CanonicalValue(0.0),
-                                        CanonicalValue(0.25)})},
-                 })
-               : CanonicalValue(nullptr)},
-      })}));
-}
-
 const core::ComponentSceneFrameRefDTO kCarrier{
     core::ControllableComponentId("robot"), core::ModelInstanceId("robot.model"),
     core::FrameRoleId("gripper_tcp")};
 
 void AttachInSnapshot(FakeSceneAuthority &scene,
                       const core::Pose3DTO &pose_in_carrier = {},
-                      const std::optional<core::CarriedObjectGraspLostCheckDTO>
-                          &grasp_lost_check = std::nullopt) {
+                      const std::optional<core::GraspLostResponseDTO>
+                          &response = std::nullopt) {
   scene.state.attached = true;
   scene.state.carried_object_attachment_id =
       core::CarriedObjectAttachmentId("attachment.1");
@@ -580,259 +532,8 @@ void AttachInSnapshot(FakeSceneAuthority &scene,
               core::CarriedObjectAttachmentRevision(Digest('9')),
               core::SceneResourceId("box"), kCarrier.controllable_component_id,
               core::CommandTargetId("arm"), kCarrier, pose_in_carrier, {},
-              grasp_lost_check}},
+              response}},
       });
-}
-
-SceneRuntimeReferenceLinkResolver TcpAboveReference(std::size_t &calls) {
-  return [&calls](const core::RetainedBundleId &,
-                  const core::ComponentSceneFrameRefDTO &carrier,
-                  const std::string &reference_link) {
-    ++calls;
-    EXPECT_EQ(carrier, kCarrier);
-    EXPECT_EQ(reference_link, "gripper_base");
-    return core::Result<SceneRuntimeReferenceLinkResolution>::Ok(
-        SceneRuntimeReferenceLinkResolution{
-            core::Pose3DTO{{0.0, 0.0, 0.2}, {0.0, 0.0, 0.0, 1.0}},
-            "gripper_tcp_link"});
-  };
-}
-
-TEST(SceneRuntimePoseProjector,
-     RelativePolicySetsAttachedOffsetFromReferenceInCarrierFrame) {
-  const core::CellId cell_id("cell.1");
-  FakeSceneAuthority scene;
-  AttachInSnapshot(scene);
-  std::size_t calls = 0U;
-  SceneRuntimePoseProjector projector(scene, cell_id, Keys(), TcpAboveReference(calls));
-  const auto result = projector.Apply(
-      std::vector{Provider(cell_id)}, scene.projection.retained_bundle_id,
-      scene.projection.graph_revision, Observation(ReferencedPayload()),
-      std::nullopt, "continuous_relative_to_attached");
-  ASSERT_TRUE(result.ok()) << core::ErrorJson(result.error());
-  EXPECT_EQ(result.value().status,
-            SceneRuntimePoseApplicationStatus::kCommitted);
-  EXPECT_EQ(calls, 1U);
-  const auto &update =
-      std::get<core::UpdateObjectPoseRequestDTO>(scene.last_request->operation);
-  EXPECT_EQ(update.frame_ref, core::SceneTransactionFrameRefDTO{kCarrier});
-  EXPECT_EQ(update.expected_attached, true);
-  EXPECT_NEAR(update.pose.position_m.x_m, 0.02, 1e-12);
-  EXPECT_NEAR(update.pose.position_m.y_m, 0.0, 1e-12);
-  EXPECT_NEAR(update.pose.position_m.z_m, 0.05, 1e-12);
-  EXPECT_TRUE(update.provider_evidence.has_value());
-  ASSERT_TRUE(result.value().pose_measurement.has_value());
-  const auto &measurement = *result.value().pose_measurement;
-  ASSERT_TRUE(measurement.holder.has_value());
-  EXPECT_EQ(measurement.holder->controllable_component_id.value(), "robot");
-  EXPECT_EQ(measurement.holder->command_target_id.value(), "arm");
-  EXPECT_EQ(measurement.holder->gripper_link, "gripper_base");
-  EXPECT_EQ(std::get<SceneRuntimeMeasuredBody>(measurement.measured_against),
-            (SceneRuntimeMeasuredBody{"/gripper", "gripper_base"}));
-  EXPECT_EQ(measurement.source_header_frame_id, "gripper_base");
-  EXPECT_FALSE(measurement.baseline_offset.has_value());
-  EXPECT_FALSE(measurement.drift.has_value());
-}
-
-TEST(SceneRuntimePoseProjector, RelativePolicySelectsExactHolderTarget) {
-  const core::CellId cell_id("cell.1");
-  const auto matching = ReferencedPayload();
-  const auto other = ReferencedPayload(true, true, 0.9);
-  const auto other_target = WithMember(
-      other.find_object_member("references")->as_array().front(),
-      "command_target_id", CanonicalValue("other_gripper"));
-  const auto matching_target =
-      matching.find_object_member("references")->as_array().front();
-  const auto apply = [&](const CanonicalValue &payload) {
-    FakeSceneAuthority scene;
-    AttachInSnapshot(scene);
-    std::size_t calls = 0U;
-    SceneRuntimePoseProjector projector(scene, cell_id, Keys(), TcpAboveReference(calls));
-    const auto result = projector.Apply(
-        std::vector{Provider(cell_id)}, scene.projection.retained_bundle_id,
-        scene.projection.graph_revision, Observation(payload), std::nullopt,
-        "continuous_relative_to_attached");
-    return std::pair{result, scene.last_request};
-  };
-
-  const auto selected = apply(WithMember(
-      matching, "references",
-      CanonicalValue(CanonicalValue::Array{other_target, matching_target})));
-  ASSERT_TRUE(selected.first.ok()) << core::ErrorJson(selected.first.error());
-  ASSERT_TRUE(selected.second.has_value());
-  EXPECT_NEAR(std::get<core::UpdateObjectPoseRequestDTO>(selected.second->operation)
-                  .pose.position_m.x_m,
-              0.02, 1e-12);
-
-  const auto missing = apply(WithMember(
-      matching, "references", CanonicalValue(CanonicalValue::Array{other_target})));
-  ASSERT_FALSE(missing.first.ok());
-  EXPECT_EQ(missing.first.error().code, "scene_runtime_pose_reference_missing");
-  const auto duplicate = apply(WithMember(
-      matching, "references",
-      CanonicalValue(CanonicalValue::Array{matching_target, matching_target})));
-  ASSERT_FALSE(duplicate.first.ok());
-  EXPECT_EQ(duplicate.first.error().code, "scene_runtime_pose_payload_invalid");
-}
-
-TEST(SceneRuntimePoseProjector,
-     RelativePolicyUnchangedCarrierPoseDoesNotCommit) {
-  const core::CellId cell_id("cell.1");
-  FakeSceneAuthority scene;
-  AttachInSnapshot(scene);
-  std::size_t calls = 0U;
-  SceneRuntimePoseProjector projector(scene, cell_id, Keys(), TcpAboveReference(calls));
-  const auto apply = [&](const std::uint64_t sequence) {
-    return projector.Apply(
-        std::vector{Provider(cell_id)}, scene.projection.retained_bundle_id,
-        scene.projection.graph_revision,
-        Newer(Observation(ReferencedPayload()), sequence), std::nullopt,
-        "continuous_relative_to_attached");
-  };
-  ASSERT_TRUE(apply(2U).ok());
-  ASSERT_EQ(scene.commit_count, 1U);
-  const auto committed_pose =
-      std::get<core::UpdateObjectPoseRequestDTO>(scene.last_request->operation)
-          .pose;
-
-  // The attachment now holds exactly the committed carrier-relative pose.
-  AttachInSnapshot(scene, committed_pose);
-  const auto unchanged = apply(3U);
-  ASSERT_TRUE(unchanged.ok()) << core::ErrorJson(unchanged.error());
-  EXPECT_EQ(unchanged.value().status,
-            SceneRuntimePoseApplicationStatus::kUnchanged);
-  EXPECT_EQ(unchanged.value().projection_revision, scene.projection);
-  EXPECT_EQ(scene.commit_count, 1U);
-
-  // Any other carrier-relative pose in the scene commits.
-  AttachInSnapshot(scene, core::Pose3DTO{});
-  const auto changed = apply(4U);
-  ASSERT_TRUE(changed.ok()) << core::ErrorJson(changed.error());
-  EXPECT_EQ(changed.value().status,
-            SceneRuntimePoseApplicationStatus::kCommitted);
-  EXPECT_EQ(scene.commit_count, 2U);
-}
-
-TEST(SceneRuntimePoseProjector,
-     RelativePolicyRefusesAttachedUpdatesWithoutOneInstantReference) {
-  struct Case final {
-    CanonicalValue payload;
-    std::string code;
-  };
-  const std::vector<Case> cases{
-      {PosePayload(), "scene_runtime_pose_reference_missing"},
-      {ReferencedPayload(false), "scene_runtime_pose_reference_not_coherent"},
-      {ReferencedPayload(true, false),
-       "scene_runtime_pose_reference_unavailable"},
-  };
-  for (const auto &entry : cases) {
-    const core::CellId cell_id("cell.1");
-    FakeSceneAuthority scene;
-    AttachInSnapshot(scene);
-    std::size_t calls = 0U;
-    SceneRuntimePoseProjector projector(scene, cell_id, Keys(),
-                                        TcpAboveReference(calls));
-    const auto result = projector.Apply(
-        std::vector{Provider(cell_id)}, scene.projection.retained_bundle_id,
-        scene.projection.graph_revision, Observation(entry.payload),
-        std::nullopt, "continuous_relative_to_attached");
-    ASSERT_FALSE(result.ok());
-    EXPECT_EQ(result.error().code, entry.code);
-    EXPECT_EQ(scene.commit_count, 0U);
-    EXPECT_EQ(calls, 0U);
-  }
-
-  const core::CellId cell_id("cell.1");
-  FakeSceneAuthority scene;
-  AttachInSnapshot(scene);
-  SceneRuntimePoseProjector projector(
-      scene, cell_id, Keys(),
-      [](const core::RetainedBundleId &, const core::ComponentSceneFrameRefDTO &,
-         const std::string &) {
-        return core::Result<SceneRuntimeReferenceLinkResolution>::Err(
-            core::MakeError("scene_runtime_pose_reference_not_fixed"));
-      });
-  const auto unresolved = projector.Apply(
-      std::vector{Provider(cell_id)}, scene.projection.retained_bundle_id,
-      scene.projection.graph_revision, Observation(ReferencedPayload()),
-      std::nullopt, "continuous_relative_to_attached");
-  ASSERT_FALSE(unresolved.ok());
-  EXPECT_EQ(unresolved.error().code, "scene_runtime_pose_reference_not_fixed");
-  EXPECT_EQ(scene.commit_count, 0U);
-}
-
-TEST(SceneRuntimePoseProjector, RelativePolicyIsUnattachedWorldUpdateWhileDetached) {
-  for (const auto &payload : {PosePayload(), ReferencedPayload(false)}) {
-    const core::CellId cell_id("cell.1");
-    FakeSceneAuthority scene;
-    std::size_t calls = 0U;
-    SceneRuntimePoseProjector projector(scene, cell_id, Keys(),
-                                        TcpAboveReference(calls));
-    const auto result = projector.Apply(
-        std::vector{Provider(cell_id)}, scene.projection.retained_bundle_id,
-        scene.projection.graph_revision, Observation(payload), std::nullopt,
-        "continuous_relative_to_attached");
-    ASSERT_TRUE(result.ok()) << core::ErrorJson(result.error());
-    const auto &update = std::get<core::UpdateObjectPoseRequestDTO>(
-        scene.last_request->operation);
-    EXPECT_EQ(update.frame_ref,
-              core::SceneTransactionFrameRefDTO{core::CellSceneFrameRefDTO{cell_id}});
-    EXPECT_EQ(update.expected_attached, false);
-    EXPECT_DOUBLE_EQ(update.pose.position_m.x_m, 0.25);
-    EXPECT_EQ(calls, 0U);
-  }
-}
-
-TEST(SceneRuntimePoseProjector, ExistingPoliciesRejectReferencedPayloadShapes) {
-  const core::CellId cell_id("cell.1");
-  FakeSceneAuthority scene;
-  SceneRuntimePoseProjector projector(scene, cell_id, Keys());
-  const auto result =
-      ApplyTo(projector, scene, {Provider(cell_id)},
-              Observation(WithMember(PosePayload(), "reference",
-                                     CanonicalValue(nullptr))));
-  ASSERT_FALSE(result.ok());
-  EXPECT_EQ(result.error().code, "scene_runtime_pose_payload_invalid");
-  // The referenced kind still carries the world pose for other policies.
-  const auto world =
-      ApplyTo(projector, scene, {Provider(cell_id)},
-              Observation(ReferencedPayload()));
-  ASSERT_TRUE(world.ok()) << core::ErrorJson(world.error());
-  EXPECT_DOUBLE_EQ(std::get<core::UpdateObjectPoseRequestDTO>(
-                       scene.last_request->operation)
-                       .pose.position_m.x_m,
-                   0.25);
-}
-
-deployment::UrdfDocumentIr GripperModel() {
-  deployment::UrdfDocumentIr urdf;
-  for (const auto *name :
-       {"base", "tool0", "gripper_base", "grasp", "finger"}) {
-    urdf.links.push_back(deployment::UrdfLinkIr{name, std::nullopt, {}, {}});
-  }
-  const auto joint = [&](const char *name, const deployment::UrdfJointType type,
-                         const char *parent, const char *child,
-                         const deployment::ModelSourceVector3 xyz,
-                         const deployment::ModelSourceVector3 rpy) {
-    deployment::UrdfJointIr row{};
-    row.name = name;
-    row.type = type;
-    row.parent_link_name = parent;
-    row.child_link_name = child;
-    row.origin.xyz_m = xyz;
-    row.origin.rpy_rad = rpy;
-    urdf.joints.push_back(std::move(row));
-  };
-  constexpr double kHalfTurn = 1.5707963267948966;
-  joint("wrist", deployment::UrdfJointType::kRevolute, "base", "tool0",
-        {0.0, 0.0, 1.0}, {0.0, 0.0, 0.0});
-  joint("mount", deployment::UrdfJointType::kFixed, "tool0", "gripper_base",
-        {0.1, 0.0, 0.0}, {0.0, 0.0, kHalfTurn});
-  joint("grasp", deployment::UrdfJointType::kFixed, "gripper_base", "grasp",
-        {0.0, 0.0, 0.2}, {0.0, 0.0, 0.0});
-  joint("finger", deployment::UrdfJointType::kRevolute, "gripper_base",
-        "finger", {0.0, 0.03, 0.05}, {0.0, 0.0, 0.0});
-  return urdf;
 }
 
 // A grasp-lost Stop names the holder and every component it is
@@ -887,45 +588,6 @@ TEST(SceneRuntimePoseProjector, CarrierStopScopesTheHolderAndEverythingItIsMount
                  core::ControllableComponentId("lite_gripper")}));
 }
 
-TEST(SceneRuntimePoseProjector, FixedLinkTransformFollowsOnlyFixedJoints) {
-  const auto urdf = GripperModel();
-  const auto direct = SceneRuntimeFixedLinkTransform(urdf, "gripper_base", "grasp");
-  ASSERT_TRUE(direct.ok()) << core::ErrorJson(direct.error());
-  EXPECT_NEAR(direct.value().position_m.z_m, 0.2, 1e-12);
-  const auto inverse = SceneRuntimeFixedLinkTransform(urdf, "grasp", "gripper_base");
-  ASSERT_TRUE(inverse.ok()) << core::ErrorJson(inverse.error());
-  EXPECT_NEAR(inverse.value().position_m.z_m, -0.2, 1e-12);
-  // tool0 -> grasp composes the mount yaw: grasp sits 0.2 m along tool0 z.
-  const auto composed = SceneRuntimeFixedLinkTransform(urdf, "tool0", "grasp");
-  ASSERT_TRUE(composed.ok()) << core::ErrorJson(composed.error());
-  EXPECT_NEAR(composed.value().position_m.x_m, 0.1, 1e-12);
-  EXPECT_NEAR(composed.value().position_m.y_m, 0.0, 1e-12);
-  EXPECT_NEAR(composed.value().position_m.z_m, 0.2, 1e-12);
-  EXPECT_NEAR(composed.value().orientation.z, std::sqrt(0.5), 1e-12);
-  EXPECT_NEAR(composed.value().orientation.w, std::sqrt(0.5), 1e-12);
-  const auto same = SceneRuntimeFixedLinkTransform(urdf, "grasp", "grasp");
-  ASSERT_TRUE(same.ok());
-  EXPECT_EQ(same.value(), core::Pose3DTO{});
-
-  for (const auto &[from, to] :
-       {std::pair{"base", "grasp"}, std::pair{"finger", "grasp"}}) {
-    const auto moving = SceneRuntimeFixedLinkTransform(urdf, from, to);
-    ASSERT_FALSE(moving.ok());
-    EXPECT_EQ(moving.error().code, "scene_runtime_pose_reference_not_fixed");
-  }
-  const auto unknown = SceneRuntimeFixedLinkTransform(urdf, "camera", "grasp");
-  ASSERT_FALSE(unknown.ok());
-  EXPECT_EQ(unknown.error().code, "scene_runtime_pose_reference_link_unknown");
-}
-
-core::CarriedObjectGraspLostCheckDTO GraspCheck() { return {{0.03, 0.26}}; }
-
-core::Pose3DTO YawPose(const double x, const double yaw) {
-  return {{x, 0.0, 0.05}, {0.0, 0.0, std::sin(yaw / 2.0), std::cos(yaw / 2.0)}};
-}
-
-// Records each Stop request with the scene's commit count at that moment;
-// `not_sent` is the typed error of a Stop that could not be sent.
 struct StopRecorder final {
   std::vector<SceneRuntimeCarriedObjectLoss> requests;
   std::vector<std::size_t> commits_before;
@@ -939,225 +601,6 @@ struct StopRecorder final {
   }
 };
 
-void ExpectLostStoppedThenDetached(
-    const core::Result<SceneRuntimePoseApplicationResult> &result,
-    const FakeSceneAuthority &scene, const StopRecorder &stops,
-    const core::Pose3DTO &observed_in_cell,
-    const std::size_t prior_commits = 0U) {
-  ASSERT_FALSE(result.ok());
-  EXPECT_EQ(result.error().code, "carried_object_lost");
-  EXPECT_TRUE(
-      core::HasReason(result.error(), link::ErrorReason::carried_object_lost));
-  // OD-525 (1): the loss carries the scene_pose arm with its measured facts;
-  // the detach it performed is the scene's change.
-  const auto *pose = core::DetailsOf<link::ErrorDetailsScenePoseT>(result.error());
-  ASSERT_NE(pose, nullptr);
-  EXPECT_EQ(pose->controllable_component_id,
-            kCarrier.controllable_component_id.value());
-  // Stop first, before any scene change; then exactly one commit: the detach
-  // at the observed cell pose. The update itself is not applied.
-  ASSERT_EQ(stops.requests.size(), 1U);
-  EXPECT_EQ(stops.commits_before.front(), prior_commits);
-  EXPECT_EQ(stops.requests.front().controllable_component_id,
-            kCarrier.controllable_component_id);
-  EXPECT_EQ(stops.requests.front().carried_object_attachment_id,
-            core::CarriedObjectAttachmentId("attachment.1"));
-  EXPECT_EQ(scene.commit_count, prior_commits + 1U);
-  ASSERT_TRUE(scene.detached_at.has_value());
-  EXPECT_EQ(*scene.detached_at, observed_in_cell);
-  const auto &detach = std::get<core::DetachCarriedObjectRequestDTO>(
-      scene.last_request->operation);
-  EXPECT_EQ(detach.frame_ref,
-            core::SceneTransactionFrameRefDTO{core::CellSceneFrameRefDTO{
-                core::CellId("cell.1")}});
-}
-
-const core::Pose3DTO kObservedCellPose{{0.25, -0.5, 0.75}, {0.0, 0.0, 0.0, 1.0}};
-
-TEST(SceneRuntimePoseProjector, RelativeGraspLostComparesWithTheFirstMeasuredOffset) {
-  // Live 2026-10-26: the stream's carried offset differed from ManyForge's
-  // attach-time offset by a fixed 180° plus ~25 mm of real grasp error. That
-  // constant difference is not a loss; only drift from the first measured
-  // offset (0.02, 0, 0.05), yaw 0, is.
-  struct Case final {
-    double x;
-    double yaw;
-    bool lost;
-  };
-  for (const auto &later : {Case{0.02, 0.0, false}, Case{0.04, 0.2, false},
-                            Case{0.06, 0.0, true}, Case{0.02, 0.3, true}}) {
-    const core::CellId cell_id("cell.1");
-    FakeSceneAuthority scene;
-    const auto attach_offset = YawPose(-0.006, std::acos(-1.0));
-    AttachInSnapshot(scene, attach_offset, GraspCheck());
-    std::size_t calls = 0U;
-    StopRecorder stops;
-    SceneRuntimePoseProjector projector(scene, cell_id, Keys(), TcpAboveReference(calls),
-                                        stops.Requester(scene));
-    const auto apply = [&](const std::uint64_t sequence, const double x,
-                           const double yaw) {
-      // The fake's snapshot follows each committed projection revision.
-      AttachInSnapshot(scene, attach_offset, GraspCheck());
-      return projector.Apply(
-          std::vector{Provider(cell_id)}, scene.projection.retained_bundle_id,
-          scene.projection.graph_revision,
-          Newer(Observation(ReferencedPayload(true, true, x, yaw)), sequence),
-          std::nullopt, "continuous_relative_to_attached");
-    };
-    for (const auto sequence : {2U, 3U}) {
-      const auto baseline = apply(sequence, 0.02, 0.0);
-      ASSERT_TRUE(baseline.ok()) << core::ErrorJson(baseline.error());
-      EXPECT_EQ(baseline.value().status,
-                SceneRuntimePoseApplicationStatus::kCommitted);
-    }
-    EXPECT_TRUE(stops.requests.empty());
-    const auto result = apply(4U, later.x, later.yaw);
-    if (!later.lost) {
-      ASSERT_TRUE(result.ok()) << core::ErrorJson(result.error());
-      EXPECT_TRUE(stops.requests.empty());
-      continue;
-    }
-    ExpectLostStoppedThenDetached(result, scene, stops, kObservedCellPose, 2U);
-  }
-}
-
-TEST(SceneRuntimePoseProjector, LostSampleReappliedForPlanningRetainsEvidence) {
-  // Live 2026-10-26 (r10-E): the cheese fell at the end of a motion; its loss
-  // sample detached it and returned carried_object_lost, so that sample had
-  // no application. The next node's before-planning latch now applies the
-  // same sample again with the effective policy: the object is a world object
-  // at exactly the observed pose, which is retained planning evidence.
-  const core::CellId cell_id("cell.1");
-  FakeSceneAuthority scene;
-  const auto attach_offset = YawPose(0.02, 0.0);
-  AttachInSnapshot(scene, attach_offset, GraspCheck());
-  std::size_t calls = 0U;
-  StopRecorder stops;
-  SceneRuntimePoseProjector projector(scene, cell_id, Keys(), TcpAboveReference(calls),
-                                      stops.Requester(scene));
-  const auto apply = [&](const PoseSourceObservation &observation) {
-    return projector.Apply(
-        std::vector{Provider(cell_id)}, scene.projection.retained_bundle_id,
-        scene.projection.graph_revision, observation, std::nullopt,
-        "continuous_relative_to_attached");
-  };
-  const auto baseline =
-      apply(Newer(Observation(ReferencedPayload(true, true, 0.02, 0.0)), 2U));
-  ASSERT_TRUE(baseline.ok()) << core::ErrorJson(baseline.error());
-  AttachInSnapshot(scene, attach_offset, GraspCheck());
-  const auto lost_sample =
-      Newer(Observation(ReferencedPayload(true, true, 0.08, 0.0)), 3U);
-  ExpectLostStoppedThenDetached(apply(lost_sample), scene, stops,
-                                kObservedCellPose, 1U);
-  const auto reapplied = apply(lost_sample);
-  ASSERT_TRUE(reapplied.ok()) << core::ErrorJson(reapplied.error());
-  EXPECT_EQ(reapplied.value().status,
-            SceneRuntimePoseApplicationStatus::kUnchanged);
-  EXPECT_TRUE(SceneRuntimePoseApplicationRetainsPlanningEvidence(
-      reapplied.value().status));
-  EXPECT_EQ(stops.requests.size(), 1U);
-  EXPECT_EQ(scene.commit_count, 2U);
-}
-
-TEST(SceneRuntimePoseProjector, FailedDetachKeepsLossBaselineOnReplay) {
-  const core::CellId cell_id("cell.1");
-  FakeSceneAuthority scene;
-  const auto attach_offset = YawPose(0.02, 0.0);
-  AttachInSnapshot(scene, attach_offset, GraspCheck());
-  std::size_t calls = 0U;
-  StopRecorder stops;
-  SceneRuntimePoseProjector projector(scene, cell_id, Keys(), TcpAboveReference(calls),
-                                      stops.Requester(scene));
-  const auto apply = [&](const PoseSourceObservation &observation) {
-    return projector.Apply(
-        std::vector{Provider(cell_id)}, scene.projection.retained_bundle_id,
-        scene.projection.graph_revision, observation, std::nullopt,
-        "continuous_relative_to_attached");
-  };
-  ASSERT_TRUE(apply(Newer(Observation(ReferencedPayload(true, true, 0.02)), 2U)).ok());
-  AttachInSnapshot(scene, attach_offset, GraspCheck());
-  scene.failure = core::MakeError("detach_refused");
-  const auto lost_sample =
-      Newer(Observation(ReferencedPayload(true, true, 0.08)), 3U);
-  const auto first = apply(lost_sample);
-  ASSERT_FALSE(first.ok());
-  EXPECT_EQ(first.error().code, "carried_object_lost");
-  // The detach was attempted and refused: the scene's attachment and this
-  // projector's baseline both stay.
-  EXPECT_TRUE(scene.state.attached);
-  EXPECT_FALSE(scene.detached_at.has_value());
-
-  // Retrying the same out-of-bounds observation must not re-baseline it.
-  const auto replay = apply(lost_sample);
-  ASSERT_FALSE(replay.ok());
-  EXPECT_EQ(replay.error().code, "carried_object_lost");
-  EXPECT_TRUE(scene.state.attached);
-  EXPECT_FALSE(scene.detached_at.has_value());
-  EXPECT_EQ(stops.requests.size(), 2U);
-}
-
-TEST(SceneRuntimePoseProjector, ContinuousGraspLostComparesWithTheFirstMeasuredOffset) {
-  // The carrier sits at (0.25, -0.5, 0.75); the attachment's stored offset is
-  // identity, but the first sample measures (0.05, 0, 0): that is the
-  // baseline, not a loss.
-  const core::CellId cell_id("cell.1");
-  FakeSceneAuthority scene;
-  scene.pose = core::Pose3DTO{{0.25, -0.5, 0.75}, {}};
-  AttachInSnapshot(scene, {}, GraspCheck());
-  StopRecorder stops;
-  SceneRuntimePoseProjector projector(scene, cell_id, Keys(), {}, stops.Requester(scene));
-  const auto apply = [&](const std::uint64_t sequence, const double x) {
-    return projector.Apply(
-        std::vector{Provider(cell_id)}, scene.projection.retained_bundle_id,
-        scene.projection.graph_revision,
-        Newer(Observation(PosePayload(x)), sequence), std::nullopt, "continuous");
-  };
-  const auto first = apply(2U, 0.30);
-  ASSERT_TRUE(first.ok()) << core::ErrorJson(first.error());
-  EXPECT_EQ(first.value().status, SceneRuntimePoseApplicationStatus::kCommitted);
-  // As the scene owner does: the committed offset is the measured one.
-  AttachInSnapshot(scene, core::Pose3DTO{{0.05, 0.0, 0.0}, {}}, GraspCheck());
-  const auto within = apply(3U, 0.31);
-  ASSERT_TRUE(within.ok()) << core::ErrorJson(within.error());
-  EXPECT_TRUE(stops.requests.empty());
-  AttachInSnapshot(scene, core::Pose3DTO{{0.05, 0.0, 0.0}, {}}, GraspCheck());
-  const auto lost = apply(4U, 0.40);
-  ExpectLostStoppedThenDetached(
-      lost, scene, stops, core::Pose3DTO{{0.40, -0.5, 0.75}, {0.0, 0.0, 0.0, 1.0}},
-      2U);
-  // Afterwards the object is an ordinary world object, and its baseline is
-  // gone: a new attachment re-baselines on its first sample.
-  const auto world = apply(5U, 0.35);
-  ASSERT_TRUE(world.ok()) << core::ErrorJson(world.error());
-  EXPECT_EQ(world.value().status, SceneRuntimePoseApplicationStatus::kCommitted);
-  scene.pose = core::Pose3DTO{{0.25, -0.5, 0.75}, {}};
-  AttachInSnapshot(scene, {}, GraspCheck());
-  const auto reattached = apply(6U, 0.40);
-  ASSERT_TRUE(reattached.ok()) << core::ErrorJson(reattached.error());
-  EXPECT_EQ(stops.requests.size(), 1U);
-}
-
-TEST(SceneRuntimePoseProjector, CarriedObjectLostTextComesFromItsErrorRow) {
-  EXPECT_EQ(core::kCarriedObjectLostRow.code, "scene.carried_object_lost");
-  EXPECT_EQ(core::kCarriedObjectLostRow.compact_text, "Carried object lost");
-  EXPECT_EQ(core::CarriedObjectLostFullText("box", 0.052, 0.0523599, 0.03, 0.26),
-            "box moved 52.0 mm / 3.0° from its grasp pose (bound 30.0 mm / "
-            "14.9°); it was detached and the motion stopped.");
-  EXPECT_EQ(
-      core::CarriedObjectLostFullText("box", 0.052, 0.0523599, 0.03, 0.26, false),
-      "box moved 52.0 mm / 3.0° from its grasp pose (bound 30.0 mm / "
-      "14.9°); it was detached.");
-  EXPECT_EQ(core::CarriedObjectLostFullText("box", 0.052, 0.0523599, 0.03, 0.26,
-                                            true, false),
-            "box moved 52.0 mm / 3.0° from its grasp pose (bound 30.0 mm / "
-            "14.9°); the motion stopped.");
-  EXPECT_EQ(core::CarriedObjectLostFullText("box", 0.052, 0.0523599, 0.03, 0.26,
-                                            false, false),
-            "box moved 52.0 mm / 3.0° from its grasp pose (bound 30.0 mm / "
-            "14.9°).");
-}
-
-// Records each signal publication.
 struct SignalRecorder final {
   std::vector<SceneRuntimeCarriedObjectLoss> published;
   SceneRuntimeCarriedObjectLostSignalPublisher Publisher() {
@@ -1168,64 +611,63 @@ struct SignalRecorder final {
   }
 };
 
-TEST(SceneRuntimePoseProjector, OnGraspLostFlagsDriveSignalStopDetachAndAlarm) {
-  // Every combination the attach node allows (an alarm forces the Stop): the
-  // signal is always published; Stop and detach follow their flags; the
-  // alarm selector and the key travel in the details.
-  const std::vector<core::GraspLostResponseDTO> responses{
-      {true, true, std::nullopt, true},    {true, true, std::nullopt, false},
-      {false, true, std::nullopt, true},   {false, true, "part_lost", false},
-      {false, false, "part_lost", true},   {false, false, std::nullopt, false}};
-  for (const auto &response : responses) {
-    const core::CellId cell_id("cell.1");
+TEST(SceneRuntimePoseProjector, OpeningLossWithDefaultAndExplicitResponse) {
+  for (const bool configured : {false, true}) {
     FakeSceneAuthority scene;
-    scene.pose = core::Pose3DTO{{0.25, -0.5, 0.75}, {}};
-    auto check = GraspCheck();
-    if (!response.is_default())
-      check.on_grasp_lost = response;
-    AttachInSnapshot(scene, {}, check);
+    if (configured)
+      AttachInSnapshot(scene, {}, core::GraspLostResponseDTO{false, false, "lost", true});
+    else
+      AttachInSnapshot(scene);
     StopRecorder stops;
     SignalRecorder signals;
-    SceneRuntimePoseProjector projector(scene, cell_id, Keys(), {},
-                                        stops.Requester(scene),
-                                        signals.Publisher());
-    const auto apply = [&](const std::uint64_t sequence, const double x) {
-      return projector.Apply(
-          std::vector{Provider(cell_id)}, scene.projection.retained_bundle_id,
-          scene.projection.graph_revision,
-          Newer(Observation(PosePayload(x)), sequence), std::nullopt,
-          "continuous");
-    };
-    const auto first = apply(2U, 0.30);
-    ASSERT_TRUE(first.ok()) << core::ErrorJson(first.error());
-    AttachInSnapshot(scene, core::Pose3DTO{{0.05, 0.0, 0.0}, {}}, check);
-    const auto lost = apply(3U, 0.40);
+    SceneRuntimePoseProjector projector(scene, core::CellId("cell.1"), Keys(),
+                                        stops.Requester(scene), signals.Publisher());
+    const auto lost = projector.GripperOpeningLost(
+        scene.snapshot->carried_object_attachments.front(), scene.projection, .18, .11, .17);
     ASSERT_FALSE(lost.ok());
-    EXPECT_EQ(lost.error().code, "carried_object_lost");
-    // The signal is always published, with the loss it answers: the holder,
-    // this sample's scene request key as the event id, the stored key and the
-    // configured alarm selector.
+    const auto json = core::ErrorJson(lost.error());
+    EXPECT_NE(json.find("gripper_left_held_range"), std::string::npos);
+    EXPECT_NE(json.find("actual_position"), std::string::npos);
+    EXPECT_EQ(json.find("translation_m"), std::string::npos);
+    EXPECT_FALSE(scene.detached_at);
+    EXPECT_EQ(stops.requests.size(), configured ? 0U : 1U);
     ASSERT_EQ(signals.published.size(), 1U);
-    EXPECT_EQ(signals.published.front().command_target_id,
-              core::CommandTargetId("arm"));
-    EXPECT_EQ(signals.published.front().carried_object_attachment_id,
-              core::CarriedObjectAttachmentId("attachment.1"));
-    EXPECT_EQ(signals.published.front().loss_event_id,
-              core::RequestKeyText(Key(2U)));
-    EXPECT_EQ(signals.published.front().set_key, response.set_key);
-    EXPECT_EQ(signals.published.front().raise_alarm, response.raise_alarm);
-    // Stop and detach follow their flags; nothing of the update is applied.
-    EXPECT_EQ(stops.requests.size(), response.stop_motion ? 1U : 0U);
-    EXPECT_EQ(scene.detached_at.has_value(), response.detach);
-    if (!response.detach) {
-      // Kept attached: the loss fires once for this attachment.
-      AttachInSnapshot(scene, core::Pose3DTO{{0.05, 0.0, 0.0}, {}}, check);
-      const auto again = apply(4U, 0.45);
-      ASSERT_TRUE(again.ok()) << core::ErrorJson(again.error());
-      EXPECT_EQ(signals.published.size(), 1U);
-      EXPECT_EQ(stops.requests.size(), response.stop_motion ? 1U : 0U);
-    }
+    const auto event = projector.TakeLastCarriedObjectLoss();
+    ASSERT_TRUE(event);
+    EXPECT_FALSE(event->detach);
+    EXPECT_EQ(event->raise_alarm, !configured);
+    EXPECT_EQ(event->set_key.has_value(), configured);
   }
+}
+
+TEST(SceneRuntimePoseProjector, OnlyOptedInExcessClosureDetachesAtLastCarriedPose) {
+  const auto check_loss = [](bool enabled, bool closed, bool expect_detach) {
+    FakeSceneAuthority scene;
+    const core::GraspLostResponseDTO check{true, true, "lost", enabled};
+    AttachInSnapshot(scene, {}, check);
+    const core::Pose3DTO last{{0.25, -0.5, 0.75}, {}};
+    scene.pose = last;
+    StopRecorder stops;
+    SignalRecorder signals;
+    SceneRuntimePoseProjector projector(scene, core::CellId("cell.1"), Keys(),
+                                        stops.Requester(scene), signals.Publisher());
+    const auto lost = projector.GripperOpeningLost(
+        scene.snapshot->carried_object_attachments.front(), scene.projection,
+        closed ? .08 : .18, .09, .17, closed);
+    ASSERT_FALSE(lost.ok());
+    const auto reason = expect_detach ? "gripper_overclosed_detached_estimate"
+                                      : "gripper_left_held_range";
+    EXPECT_NE(core::ErrorJson(lost.error()).find(reason), std::string::npos);
+    EXPECT_EQ(scene.detached_at.has_value(), expect_detach);
+    if (scene.detached_at) {
+      EXPECT_EQ(*scene.detached_at, last);
+    }
+    EXPECT_EQ(stops.requests.size(), 1U);
+    EXPECT_EQ(signals.published.size(), 1U);
+  };
+  check_loss(true, true, true);
+  check_loss(false, true, false);
+  check_loss(true, false, false);
 }
 
 TEST(SceneRuntimePoseProjector, FailedSignalPublicationFailsClosedOncePerLoss) {
@@ -1239,41 +681,27 @@ TEST(SceneRuntimePoseProjector, FailedSignalPublicationFailsClosedOncePerLoss) {
       const core::CellId cell_id("cell.1");
       FakeSceneAuthority scene;
       scene.pose = core::Pose3DTO{{0.25, -0.5, 0.75}, {}};
-      auto check = GraspCheck();
-      check.on_grasp_lost = core::GraspLostResponseDTO{false, false, std::nullopt, detach};
+      const core::GraspLostResponseDTO check{false, false, std::nullopt, detach};
       AttachInSnapshot(scene, {}, check);
       StopRecorder stops;
       std::size_t publications = 0U;
       SceneRuntimePoseProjector projector(
-          scene, cell_id, Keys(), {}, stops.Requester(scene),
+          scene, cell_id, Keys(), stops.Requester(scene),
           [&](const SceneRuntimeCarriedObjectLoss &) {
             ++publications;
             return std::optional(core::MakeError(code));
           });
-      const auto apply = [&](const std::uint64_t sequence, const double x) {
-        return projector.Apply(
-            std::vector{Provider(cell_id)}, scene.projection.retained_bundle_id,
-            scene.projection.graph_revision,
-            Newer(Observation(PosePayload(x)), sequence), std::nullopt,
-            "continuous");
-      };
-      ASSERT_TRUE(apply(2U, 0.30).ok());
-      AttachInSnapshot(scene, core::Pose3DTO{{0.05, 0.0, 0.0}, {}}, check);
-      const auto lost = apply(3U, 0.40);
+      const auto lost = projector.GripperOpeningLost(
+          scene.snapshot->carried_object_attachments.front(), scene.projection, .08, .11, .17, true);
       ASSERT_FALSE(lost.ok());
       EXPECT_EQ(lost.error().code, "carried_object_lost");
       EXPECT_EQ(publications, 1U);
       // Fails closed: the failed signal forces the carrier Stop.
       EXPECT_EQ(stops.requests.size(), 1U);
       EXPECT_EQ(scene.detached_at.has_value(), detach);
-      if (!detach) {
-        // Kept attached: the next sample raises nothing again.
-        AttachInSnapshot(scene, core::Pose3DTO{{0.05, 0.0, 0.0}, {}}, check);
-        const auto again = apply(4U, 0.45);
-        ASSERT_TRUE(again.ok()) << core::ErrorJson(again.error());
-        EXPECT_EQ(publications, 1U);
-        EXPECT_EQ(stops.requests.size(), 1U);
-      }
+      const auto event = projector.TakeLastCarriedObjectLoss();
+      ASSERT_TRUE(event);
+      EXPECT_TRUE(event->raise_alarm);
     }
   }
 }
@@ -1285,12 +713,11 @@ TEST(SceneRuntimePoseProjector, StopIsSentBeforeTheSignalWithoutWaiting) {
   const core::CellId cell_id("cell.1");
   FakeSceneAuthority scene;
   scene.pose = core::Pose3DTO{{0.25, -0.5, 0.75}, {}};
-  auto check = GraspCheck();
-  check.on_grasp_lost = core::GraspLostResponseDTO{false, true, std::nullopt, false};
+  const core::GraspLostResponseDTO check{false, true, std::nullopt, false};
   AttachInSnapshot(scene, {}, check);
   std::vector<std::string> order;
   SceneRuntimePoseProjector projector(
-      scene, cell_id, Keys(), {},
+      scene, cell_id, Keys(),
       [&](const SceneRuntimeCarriedObjectLoss &loss) {
         EXPECT_TRUE(loss.stop_requested);
         order.emplace_back("stop");
@@ -1302,15 +729,8 @@ TEST(SceneRuntimePoseProjector, StopIsSentBeforeTheSignalWithoutWaiting) {
         order.emplace_back("signal");
         return std::optional<core::ErrorDTO>{};
       });
-  const auto apply = [&](const std::uint64_t sequence, const double x) {
-    return projector.Apply(
-        std::vector{Provider(cell_id)}, scene.projection.retained_bundle_id,
-        scene.projection.graph_revision,
-        Newer(Observation(PosePayload(x)), sequence), std::nullopt, "continuous");
-  };
-  ASSERT_TRUE(apply(2U, 0.30).ok());
-  AttachInSnapshot(scene, core::Pose3DTO{{0.05, 0.0, 0.0}, {}}, check);
-  const auto lost = apply(3U, 0.40);
+  const auto lost = projector.GripperOpeningLost(
+      scene.snapshot->carried_object_attachments.front(), scene.projection, .18, .11, .17);
   ASSERT_FALSE(lost.ok());
   EXPECT_EQ(order, (std::vector<std::string>{"stop", "signal"}));
   EXPECT_EQ(lost.error().code, "carried_object_lost");
@@ -1323,81 +743,18 @@ TEST(SceneRuntimePoseProjector, AStopThatCouldNotBeSentStillSendsTheSignal) {
   const core::CellId cell_id("cell.1");
   FakeSceneAuthority scene;
   scene.pose = core::Pose3DTO{{0.25, -0.5, 0.75}, {}};
-  AttachInSnapshot(scene, {}, GraspCheck());
+  AttachInSnapshot(scene);
   StopRecorder stops;
   stops.not_sent = core::MakeError("carrier_stop_unavailable");
   SignalRecorder signals;
-  SceneRuntimePoseProjector projector(scene, cell_id, Keys(), {}, stops.Requester(scene),
+  SceneRuntimePoseProjector projector(scene, cell_id, Keys(), stops.Requester(scene),
                                       signals.Publisher());
-  const auto apply = [&](const std::uint64_t sequence, const double x) {
-    return projector.Apply(
-        std::vector{Provider(cell_id)}, scene.projection.retained_bundle_id,
-        scene.projection.graph_revision,
-        Newer(Observation(PosePayload(x)), sequence), std::nullopt, "continuous");
-  };
-  ASSERT_TRUE(apply(2U, 0.30).ok());
-  AttachInSnapshot(scene, core::Pose3DTO{{0.05, 0.0, 0.0}, {}}, GraspCheck());
-  const auto lost = apply(3U, 0.40);
+  const auto lost = projector.GripperOpeningLost(
+      scene.snapshot->carried_object_attachments.front(), scene.projection, .18, .11, .17);
   ASSERT_FALSE(lost.ok());
   EXPECT_EQ(lost.error().code, "carried_object_lost");
   EXPECT_EQ(stops.requests.size(), 1U);
   EXPECT_EQ(signals.published.size(), 1U);
-}
-
-TEST(SceneRuntimePoseProjector, RefusedDetachKeepsTheGraspBaseline) {
-  // A refused detach leaves the attachment and its baseline, so the
-  // next sample detects the loss again and retries the detach.
-  const core::CellId cell_id("cell.1");
-  FakeSceneAuthority scene;
-  scene.pose = core::Pose3DTO{{0.25, -0.5, 0.75}, {}};
-  AttachInSnapshot(scene, {}, GraspCheck());
-  StopRecorder stops;
-  SignalRecorder signals;
-  SceneRuntimePoseProjector projector(scene, cell_id, Keys(), {}, stops.Requester(scene),
-                                      signals.Publisher());
-  const auto apply = [&](const std::uint64_t sequence, const double x) {
-    return projector.Apply(
-        std::vector{Provider(cell_id)}, scene.projection.retained_bundle_id,
-        scene.projection.graph_revision,
-        Newer(Observation(PosePayload(x)), sequence), std::nullopt, "continuous");
-  };
-  ASSERT_TRUE(apply(2U, 0.30).ok());
-  AttachInSnapshot(scene, core::Pose3DTO{{0.05, 0.0, 0.0}, {}}, GraspCheck());
-  scene.detach_refusals = 1U;
-  const auto refused = apply(3U, 0.40);
-  ASSERT_FALSE(refused.ok());
-  EXPECT_EQ(refused.error().code, "carried_object_lost");
-  EXPECT_FALSE(scene.detached_at.has_value());
-  // Still attached, same baseline: the next sample is lost again (not a new
-  // baseline) and this time the detach commits.
-  AttachInSnapshot(scene, core::Pose3DTO{{0.05, 0.0, 0.0}, {}}, GraspCheck());
-  const auto retried = apply(4U, 0.41);
-  ASSERT_FALSE(retried.ok());
-  EXPECT_EQ(retried.error().code, "carried_object_lost");
-  ASSERT_TRUE(scene.detached_at.has_value());
-  EXPECT_EQ(signals.published.size(), 2U);
-}
-
-TEST(SceneRuntimePoseProjector, GraspLostCheckOnlyForMeasuredOffsetPolicies) {
-  // Without a check every update applies; between_nodes is not checked.
-  for (const auto *policy : {"continuous", "between_nodes"}) {
-    for (const bool checked : {false, true}) {
-      if (checked && std::string_view(policy) == "continuous")
-        continue;
-      const core::CellId cell_id("cell.1");
-      FakeSceneAuthority scene;
-      AttachInSnapshot(scene, {},
-                       checked ? std::optional(GraspCheck()) : std::nullopt);
-      SceneRuntimePoseProjector projector(scene, cell_id, Keys());
-      const auto result = projector.Apply(
-          std::vector{Provider(cell_id)}, scene.projection.retained_bundle_id,
-          scene.projection.graph_revision, Observation(PosePayload(1.8)),
-          std::nullopt, policy);
-      ASSERT_TRUE(result.ok()) << core::ErrorJson(result.error());
-      EXPECT_EQ(result.value().status,
-                SceneRuntimePoseApplicationStatus::kCommitted);
-    }
-  }
 }
 
 TEST(SceneRuntimePoseProjector, DeadbandTreatsSmallSameOriginChangesAsUnchanged) {

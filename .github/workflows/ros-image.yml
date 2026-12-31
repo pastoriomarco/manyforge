@@ -162,6 +162,12 @@ jobs:
           cache-from: type=gha,scope=manyforge-ros-${{ matrix.arch }}
           cache-to: type=gha,scope=manyforge-ros-${{ matrix.arch }},mode=max,ignore-error=true
 
+      - name: Wait until the registry serves the image
+        env:
+          IMAGE: ${{ needs.inputs.outputs.image }}
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: scripts/ci/wait-for-registry-image.sh "$IMAGE@$DIGEST"
+
       - uses: actions/attest-build-provenance@v2
         with:
           subject-name: ${{ needs.inputs.outputs.image }}

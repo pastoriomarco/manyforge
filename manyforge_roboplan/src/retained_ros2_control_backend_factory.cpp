@@ -627,6 +627,10 @@ make_retained_ros2_control_gripper_backends(
     auto &config = target.config;
     const auto &binding = target.binding;
     declare_gripper_feedback_stream(config, binding);
+    config.gripper->has_opening_source =
+        config.gripper->actuation_kind == core::GripperActuationKind::kPositionCommanded &&
+        config.arm.measured_joint_state_lane.has_value() && binding.value().resources.size() == 1U &&
+        binding.value().resources.front().source_joint_name.has_value();
     if (config.gripper->output_mode != core::GripperOutputMode::kNone &&
         config.arm.measured_joint_state_lane &&
         (!measured_lane || (!measured_lane->gripper_feedback_stream &&

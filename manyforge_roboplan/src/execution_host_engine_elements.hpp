@@ -478,8 +478,8 @@ class EngineHost {
   /// commit and the observation number's read).
   virtual PerceptionScene &PerceptionSceneOwner() noexcept { return NoPerceptionScene(); }
   /// `close_run` (OD-465 (3)): every perception element releases the run's
-  /// claims. Memory only.
-  virtual void ClosePerceptionRun() noexcept {}
+  /// claims. A verified Scene reload also discards the old list. Memory only.
+  virtual void ClosePerceptionRun(bool /*scene_reloaded*/) noexcept {}
 };
 
 /// The facts publisher's and the link's bindings (S1.6, R4), memory hand-offs.
@@ -506,7 +506,7 @@ struct FactHooks {
   std::function<void(std::uint64_t request_id, link::PreparationDiscardReason reason)>
       preparation_discarded;
   std::function<void(std::uint64_t request_id, link::P2BlendStatus status,
-                     std::optional<link::P2BlendReasonT> reason)> blend_status;
+                     std::optional<engine_facts::BlendReason> reason)> blend_status;
   /// F13; `error_reason` (OD-652): the original typed refusal behind `reason`.
   std::function<void(std::uint64_t request_id, link::P2BlendReasonCode reason,
                      std::string node_instance_id, std::optional<link::ErrorReason> error_reason)>

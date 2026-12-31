@@ -1,0 +1,180 @@
+{
+  "api_version": "manyforge.scenario.project.v3",
+  "content": {
+    "deployment_present": true,
+    "program_present": true
+  },
+  "description": "Isaac Sim • one observed pick with wrist-mounted RGB-D, PincOpen and OctoMap. Simulation only.",
+  "members": {
+    "deployment.yaml": "sha256:f7ff1114d4fa255582682653477e107f78febe1fe6a99e79dbafc4f6a24cddb5",
+    "program.yaml": "sha256:5dcdce9d59e567ad940cc39b6bca4d7c42183d3a558b95efa07bde3b2e6bd97e"
+  },
+  "name": "sim_lite6_pincopen_bin_picking",
+  "saved_status": {
+    "checked_content_digest": "sha256:0c4e5ef68cff02fafd79660972170e3b289ba65adea3ce0bef80dea4b7a8ff4e",
+    "last_known_status": "unknown",
+    "manyforge_version": "0.5.1"
+  },
+  "scenario_id": "sim_lite6_pincopen_bin_picking",
+  "source_snapshot": {
+    "entries": [
+      {
+        "content_digest": "sha256:2f6dd2c8b41d7387faf730a95721f4ee985b3947992d97d99964b557636eaf84",
+        "source_id": "component:bin_camera:srdf"
+      },
+      {
+        "content_digest": "sha256:b0dde69df22fc8aab5fd52277edd54d116c3387c2ee6ffc958849e04789da81d",
+        "source_id": "component:bin_camera:urdf"
+      },
+      {
+        "content_digest": "sha256:ac91231b9338ecc99dc4f318854f3288d427dbf7d36d5f1a916b7cdb00e0ee8b",
+        "source_id": "component:lite6_robot:resource:package://manyforge_example_models/models/lite6_lite_gripper/meshes/lite6/collision/link1.stl"
+      },
+      {
+        "content_digest": "sha256:2945b39ecc4154da30d1ebe5a9b380e742a379fb0902148f2e286672f46ee1db",
+        "source_id": "component:lite6_robot:resource:package://manyforge_example_models/models/lite6_lite_gripper/meshes/lite6/collision/link2.stl"
+      },
+      {
+        "content_digest": "sha256:9af8b412d1f9bc5714be78f4473f28f4ffa91caa0455f215e24e132c8ef433cd",
+        "source_id": "component:lite6_robot:resource:package://manyforge_example_models/models/lite6_lite_gripper/meshes/lite6/collision/link3.stl"
+      },
+      {
+        "content_digest": "sha256:17ff580ba7a4477c120374b2e6396940bab2cdc8fad07a34af9ae44b08ee1515",
+        "source_id": "component:lite6_robot:resource:package://manyforge_example_models/models/lite6_lite_gripper/meshes/lite6/collision/link4.stl"
+      },
+      {
+        "content_digest": "sha256:f69ec2478819438078db12412597d51bb815acb66d0e1aaa57d4d0f93630fc9c",
+        "source_id": "component:lite6_robot:resource:package://manyforge_example_models/models/lite6_lite_gripper/meshes/lite6/collision/link5.stl"
+      },
+      {
+        "content_digest": "sha256:6c2492bd20f3b7216626f00f7e8b63cda12e3faec9b64c6216d1d53022f2ee18",
+        "source_id": "component:lite6_robot:resource:package://manyforge_example_models/models/lite6_lite_gripper/meshes/lite6/collision/link6.stl"
+      },
+      {
+        "content_digest": "sha256:728a2e960227fe8b781e7220e0c9a171e2f746524c5db7875bb15b3a2ce2ff92",
+        "source_id": "component:lite6_robot:resource:package://manyforge_example_models/models/lite6_lite_gripper/meshes/lite6/collision/link_base.stl"
+      },
+      {
+        "content_digest": "sha256:41d28af66c2fbd6a93b9fb5f9cfceb3c1de1f021928006871ae4e9d813f8459a",
+        "source_id": "component:lite6_robot:resource:package://manyforge_example_models/models/lite6_lite_gripper/meshes/lite6/visual/link1.stl"
+      },
+      {
+        "content_digest": "sha256:d082d23629f1fe619bfc664208039e177cf774a6f953c2c1722aec20edd73ca4",
+        "source_id": "component:lite6_robot:resource:package://manyforge_example_models/models/lite6_lite_gripper/meshes/lite6/visual/link2.stl"
+      },
+      {
+        "content_digest": "sha256:ff11c8164bb932cfdfedf27f875e5d5bd3ae13df128c44809da1bf15b712d759",
+        "source_id": "component:lite6_robot:resource:package://manyforge_example_models/models/lite6_lite_gripper/meshes/lite6/visual/link3.stl"
+      },
+      {
+        "content_digest": "sha256:902ef2e6c6f66f0fa72b8b7e242ea75ea85af7dfd35581997ceaf475e25a4954",
+        "source_id": "component:lite6_robot:resource:package://manyforge_example_models/models/lite6_lite_gripper/meshes/lite6/visual/link4.stl"
+      },
+      {
+        "content_digest": "sha256:3e0c201146a4444a08493d83a273f81b0298a723186a2bb27ede21c574237a41",
+        "source_id": "component:lite6_robot:resource:package://manyforge_example_models/models/lite6_lite_gripper/meshes/lite6/visual/link5.stl"
+      },
+      {
+        "content_digest": "sha256:36a7bad22997a0938884485997f026b602bd952674a22d3a8e47cc160cde70d8",
+        "source_id": "component:lite6_robot:resource:package://manyforge_example_models/models/lite6_lite_gripper/meshes/lite6/visual/link6.stl"
+      },
+      {
+        "content_digest": "sha256:84f69488a1de60c76c23f83b1759ed76e9235bd56b4b98b4c997c24c18ba7b42",
+        "source_id": "component:lite6_robot:resource:package://manyforge_example_models/models/lite6_lite_gripper/meshes/lite6/visual/link_base.stl"
+      },
+      {
+        "content_digest": "sha256:a4be77f1dc363ff0dfd0102f7921a81e09c838ca2d0e2581a829e081ee2f4f9e",
+        "source_id": "component:lite6_robot:srdf"
+      },
+      {
+        "content_digest": "sha256:71ab0f5c34f27aebd8dd84ef7da1fb80e6bd250bff0926d801d1dc5578b91349",
+        "source_id": "component:lite6_robot:urdf"
+      },
+      {
+        "content_digest": "sha256:25043099c31b8a83adf459d8a86a57da29b78de127398ee5052d2d52ba26f57f",
+        "source_id": "component:pincopen:resource:package://manyforge_example_models/models/pincopen/meshes/25043099c31b8a83adf459d8a86a57da29b78de127398ee5052d2d52ba26f57f.stl"
+      },
+      {
+        "content_digest": "sha256:466cba605f6365314eb3fe61578028203e2255f3b3c119e2e06fab3e647c361b",
+        "source_id": "component:pincopen:resource:package://manyforge_example_models/models/pincopen/meshes/466cba605f6365314eb3fe61578028203e2255f3b3c119e2e06fab3e647c361b.stl"
+      },
+      {
+        "content_digest": "sha256:8e9bd2c5e9387c8890ab1c6a0a6212f3d31c6b89a2953f42776e6b18ec1bafbb",
+        "source_id": "component:pincopen:resource:package://manyforge_example_models/models/pincopen/meshes/po_body_collision.stl"
+      },
+      {
+        "content_digest": "sha256:69b8b0b686987c8ac95ed8a166eacff60fe17e1e873bbf031d8161aef524f317",
+        "source_id": "component:pincopen:resource:package://manyforge_example_models/models/pincopen/meshes/po_body_visual.stl"
+      },
+      {
+        "content_digest": "sha256:f552ec47cfa1344a98968c66a9115249ba0943198fbf3ceac4e02c182f56a48f",
+        "source_id": "component:pincopen:resource:package://manyforge_example_models/models/pincopen/meshes/po_left_inner_collision.stl"
+      },
+      {
+        "content_digest": "sha256:2b27719e7ffd58ca9faff5e863a6b39ac50cb7a09098a6db50aa9a17b9668b8c",
+        "source_id": "component:pincopen:resource:package://manyforge_example_models/models/pincopen/meshes/po_left_inner_visual.stl"
+      },
+      {
+        "content_digest": "sha256:a9865b95c61c4c3c1eb488635c0bdbddcd4e5d567c002afdf5eb0fa91d293e38",
+        "source_id": "component:pincopen:resource:package://manyforge_example_models/models/pincopen/meshes/po_left_jaw_collision.stl"
+      },
+      {
+        "content_digest": "sha256:100fd8655fb308e525779924aba22a9bcb8ac96241e0fe646b7ea351c7ade60a",
+        "source_id": "component:pincopen:resource:package://manyforge_example_models/models/pincopen/meshes/po_left_jaw_visual.stl"
+      },
+      {
+        "content_digest": "sha256:14f60beba7d9075c962250edec665bcbc4852303ccdbc30e7525e9017a5f8191",
+        "source_id": "component:pincopen:resource:package://manyforge_example_models/models/pincopen/meshes/po_left_rocker_collision.stl"
+      },
+      {
+        "content_digest": "sha256:9a48ad36de353051f2eaa44459b7a85eb128c5c315f0fef2664db8398cdcdab2",
+        "source_id": "component:pincopen:resource:package://manyforge_example_models/models/pincopen/meshes/po_left_rocker_visual.stl"
+      },
+      {
+        "content_digest": "sha256:95773ca11ce311872225b384eba70884bae82b9084c0aa67147a6f00c6323733",
+        "source_id": "component:pincopen:resource:package://manyforge_example_models/models/pincopen/meshes/po_right_inner_collision.stl"
+      },
+      {
+        "content_digest": "sha256:9b04c7ef0f386ab3ca3eb98e9476f7f00d8cf67d298e317e767b2eb9ecd99c2d",
+        "source_id": "component:pincopen:resource:package://manyforge_example_models/models/pincopen/meshes/po_right_inner_visual.stl"
+      },
+      {
+        "content_digest": "sha256:08716f3452f688b6c99ad76232d7d5f00073dc0695222bf1c8c0a6c853ee240b",
+        "source_id": "component:pincopen:resource:package://manyforge_example_models/models/pincopen/meshes/po_right_jaw_collision.stl"
+      },
+      {
+        "content_digest": "sha256:88e9c62454c04a2e435a69bbdb818fdd0b4cd1acee07313692da35f46053fed6",
+        "source_id": "component:pincopen:resource:package://manyforge_example_models/models/pincopen/meshes/po_right_jaw_visual.stl"
+      },
+      {
+        "content_digest": "sha256:7f715ab8d44a0a33012aee72ad840aeb4a750ce2750e05a94509dfc6cbcb14c9",
+        "source_id": "component:pincopen:resource:package://manyforge_example_models/models/pincopen/meshes/po_right_rocker_collision.stl"
+      },
+      {
+        "content_digest": "sha256:5b0600752145bbf73c6a2157c2fe64f28734379f038a2d94a0d193c84a5c14c4",
+        "source_id": "component:pincopen:resource:package://manyforge_example_models/models/pincopen/meshes/po_right_rocker_visual.stl"
+      },
+      {
+        "content_digest": "sha256:c09f4cdc8030f1aecf4eac0536a9043a134905dddbea2219da7017d00663ae8a",
+        "source_id": "component:pincopen:srdf"
+      },
+      {
+        "content_digest": "sha256:a89a1b6d2ac51bfcc6015e0218c00f0e1d7b0e80ec94be342add7a5fd4848c9e",
+        "source_id": "component:pincopen:urdf"
+      },
+      {
+        "content_digest": "sha256:87724a2ca35d852e2b99a60f6f9567db938c7a4dac3b94bb4d8715ff12ba00d7",
+        "source_id": "component:wrist_bracket:resource:package://d435_bracket/meshes/visual/d435_with_cam_stand.stl"
+      },
+      {
+        "content_digest": "sha256:3dd9d96887dc1153a8ad3ac686c73f64b8e251b1d0a279022c7f2ba586e3d621",
+        "source_id": "component:wrist_bracket:srdf"
+      },
+      {
+        "content_digest": "sha256:3b68f537907d010b8ab59fca12f6615e51d3c276eab3cb9f0e1890a6e75d8f66",
+        "source_id": "component:wrist_bracket:urdf"
+      }
+    ],
+    "schema_version": "manyforge.scenario.source_snapshot.v1"
+  }
+}

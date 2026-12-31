@@ -188,7 +188,7 @@ using EngineRun = ::manyforge::program_engine::Run;
   return static_cast<std::size_t>(std::count_if(rig.after.requests.begin(), rig.after.requests.end(),
                                                 [](const SentRequest &r) {
                                                   return r.command == "acknowledge_completed" ||
-                                                         r.command == "apply_operation_recovery";
+                                                         r.command == "close_operation";
                                                 }));
 }
 
@@ -200,7 +200,7 @@ using EngineRun = ::manyforge::program_engine::Run;
 /// The close before a retry (`close_operation`, the node's own request),
 /// answered; then the retry waits its delay (v2_owner.py `_after_close`).
 LeafStep AnswerClose(LeafAction &action, FakeContext &context, const bool accepted = true) {
-  EXPECT_EQ(context.Last().command, "apply_operation_recovery");
+  EXPECT_EQ(context.Last().command, "close_operation");
   return JudgeAct(action, context, CompleteResultOf(context, LastSent(context), {{"result", Obj({{"accepted", Flag(accepted)}})}}));
 }
 
@@ -381,7 +381,7 @@ void ExpectHeldWithTheOperationLive(OwnerRig &rig) {
   EXPECT_EQ(rig.owner->state(), RunState::kInterventionRequired);
   EXPECT_EQ(rig.Submits("tool_move"), 1U);
   EXPECT_EQ(rig.SentCount("acknowledge_completed"), 0U);
-  EXPECT_EQ(rig.SentCount("apply_operation_recovery"), 0U);  // the close waits for Continue
+  EXPECT_EQ(rig.SentCount("close_operation"), 0U);  // the close waits for Continue
 }
 
 // ===========================================================================
@@ -391,6 +391,7 @@ void ExpectHeldWithTheOperationLive(OwnerRig &rig) {
 [[nodiscard]] Object CollisionAssessment(bool close = true) {
   auto row = WithRecovery(Assessment(true, "retry_ready", close, "Stopped"),
                           "recovery_class", Text("runtime_collision"));
+  row = WithRecovery(std::move(row), "assessment_revision", Int(6));
   return WithRecovery(std::move(row), "retry_eligibility",
                       Obj({{"eligible", Flag(true)}, {"cause", Text("collision_stop_nominal")},
                            {"effect", Text("effect_observed")}}));
@@ -400,6 +401,65 @@ void ExpectHeldWithTheOperationLive(OwnerRig &rig) {
   return WithParticipants({{"outcome", Text("interrupted")},
                            {"terminal_error", Obj({{"code", Text("operation_stopped")}, {"details", Obj({})}})}},
                           "stopped", true, {ParticipantFact("stopped", "preempted_by_addressed_stop", "effect_settled")});
+}
+
+TEST(MotionAutomaticRetryReference, OnlyAnAcceptedRetryCloseReportsTheFailedSubmitWithinTheAttempt) {
+  struct Observer final : RunObserver {
+    void OnAutomaticRetry(const NodeAttempt &attempt, const NodeFailure &failure, std::uint64_t number,
+                          std::uint64_t limit, const link::RejectedPose *pose) override {
+      EXPECT_EQ(pose, nullptr);
+      ++retries;
+      EXPECT_EQ(attempt, (NodeAttempt{7U, "n1", 1U}));
+      EXPECT_EQ(number, retries);
+      EXPECT_EQ(limit, 3U);
+      EXPECT_EQ(failure.code(), "planning_failed");
+      const auto *details = failure.error().details_as_planning_failure();
+      ASSERT_NE(details, nullptr);
+      ASSERT_NE(details->capability(), nullptr);
+      EXPECT_EQ(details->capability()->string_view(), "planning.ik.single_shot");
+    }
+    void OnLeafFinished(const NodeAttempt &, LeafEnd, bool, const NodeFailure *, AttemptInputs *) override {
+      ++finished;
+    }
+    std::uint64_t retries{};
+    std::size_t finished{};
+  } observer;
+  Rig rig({OutcomeKey()});
+  Engine engine;
+  RunSetup setup;
+  setup.program_run_id = 7U;
+  setup.root = MotionLeaf("n1");
+  setup.leaves = &rig.Register("motion.move_to_pose", MoveParameters(), "n1");
+  setup.observer = &observer;
+  ASSERT_TRUE(std::holds_alternative<EngineRun *>(engine.loop.OpenRun(std::move(setup))));
+  engine.Settle();
+  const auto answer = [&](std::string_view command, Object result) {
+    ASSERT_FALSE(engine.host.sent.empty());
+    const auto &sent = engine.host.sent.back();
+    ASSERT_EQ(sent.command, command);
+    const RequestRef ref{sent.link, sent.request_id};
+    if (command == "submit") {
+      Deliver(engine.loop, CompleteAcceptedFrame(ref, sent.arm));
+      Deliver(engine.loop, AssessmentOf(ref, Assessment()));
+    }
+    Deliver(engine.loop, CompleteResultFrame(ref.link, ref.request_id, sent.arm, std::move(result)));
+    engine.Settle();
+  };
+  for (std::uint64_t prior = 0U; prior < 3U; ++prior) {
+    answer("submit", Failed("planning_failed", {}, {{"capability", Text("planning.ik.single_shot")}}));
+    EXPECT_EQ(observer.retries, prior);
+    EXPECT_EQ(observer.finished, 0U);
+    const bool accepted = prior < 2U;
+    answer("close_operation", {{"result", Obj({{"accepted", Flag(accepted)}})}});
+    if (accepted) {
+      EXPECT_EQ(observer.retries, prior + 1U);
+      EXPECT_EQ(observer.finished, 0U);
+      engine.AdvanceAndSettle(kSecond);
+      answer("check_program_node_motion_attention", {});
+    }
+  }
+  EXPECT_EQ(observer.retries, 2U);
+  EXPECT_EQ(observer.finished, 1U);
 }
 
 TEST(MotionAutomaticRetryReference, NominalCollisionClosesThenReplansForEitherAssessmentOrder) {
@@ -414,6 +474,8 @@ TEST(MotionAutomaticRetryReference, NominalCollisionClosesThenReplansForEitherAs
     } else {
       ASSERT_TRUE(move.Fail(CollisionAssessment(), CollisionResult()).running());
     }
+    // The retry was decided on this assessment, so its close names it.
+    EXPECT_EQ(Member(move.context.Last().members, "expected_assessment_revision"), Int(6));
     const auto waiting = AnswerClose(*move.action, move.context);
     ASSERT_TRUE(waiting.running());
     ASSERT_TRUE(waiting.wait()->deadline().has_value());
@@ -677,7 +739,7 @@ TEST(MotionAutomaticRetryReference, AnAbandonedActiveMoveIsCancelledThenClosedBe
       JudgeAct(*move.action, move.context, CompleteResultOf(move.context, submit, {{"outcome", Text("interrupted")}})).running());
   ASSERT_TRUE(JudgeAct(*move.action, move.context, AssessmentOf(submit, Assessment(true, "retry_ready", true, "Stopped")))
                   .running());
-  ASSERT_EQ(move.context.Last().command, "apply_operation_recovery");
+  ASSERT_EQ(move.context.Last().command, "close_operation");
   EXPECT_TRUE(
       JudgeAct(*move.action, move.context, CompleteResultOf(move.context, LastSent(move.context), {{"result", Obj({{"accepted", Flag(true)}})}}))
           .interrupted());
@@ -978,7 +1040,7 @@ TEST(MotionAutomaticRetryReference, AFailureArrivingBeforeItsAssessmentSettlesWa
   EXPECT_EQ(Acknowledged(move.rig), 0U);
   ASSERT_TRUE(move.Fail(Assessment()).running());  // settled and eligible: closed, then the wait
   ASSERT_EQ(move.context.sent.size(), 2U);
-  EXPECT_EQ(move.context.Last().command, "apply_operation_recovery");
+  EXPECT_EQ(move.context.Last().command, "close_operation");
 }
 
 // CHANGED-BY D17 test_motion_automatic_retry.py::test_a_read_failure_before_any_decision_reports_the_operation_reason
@@ -1042,7 +1104,7 @@ TEST(MotionAutomaticRetryReference, AnAbandonedMoveWhoseAssessmentStaysUndecided
   ASSERT_TRUE(JudgeAct(*move.action, move.context, AssessmentOf(submit, Assessment(true, "retry_ready", true, "Stopped")))
                   .running());
   ASSERT_TRUE(JudgeAct(*move.action, move.context, CompleteResultOf(move.context, submit, {{"outcome", Text("interrupted")}})).running());
-  ASSERT_EQ(move.context.Last().command, "apply_operation_recovery");
+  ASSERT_EQ(move.context.Last().command, "close_operation");
   EXPECT_TRUE(
       JudgeAct(*move.action, move.context, CompleteResultOf(move.context, LastSent(move.context), {{"result", Obj({{"accepted", Flag(true)}})}}))
           .interrupted());

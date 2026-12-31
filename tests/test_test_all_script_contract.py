@@ -903,7 +903,7 @@ def test_ros_selector_builds_and_tests_the_ros_integration_graph() -> None:
     # environment the helper configured it with.
     assert 'set_build_keep_going_args "$build"' in body
     assert '-- "${BUILD_KEEP_GOING_ARGS[@]}"' in body
-    assert body.count("source_ros_integration_environment") == 3
+    assert body.count("source_ros_integration_environment") == 4
     for suite in (
         "JtcExecutionPort",
         "RetainedRos2ControlRuntimeHandleTest",

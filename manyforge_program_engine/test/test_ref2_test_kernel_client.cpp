@@ -57,7 +57,7 @@ using Object = CanonicalValue::Object;
 // reader refuses each before the node (S9 R4: pending the maintainer's
 // acceptance; the 0.4.1 check was ControlAction::OnResult). The offered
 // action is one the catalog's closed enum carries (node_parameters.fbs
-// OfferedRecoveryAction: close_operation is not offered).
+// OfferedRecoveryAction).
 TEST(RecoveryResult, ResultMustHaveItsShape) {
   const std::vector<std::pair<std::string, CanonicalValue>> rows{
       {"accepted", Num(1.0)},

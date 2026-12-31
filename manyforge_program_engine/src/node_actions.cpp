@@ -1,10 +1,12 @@
 #include "manyforge_program_engine/node_actions.hpp"
 
 #include "manyforge_program_engine/pose_math.hpp"
+#include "manyforge_program_engine/history_records.hpp"
 #include "manyforge_program_engine/stop_outcome.hpp"
 #include "node_action_base.hpp"
 #include "operation_intent_in.hpp"
 
+#include <manyforge_link_schema/blocking_pair.hpp>
 #include <manyforge_content_identity/content_identity.hpp>
 
 #include <algorithm>
@@ -197,7 +199,8 @@ template <class AuthoredPose>
                                                             const std::optional<params::CoordinateEffort> &effort,
                                                             const double completion_timeout_s,
                                                             const double command_duration_s,
-                                                            const bool wait_for_duration) {
+                                                            const bool wait_for_duration,
+                                                            const params::PartHeld *range = nullptr) {
   std::optional<intent::CoordinateEffort> max_effort;
   if (effort.has_value()) {
     if (const auto *angular = std::get_if<params::AngularEffort>(&effort->value))
@@ -205,12 +208,15 @@ template <class AuthoredPose>
     else
       max_effort = intent::LinearEffort{std::get<params::LinearEffort>(effort->value).value_n};
   }
+  std::optional<intent::PartHeldRange> held;
+  if (range)
+    held = intent::PartHeldRange{range->min_position, range->max_position, range->expected_position};
   std::vector<intent::CommandOption> caller_options{{"command_duration_s", std::nullopt, command_duration_s}};
   if (wait_for_duration)
     caller_options.push_back({"wait_for_duration", true, std::nullopt});
   return intent::CapabilityCommandPayload{gripper.command_schema_id,
                                           gripper.command_schema_revision,
-                                          intent::GripperPositionCommandValue{std::move(position), max_effort},
+                                          intent::GripperPositionCommandValue{std::move(position), max_effort, held},
                                           completion_timeout_s,
                                           std::move(caller_options)};
 }
@@ -2790,29 +2796,17 @@ class SceneAction final : public AheadAction {
     operation.touch_body_roles = {roles, resolved.touch_body_roles.size()};
     if (!resolved.own)
       operation.carrier_component_id = resolved.carrier_component_id;
-    // on_grasp_lost only when it differs from the defaults (R24, kept): the
-    // authored members over {raise_alarm, stop_motion, detach: true,
-    // set_key: null}.
     link::GraspLostResponseIn lost;
     if (attach.on_grasp_lost.has_value()) {
       const params::SceneAttachCarriedObjectOnGraspLost &authored = *attach.on_grasp_lost;
       lost.raise_alarm = authored.raise_alarm.value_or(true);
       lost.stop_motion = authored.stop_motion.value_or(true);
-      lost.detach = authored.detach.value_or(true);
       if (authored.set_key.has_value() && authored.set_key->value.has_value())
         lost.set_key = std::string_view(*authored.set_key->value);
-      if (!lost.raise_alarm || !lost.stop_motion || !lost.detach || lost.set_key.has_value())
+      if (authored.detach_on_overclose.value_or(false)) lost.detach_on_overclose = true;
+      if (!lost.raise_alarm || !lost.stop_motion || lost.set_key.has_value() ||
+          lost.detach_on_overclose.has_value())
         operation.on_grasp_lost = &lost;
-    }
-    // BEHAVIOUR ROW 1: 0.4.1 sent `grasp_lost_bound` when either member was
-    // set, the other one null; the schema's GraspLostBound has no null
-    // member. Both carry catalog defaults (0.03 m, 0.26 rad), so one without
-    // the other cannot arrive; the bound is sent when both are set.
-    link::GraspLostBoundIn bound;
-    if (attach.grasp_lost_translation_m.has_value() && attach.grasp_lost_rotation_rad.has_value()) {
-      bound.translation_m = *attach.grasp_lost_translation_m;
-      bound.rotation_rad = *attach.grasp_lost_rotation_rad;
-      operation.grasp_lost_bound = &bound;
     }
     return SendCommit(context, projection, {link::SceneOperation::attach_carried_object, &operation},
                       "scene.carried_attachment");
@@ -3243,7 +3237,7 @@ class MotionAction final : public ActionBase {
     if (step_ == Step::kClosingForRetry || step_ == Step::kClosingForInterrupt ||
         step_ == Step::kDrainingInterruption) {
       const auto *frame = result.l1_result();
-      const auto *reply = frame != nullptr ? frame->value_as_target_apply_operation_recovery() : nullptr;
+      const auto *reply = frame != nullptr ? frame->value_as_target_close_operation() : nullptr;
       close_accepted_ = reply != nullptr && reply->result() != nullptr && reply->result()->accepted();
     }
   }
@@ -3809,7 +3803,7 @@ class MotionAction final : public ActionBase {
         LeafStep final_step = LeafStep::Interrupted(InterruptedReason(&value));
         if (close && (ending() || (program_stop && !capture_.holds_failure))) {
           CloseRequest request;
-          BuildClose(request, &value);
+          BuildClose(request, &value, false);
           ForgetRequest();
           step_ = Step::kDrainingInterruption;
           auto sent = SendAndWait(context, request.out);
@@ -3944,7 +3938,8 @@ class MotionAction final : public ActionBase {
   };
 
   /// InterruptResult's wait for the result `value` with the F4 row `fact`
-  /// (the outcome is the result's).
+  /// (the outcome is the result's). A result that says `resident: false` has
+  /// no later F4 and is judged at once, as in FailureWaits.
   [[nodiscard]] RowWait InterruptWait(const link::SubmitResult &value,
                                       const link::OperationAssessmentValue *fact) const {
     if (!request().has_value())
@@ -3952,7 +3947,7 @@ class MotionAction final : public ActionBase {
     if (InterruptStopPending(InterruptOperation(value, fact)))
       return RowWait::kParticipantStops;
     if (value.outcome() != link::MotionOutcome::succeeded && !AssessmentSettled(fact) &&
-        value.operation() != nullptr)
+        value.operation() != nullptr && value.resident() != std::optional<bool>(false))
       return RowWait::kSettled;
     return RowWait::kNone;
   }
@@ -4160,16 +4155,17 @@ class MotionAction final : public ActionBase {
     return assessment != nullptr && !AssessmentPending(assessment) && assessment->eligible_close();
   }
 
-  /// production_ports.py `_close_task`: today's `apply_operation_recovery`
-  /// `close_operation` fenced on the current assessment. Its input views
-  /// point into this request (built in place; not moved after BuildClose).
+  /// The close of this request's ended operation. Its input views point into
+  /// this request (built in place; not moved after BuildClose).
   struct CloseRequest {
     std::string key;
-    link::OperationRecoveryRequestIn request;
-    link::ApplyOperationRecoveryCommandIn command;
+    link::CloseOperationCommandIn command;
     OutgoingRequest out;
   };
-  void BuildClose(CloseRequest &close, const link::SubmitResult *value) const {
+  /// `before_retry`: the retry was decided on the current assessment, so the
+  /// close names its revision. So does the close of an operation that requires
+  /// intervention. Any other is decided on the Kernel's current facts.
+  void BuildClose(CloseRequest &close, const link::SubmitResult *value, const bool before_retry) const {
     // The operation's id and revision at its result: the acceptance names
     // the operation, the result's `operation` its current revision.
     // BEHAVIOUR ROW 3: 0.4.1 sent JSON null for an id, revision or
@@ -4178,24 +4174,23 @@ class MotionAction final : public ActionBase {
     const link::OperationState *operation = value != nullptr ? value->operation() : nullptr;
     const link::RecoveryAssessment *assessment = Assessment();
     close.key = NodeKey(KeyPhase::kProgramClose, static_cast<std::uint8_t>(retries_used_));
-    close.request.request_key = close.key;
-    close.request.action = link::RecoveryAction::close_operation;
-    close.request.principal_id = "program_runner";
-    close.request.expected_assessment_revision = assessment != nullptr ? assessment->assessment_revision() : 0U;
-    close.request.expected_control_command_epoch = assessment != nullptr ? assessment->control_command_epoch() : 0U;
-    close.request.expected_execution_id = assessment != nullptr ? assessment->execution_id() : 0U;
-    close.request.reason = "Program node finished with a failure";
+    close.command.request_key = close.key;
+    close.command.principal_id = "program_runner";
+    if (assessment != nullptr && (before_retry || InterventionEvidence(AssessmentFact())))
+      close.command.expected_assessment_revision = assessment->assessment_revision();
+    close.command.expected_control_command_epoch = assessment != nullptr ? assessment->control_command_epoch() : 0U;
+    close.command.expected_execution_id = assessment != nullptr ? assessment->execution_id() : 0U;
+    close.command.reason = "Program node finished with a failure";
     close.command.operation_id =
         operation != nullptr ? operation->operation_id() : accepted_operation_id_.value_or(0U);
     close.command.expected_operation_revision = operation != nullptr ? operation->operation_revision() : 0U;
-    close.command.request = &close.request;
     close.out.frame =
-        OutgoingRequest::L1{ElementOf(*target_), {link::L1Request::target_apply_operation_recovery, &close.command}};
+        OutgoingRequest::L1{ElementOf(*target_), {link::L1Request::target_close_operation, &close.command}};
   }
   /// The close as bookkeeping after the node's result (the owner sends it).
   void SendCloseAfter(LeafContext &context, const link::SubmitResult *value) {
     CloseRequest close;
-    BuildClose(close, value);
+    BuildClose(close, value, false);
     AfterResult(context, close.out);
   }
 
@@ -4206,6 +4201,8 @@ class MotionAction final : public ActionBase {
     step_ = Step::kSubmitted;
     const bool closed = refused() == nullptr && close_accepted_;
     if (!closed) {
+      if (const auto *result = Result(); result != nullptr && result->rejected_pose() != nullptr)
+        history_facts_.rejected_pose = KeepRejectedPose(*result->rejected_pose());
       failed_ = false;
       return Outcome(context, Fail(TerminalFailure(TerminalError(Result()), codes::kOperationFailed)), "failed");
     }
@@ -4215,6 +4212,13 @@ class MotionAction final : public ActionBase {
     backoff_ = true;
     ForgetRequest();
     SetDeadline(context.ProgramNow() + RetryDelay());
+    // The failed submit is still latched here. A collision Stop reports
+    // interrupted and carries its cause on the stopped operation.
+    const auto *result = Result();
+    const auto failure = result != nullptr && result->outcome() == link::MotionOutcome::interrupted
+                             ? InterruptedReason(result)
+                             : TerminalFailure(TerminalError(result), codes::kOperationFailed);
+    context.OnAutomaticRetry(failure, retries_used_, RetryLimit(), result ? result->rejected_pose() : nullptr);
     return Waiting();
   }
 
@@ -4261,8 +4265,10 @@ class MotionAction final : public ActionBase {
           state == S::prepared || state == S::dispatching || state == S::executing || state == S::stopping)
         return false;
     }
+    // An operation still resident without an assessment is not judged yet: the
+    // Kernel publishes the one of its end. Only a retired one has none to come.
     const link::RecoveryAssessment *assessment = AssessmentOf(fact);
-    return !AssessmentPending(assessment);
+    return assessment != nullptr ? !AssessmentPending(assessment) : !fact->resident();
   }
 
   /// v2_owner.py `_current_assessment` for a failed execution: the F4
@@ -4337,10 +4343,12 @@ class MotionAction final : public ActionBase {
     return current->eligible_close() || SettledStatus(current->status());
   }
 
-  [[nodiscard]] bool HasRetryBudget() const {
+  [[nodiscard]] bool HasRetryBudget() const { return retries_used_ < RetryLimit(); }
+
+  [[nodiscard]] std::uint64_t RetryLimit() const {
     if (IsInterruptMotion(kind()))
-      return false;
-    return WithParams([this](const auto &p) {
+      return 0U;
+    return WithParams([this](const auto &p) -> std::uint64_t {
       if constexpr (requires { p.automatic_retries; p.automatic_retry_delay_s; }) {
         // A relative move retries only against its own reference.
         bool relative = false;
@@ -4350,17 +4358,17 @@ class MotionAction final : public ActionBase {
         if constexpr (requires { p.target_reference; })
           referenced = p.target_reference.has_value();
         if (relative && (kind() == link::NodeParameters::motion_move_to_joint_target || !referenced))
-          return false;
+          return 0U;
         // A null `automatic_retries` is no budget (the runner read -1).
         if (!p.automatic_retries.has_value())
-          return false;
+          return 0U;
         const std::uint64_t budget = *p.automatic_retries;
-        if (budget == 0U || budget > 10U || retries_used_ >= budget)
-          return false;
+        if (budget == 0U || budget > 10U)
+          return 0U;
         const double delay = p.automatic_retry_delay_s.value_or(1.0);
-        return delay >= 0.0 && delay <= 60.0;
+        return delay >= 0.0 && delay <= 60.0 ? budget : 0U;
       } else {
-        return false;
+        return 0U;
       }
     });
   }
@@ -4381,13 +4389,15 @@ class MotionAction final : public ActionBase {
     failed_ = true;
     step_ = Step::kClosingForRetry;
     CloseRequest close;
-    BuildClose(close, value);
+    BuildClose(close, value, true);
     ForgetRequest();
     return SendAndWait(context, close.out);
   }
 
   LeafStep DecideFailure(LeafContext &context, const link::SubmitResult *value) {
     if (RetryEligible(AssessmentFact())) return CloseForRetry(context, value);
+    if (value != nullptr && value->rejected_pose() != nullptr)
+      history_facts_.rejected_pose = KeepRejectedPose(*value->rejected_pose());
     if (const link::RecoveryAssessment *current = CurrentFailureAssessment(AssessmentFact());
         current != nullptr && current->eligible_close())
       SendCloseAfter(context, value);
@@ -4763,7 +4773,7 @@ class MotionAction final : public ActionBase {
     pending_interrupt_trip_ = trip;
     step_ = Step::kClosingForInterrupt;
     CloseRequest close;
-    BuildClose(close, Result());
+    BuildClose(close, Result(), false);
     ForgetRequest();
     return SendAndWait(context, close.out);
   }
@@ -5171,7 +5181,8 @@ struct ServoViews {
   views.operation.emplace(NodeOperation(
       binding, attempt, request_key, bound, "tool.gripper.command",
       ServoPayload(gripper, position, parameters.max_effort, parameters.completion_timeout_s.value_or(5.0),
-                   parameters.command_duration_s.value_or(0.0), parameters.wait_for_duration.value_or(false))));
+                   parameters.command_duration_s.value_or(0.0), parameters.wait_for_duration.value_or(false),
+                   parameters.part_held ? &*parameters.part_held : nullptr)));
   views.submit = link::SubmitCommandIn{};
   views.submit.attribution = AttributionOf(link::L1Request::target_submit);
   views.submit.operation = &OperationIntentInOf(arena, *views.operation);
@@ -5295,6 +5306,8 @@ class GripperCommandAction final : public ActionBase {
   /// production_ports.py `pneumatic_plan` (PneumaticCloses, PneumaticCommand).
   LeafStep Pneumatic(LeafContext &context, const TargetBinding &bound, const GripperBinding &gripper,
                      const params::GripperCommandPositionParameters &parameters) {
+    if (parameters.part_held)
+      return Fail(Unbound("part_held", ProblemKind::unsupported));
     auto close = PneumaticCloses(gripper, parameters);
     if (auto *failure = std::get_if<NodeFailure>(&close))
       return Fail(std::move(*failure));
@@ -6082,6 +6095,7 @@ class PlanningAction final : public ActionBase {
     OutgoingRequest request;
     link::PickOffsetEnvelopeIn pick_envelope;
     link::PickOffsetEnvelopeIn approach_envelope;
+    link::VerticalPlaneIn plane;
     link::PickSynthesisIn synthesis;
     link::PickPlanningIntentIn pick;
     link::PlanPickCommandIn pick_command;
@@ -6109,6 +6123,12 @@ class PlanningAction final : public ActionBase {
           authored.rotation_step_deg.value_or(params::PickSynthesisParameter::kRotationStepDegDefault);
       synthesis.force_vertical_pick =
           authored.force_vertical_pick.value_or(params::PickSynthesisParameter::kForceVerticalPickDefault);
+      if (authored.vertical_plane) {
+        plane.include_straight_down = authored.vertical_plane->include_straight_down;
+        plane.max_roll_deg = authored.vertical_plane->max_roll_deg;
+        plane.roll_step_deg = authored.vertical_plane->roll_step_deg;
+        synthesis.vertical_plane = &plane;
+      }
       synthesis.min_tcp_z_m = authored.min_tcp_z_m;
       synthesis.maximum_candidate_count =
           authored.maximum_candidate_count.value_or(params::PickSynthesisParameter::kMaximumCandidateCountDefault);
@@ -6337,6 +6357,10 @@ class PlanningAction final : public ActionBase {
       return std::move(*failure);
     const intent::CoordinatePosition &resolved = std::get<intent::CoordinatePosition>(position);
     tool_position_ = intent::CoordinatePositionJson(resolved);
+    const params::PartHeld *range = nullptr;
+    if constexpr (kPick<P>) {
+      if (p.tool_part_held) range = &*p.tool_part_held;
+    }
     const auto &arm_target = std::get<TargetBinding>(arm);
     carrier_ = p.carrier_frame_ref.value_or(params::FrameReference{});
     operations_ = {
@@ -6346,7 +6370,7 @@ class PlanningAction final : public ActionBase {
                        std::move(std::get<intent::MotionPayload>(descend_payload))),
         PhaseOperation("tool", KeyPhase::kPickPlaceTool, std::get<TargetBinding>(tool), "tool.gripper.command",
                        ServoPayload(descriptor, resolved, p.tool_max_effort, p.tool_completion_timeout_s.value_or(5.0),
-                                    p.tool_command_duration_s.value_or(0.0), false)),
+                                    p.tool_command_duration_s.value_or(0.0), false, range)),
         PhaseOperation("retreat", KeyPhase::kPickPlaceRetreat, arm_target, "execution.trajectory.execute",
                        std::move(std::get<intent::MotionPayload>(retreat_payload)))};
     if constexpr (kPick<P>)
@@ -6358,14 +6382,93 @@ class PlanningAction final : public ActionBase {
 
   /// `no_feasible_candidate` (a pick carries its authored
   /// `no_feasible_plan_policy` for the failure pause, OD-411 R4). Its cause:
-  /// why the last candidate failed (its failed stage's error).
-  [[nodiscard]] LeafStep NoFeasible(const link::PickPlacePlanningResult &result) const {
-    const link::LinkError *cause = nullptr;
-    for (const link::PickCandidateReport *report : *result.reports())
-      for (const link::PickCandidateStageReport *stage : *report->stages())
-        if (stage->error() != nullptr)
-          cause = stage->error();
+  /// first concrete collision in search order, otherwise the last failure.
+  [[nodiscard]] LeafStep NoFeasible(const link::PickPlacePlanningResult &result) {
+    // Copy diagnostics from the same checked sample as the selected pair.
+    // Inconclusive checks are diagnostic only and never establish a blocker.
+    const auto keep_check = [](link::ErrorDetailsOperationStopIn &out, const link::LinkError &error,
+                               const link::BlockingPair *pair) {
+      const auto *path = error.details_as_collision();
+      if (!pair) out.contact_rule_violation = ErrorReason::collision_validation_inconclusive;
+      if (!path) return;
+      const auto *result = path->collision_result();
+      const auto sample = path->first_failing_waypoint();
+      if (sample && *sample >= 0) out.checked_sample_index = *sample;
+      if (result && result->waypoint_index() && sample && *result->waypoint_index() != *sample)
+        return;
+      const auto *rule = path->contact_rule();
+      if (!rule) return;
+      if (pair) {
+        const auto a = View(rule->contact_body_a());
+        const auto b = View(rule->contact_body_b());
+        if (!((a == pair->a && b == pair->b) || (a == pair->b && b == pair->a))) return;
+      }
+      const auto reason = rule->contact_rule_violation();
+      if (reason && (pair || *reason == ErrorReason::missing_signed_clearance ||
+                     *reason == ErrorReason::missing_contact_release_clearance ||
+                     *reason == ErrorReason::missing_grasp_contact_clearance))
+        out.contact_rule_violation = *reason;
+      if (rule->collision_rule_id()) out.collision_rule_id = rule->collision_rule_id()->string_view();
+      if (const auto fraction = rule->sample_fraction(); fraction && *fraction >= 0 && *fraction <= 1)
+        out.sample_fraction = *fraction;
+    };
+    if (const auto *evidence = result.pick_evidence())
+      history_facts_.pick_evidence = KeepPickEvidence(*evidence);
+    if (const auto *pose = result.rejected_pose())
+      history_facts_.rejected_pose = KeepRejectedPose(*pose);
+    ErrorCauseRef cause;
+    const link::PickCandidateStageReport *last_stage = nullptr;
+    std::uint64_t last_index = 0;
     link::ErrorDetailsOperationStopIn details;
+    for (const link::PickCandidateReport *report : *result.reports()) {
+      for (const link::PickCandidateStageReport *stage : *report->stages()) {
+        if (stage->error() == nullptr) continue;
+        const auto *error = stage->error();
+        // An invariant failure at attachment ends the search. Keep the
+        // earlier blocking pair and its pose as evidence, not as the cause.
+        if ((stage->stage() == link::PickCandidateStage::candidate_attach ||
+             stage->stage() == link::PickCandidateStage::candidate_detach) &&
+            error->code()->string_view() == codes::kInvariantViolation) {
+          const auto *inner = error->cause();
+          cause = inner && inner->reason().has_value() ? ErrorCauseRef(inner) : ErrorCauseRef(error);
+          break;
+        }
+        if (details.candidate_index.has_value()) continue;
+        cause = error;
+        last_stage = stage;
+        last_index = report->candidate_index();
+        const auto pair = link::FirstBlockingPair(*error);
+        if (!pair) continue;
+        // The lean cause omits these fields. Keep them on the owning error.
+        keep_check(details, *error, &*pair);
+        details.collision_body_a = pair->a;
+        details.collision_body_b = pair->b;
+        details.classification = pair->classification;
+        details.penetration_depth_m = pair->depth_m;
+        details.max_penetration_m = pair->limit_m;
+        details.signed_clearance_m = pair->distance_m;
+        details.required_clearance_m = pair->clearance_m;
+        details.candidate_index = report->candidate_index();
+        details.failure_stage = link::EnumNamePickCandidateStage(stage->stage());
+        break;
+      }
+    }
+    if (!details.candidate_index && last_stage && cause.error == last_stage->error() &&
+        cause.error->reason() == ErrorReason::collision_validation_inconclusive) {
+      keep_check(details, *cause.error, nullptr);
+      details.failure_stage = link::EnumNamePickCandidateStage(last_stage->stage());
+      if (kind_ == link::PickPlaceKind::pick) details.candidate_index = last_index;
+    }
+    // A later timeout must never overwrite an earlier blocking pair.
+    if (!details.candidate_index && last_stage && cause.error == last_stage->error() &&
+        cause.error->code()->string_view() == codes::kPlanningTimeout) {
+      details.failure_stage = link::EnumNamePickCandidateStage(last_stage->stage());
+      if (kind_ == link::PickPlaceKind::pick) details.candidate_index = last_index;
+      if (const auto *timing = cause.error->details_as_planning_job()) {
+        details.planning_elapsed_ns = timing->planning_elapsed_ns();
+        details.planning_budget_ns = timing->planning_budget_ns();
+      }
+    }
     details.sequence_id = sequence_id_;
     if (kind_ == link::PickPlaceKind::pick) {
       details.authored_failure_policy = link::EnumNameConditionFailurePolicy(policy_);
@@ -7264,6 +7367,8 @@ class PerceptionAction final : public ActionBase {
   }
 
   LeafStep OnResult(LeafContext &context) override {
+    if (refused() != nullptr && View(refused()->code()) == codes::kPerceptionCameraUnavailable)
+      return LeafStep::NotStarted(RefusalOf(latches_.request_refusal));
     if (refused() != nullptr)
       return Fail(RefusalOf(latches_.request_refusal));
     if (!valid_)

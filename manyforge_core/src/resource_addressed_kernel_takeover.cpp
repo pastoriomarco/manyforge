@@ -171,6 +171,7 @@ void ResourceAddressedExecutionKernel::post_deferred_preemption_locked(ActiveOpe
         "motion_takeover_ended", entrant.accepted.request_key, false, &state);
     retain_historical_operation_locked(std::move(state));
     owner.pending_motion_takeover = {};
+    mark_recovery_assessment_locked(owner);
     state_mutex_.owe_change_signal();
     return;
   }
@@ -216,6 +217,7 @@ void ResourceAddressedExecutionKernel::apply_accepted_blend(
     std::lock_guard lock(state_mutex_);
     if (auto* owner = find_active_operation_locked(source)) {
       owner->blend_successor.reset();
+      mark_recovery_assessment_locked(*owner);
       note_completed_retirement_locked(*owner);
     }
     if (auto* next = find_active_operation_locked(successor)) {
@@ -438,6 +440,7 @@ ResourceAddressedExecutionKernel::try_accept_motion_takeover(
       winner->state = logical_state;
       incumbent->pending_motion_takeover = std::move(prepared_operation);
     }
+    mark_recovery_assessment_locked(*incumbent);
     break;
   }
   const auto contain_accepted_failure = [&](const ErrorDTO& failure) -> Result<void> {
@@ -1237,6 +1240,7 @@ Result<bool> ResourceAddressedExecutionKernel::retire_rebuilt_unknown_takeover_f
       // The exact participant rebuild proof also covers this private B.
       // It was never accepted as an operation and has no journal row.
       source->pending_motion_takeover = {};
+      mark_recovery_assessment_locked(*source);
       return Result<bool>::Ok(true);
     }
     capture = candidate.state;
@@ -1248,6 +1252,7 @@ Result<bool> ResourceAddressedExecutionKernel::retire_rebuilt_unknown_takeover_f
                                 &capture);
     retain_historical_operation_locked(std::move(capture));
     source->pending_motion_takeover = {};
+    mark_recovery_assessment_locked(*source);
   }
   return Result<bool>::Ok(true);
 }
@@ -1426,14 +1431,9 @@ Result<bool> ResourceAddressedExecutionKernel::end_pending_motion_takeover(
           // session before the parent's settled owner CAS. Reuse its exact
           // motion-free close; pending-only retirement cannot close it.
           if (!assessment.eligible_close) return Result<bool>::Ok(false);
-          KernelRecoveryActionRequestDTO request;
-          request.request_key = close_key;
-          request.action = RecoveryAction::kCloseOperation;
-          request.principal_id = "kernel.motion_takeover";
-          request.reason = "cancelled_before_owner_transfer";
-          bind_recovery_request(request, assessment);
-          const auto closed = local_engine->apply_recovery_action(request);
-          if (closed.request_key != request.request_key || closed.action != request.action)
+          const auto closed = local_engine->close_execution(close_request_for(
+              assessment, close_key, "kernel.motion_takeover", "cancelled_before_owner_transfer"));
+          if (closed.request_key != close_key)
             return reject<bool>(ErrorReason::motion_takeover_close_identity_mismatch, ErrorCode::kInvariantViolation);
           if (!closed.accepted) return Result<bool>::Ok(false);
           local_closed = true;
@@ -1483,6 +1483,7 @@ Result<bool> ResourceAddressedExecutionKernel::end_pending_motion_takeover(
       // A real D9 winner can be waiting behind this private arm. Even a
       // covering Stop must let it take the ordinary pending-cancel path.
       source->pending_motion_takeover = std::move(source->next_motion_takeover);
+      mark_recovery_assessment_locked(*source);
       post_deferred_preemption_locked(*source);
       NotifyExecutionEventChange();
       return Result<bool>::Ok(true);
@@ -1593,11 +1594,13 @@ Result<bool> ResourceAddressedExecutionKernel::end_pending_motion_takeover(
     if (end_next) {
       retain_historical_operation_locked(source->next_motion_takeover.mapped()->state);
       source->next_motion_takeover = {};
+      mark_recovery_assessment_locked(*source);
     }
     if (!terminal_cleanup) return Result<bool>::Ok(false);
     retain_historical_operation_locked(source->pending_motion_takeover.mapped()->state);
     source->pending_motion_takeover = {};
     if (promote_next) source->pending_motion_takeover = std::move(source->next_motion_takeover);
+    mark_recovery_assessment_locked(*source);
   }
   return Result<bool>::Ok(true);
 }
@@ -1752,16 +1755,11 @@ Result<void> ResourceAddressedExecutionKernel::advance_unsent_motion_takeover(
     const auto assessment = engine->get_recovery_assessment();
     if (assessment.execution_id != source_id || !assessment.eligible_close)
       return Result<void>::Ok();
-    KernelRecoveryActionRequestDTO request;
-    request.request_key = close_key;
-    request.action = RecoveryAction::kCloseOperation;
-    request.principal_id = "kernel.motion_takeover";
-    request.reason = "superseded_before_dispatch";
-    bind_recovery_request(request, assessment);
     // Common local motion-free closure owns joins and membership cleanup. It
     // may return not eligible while the worker's terminal publication unwinds.
-    const auto closed = engine->apply_recovery_action(request);
-    if (closed.request_key != request.request_key || closed.action != request.action)
+    const auto closed = engine->close_execution(close_request_for(
+        assessment, close_key, "kernel.motion_takeover", "superseded_before_dispatch"));
+    if (closed.request_key != close_key)
       return reject<void>(ErrorReason::motion_takeover_close_identity_mismatch, ErrorCode::kInvariantViolation);
     if (!closed.accepted) return Result<void>::Ok();
   }

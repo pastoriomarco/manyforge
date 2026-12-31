@@ -1,6 +1,8 @@
 #include "manyforge_program_engine/history_records.hpp"
 #include "manyforge_program_engine/attempt_inputs.hpp"
+#include "manyforge_program_engine/operation_intent.hpp"
 #include "link_input.hpp"
+#include "manyforge_program_engine/typed_copy.hpp"
 
 #include <manyforge_link_schema/schema_json.hpp>
 
@@ -13,6 +15,44 @@
 #include <utility>
 
 namespace manyforge::program_engine {
+
+// Keep only the bounded diagnostic, never the planning job or its reports.
+struct SavedPickEvidence {
+  TypedCopy<link::PickEvidence> copy;
+};
+
+std::shared_ptr<const SavedPickEvidence> KeepPickEvidence(const link::PickEvidence &evidence) {
+  static_assert(!link::catalog::kPickEvidenceMaxWireBytesUnbounded);
+  auto saved = std::make_shared<SavedPickEvidence>();
+  // The evidence has no vectors and needs no pending vector offsets.
+  saved->copy.Reserve(link::catalog::kPickEvidenceMaxWireBytes + link::Encoder::kFinishOverhead, 1U);
+  // A failed copy stays empty and is diagnosed by attempt validation.
+  static_cast<void>(saved->copy.SetCopy(evidence));
+  return saved;
+}
+
+std::shared_ptr<const RejectedPoseFacts> KeepRejectedPose(const link::RejectedPose &pose) {
+  auto facts = std::make_shared<RejectedPoseFacts>();
+  facts->component_id = pose.component_id()->str();
+  const auto copy_names = [](const auto &in, auto &out) {
+    out.reserve(in.size());
+    for (const auto *name : in) out.emplace_back(name->string_view());
+  };
+  copy_names(*pose.joints()->joint_names(), facts->joints.joint_names);
+  const auto &positions = *pose.joints()->positions_rad();
+  facts->joints.positions_rad.assign(positions.begin(), positions.end());
+  if (const auto *gripper = pose.gripper_joints()) {
+    auto &saved = facts->gripper_joints.emplace();
+    copy_names(*gripper->joint_names(), saved.joint_names);
+    saved.positions_si.assign(gripper->positions_si()->begin(), gripper->positions_si()->end());
+  }
+  if (const auto index = pose.candidate_index())
+    facts->candidate_index = *index;
+  if (const auto stage = pose.stage())
+    facts->stage = *stage;
+  return facts;
+}
+
 namespace {
 
 namespace lk = ::manyforge::link;
@@ -274,6 +314,25 @@ std::optional<std::string> AttemptRefusal(const AttemptRecordFacts &facts) {
       return std::string("the attempt's scene identity is empty, oversized or not NFC");
   if (facts.blend_joined_into.has_value() && !Identity(*facts.blend_joined_into))
     return std::string("the attempt's blend_joined_into is empty, oversized or not NFC");
+  if (facts.pick_evidence && !facts.pick_evidence->copy.get())
+    return std::string("pick evidence exceeds its schema capacity");
+  if (const auto &model = facts.applied_model) {
+    const auto valid = [](const std::string &value) {
+      return value.size() <= lk::catalog::kIdentityBytes && Identity(value);
+    };
+    if (!facts.rejected_pose || !valid(model->graph_revision) || !valid(model->retained_bundle_id))
+      return std::string("the applied model requires a rejected pose and both captured identities");
+  }
+  if (facts.pick_evidence && (facts.outcome != Outcome::failed || facts.node_id != "planning.plan_pick_sequence"))
+    return std::string("pick evidence requires a failed pick plan");
+  if (const auto &pose = facts.rejected_pose) {
+    const auto &tool = pose->gripper_joints;
+    if (facts.outcome != Outcome::failed || !Identity(pose->component_id) || pose->joints.joint_names.empty() ||
+        pose->joints.joint_names.size() != pose->joints.positions_rad.size() ||
+        (tool && (tool->joint_names.empty() || tool->joint_names.size() != tool->positions_si.size())) ||
+        pose->candidate_index.has_value() != pose->stage.has_value())
+      return std::string("a rejected pose requires a failed attempt, component, paired joints and paired grasp metadata");
+  }
   if (facts.trigger_count > kMaxAttemptTriggers)
     return std::string("the attempt lists more than 8 triggers");
   for (std::size_t i = 0U; i < facts.trigger_count; ++i) {
@@ -556,7 +615,7 @@ template <class AuditIn>
 [[nodiscard]] lk::UnionIn<lk::P4RunEventFacts> AuditFacts(Build &b, const AuditEvent &audit) {
   using K = lk::P4RunEventFacts;
   using A = lk::P2AuditFacts;
-  const auto facts = AuditFactsIn(b.arena, audit);
+  const auto facts = AuditFactsIn(b.arena, audit, nullptr);
   switch (facts.type) {
     case A::cycle_recovery_action_applied:
       return {K::cycle_recovery_action_applied, AuditArm<lk::P4AuditRecoveryActionAppliedIn>(b, audit, facts.value)};
@@ -576,10 +635,11 @@ template <class AuditIn>
       return {K::program_runtime_controls_reset, AuditArm<lk::P4AuditRuntimeControlsResetIn>(b, audit, facts.value)};
     case A::program_node_retry:
       return {K::program_node_retry, AuditArm<lk::P4AuditNodeRetryIn>(b, audit, facts.value)};
+    case A::program_motion_failed:  // P2 only, never sent to History
     case A::NONE:
       break;
   }
-  return {};  // unreachable: every AuditEvent alternative is an arm
+  return {};  // unreachable: every History audit event has a P4 arm
 }
 
 }  // namespace
@@ -622,6 +682,24 @@ std::span<const std::uint8_t> HistoryEncoder::Batch(const std::string_view appli
       entries[i].detail = attempts[i]->detail;
       if (attempts[i]->blend_joined_into.has_value())
         entries[i].blend_joined_into = *attempts[i]->blend_joined_into;
+      if (const auto &model = attempts[i]->applied_model) {
+        auto *in = b.arena.Make<lk::P4AppliedModelIn>(1U);
+        in->graph_revision = model->graph_revision;
+        in->retained_bundle_id = model->retained_bundle_id;
+        entries[i].applied_model = in;
+      }
+      if (const auto &saved = attempts[i]->pick_evidence) {
+        auto *in = b.arena.Make<lk::PickEvidenceIn>(1U);
+        in->built = lk::Copy(encoder_, *saved->copy.get());
+        entries[i].pick_evidence = in;
+      }
+      if (const auto &pose = attempts[i]->rejected_pose) {
+        auto *in = b.arena.Make<lk::RejectedPoseIn>(1U);
+        const auto mark = b.arena.Here();
+        in->built = lk::Encode(encoder_, *RejectedPoseView(b.arena, *pose, true));
+        b.arena.Rewind(mark);
+        entries[i].rejected_pose = in;
+      }
       if (const auto &inputs = attempts[i]->resolved_inputs) {
         auto *in = b.arena.Make<lk::P4ResolvedInputsIn>(1U);
         // Encode from the immutable attempt now. The projected parameter
@@ -1064,6 +1142,9 @@ void HistoryRecorder::AttemptFinished(AttemptRecordFacts facts, const bool insta
   facts.assessment = KeptFact{};
   facts.detail.reset();
   facts.blend_joined_into.reset();
+  facts.rejected_pose.reset();
+  facts.applied_model.reset();
+  facts.pick_evidence.reset();
   facts.resolved_inputs.reset();
   // The flight recorder keeps every attempt, the last 200 (memory only; its
   // record is built only when it is saved).

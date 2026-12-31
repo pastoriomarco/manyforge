@@ -44,6 +44,7 @@ TOOL: Final = "tool"
 KINDS: Final = (TOOL,)
 TOOL_FAMILY: Final = "tool"  # the generated tools' family, `manyforge.tool`
 PACKAGE_NAME: Final = "tool"  # the family's `package://tool/`
+PACKAGE_PREFIX: Final = f"package://{PACKAGE_NAME}/"
 ROBOT_NAME: Final = "tool"  # also the exported files' stem
 DEFAULT_TCP_ID: Final = "tcp"
 MAX_PARAMETER_BYTES: Final = 1024 * 1024
@@ -66,7 +67,7 @@ class ParametricToolError(ValueError):
         self.field = field
 
 
-def _bad_field(where: str, message: str) -> ParametricToolError:
+def bad_field(where: str, message: str) -> ParametricToolError:
     return ParametricToolError("parametric_tool_invalid", f"{where}: {message}", where)
 
 
@@ -104,16 +105,16 @@ class Part:
     center_of_mass_m: Vector
 
 
-def _mapping(value: Any, where: str, required: Sequence[str],
-             optional: Sequence[str] = ()) -> Mapping[str, Any]:
+def require_mapping(value: Any, where: str, required: Sequence[str],
+                    optional: Sequence[str] = ()) -> Mapping[str, Any]:
     if not isinstance(value, dict):
-        raise _bad_field(where, "must be a mapping")
+        raise bad_field(where, "must be a mapping")
     missing = [name for name in required if name not in value]
     if missing:
-        raise _bad_field(where, f"is missing {', '.join(missing)}")
+        raise bad_field(where, f"is missing {', '.join(missing)}")
     unknown = sorted(set(value) - set(required) - set(optional))
     if unknown:
-        raise _bad_field(
+        raise bad_field(
             where,
             f"has unknown field(s) {', '.join(map(str, unknown))} "
             f"(allowed: {', '.join((*required, *optional))})",
@@ -124,27 +125,27 @@ def _mapping(value: Any, where: str, required: Sequence[str],
 def _number(value: Any, where: str, *, positive: bool = False,
             non_negative: bool = False) -> float:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
-        raise _bad_field(where, f"must be a number, got {value!r}")
+        raise bad_field(where, f"must be a number, got {value!r}")
     result = float(value)
     if not math.isfinite(result):
-        raise _bad_field(where, "must be finite")
+        raise bad_field(where, "must be finite")
     if positive and result <= 0.0:
-        raise _bad_field(where, f"must be > 0, got {value!r}")
+        raise bad_field(where, f"must be > 0, got {value!r}")
     if non_negative and result < 0.0:
-        raise _bad_field(where, f"must be >= 0, got {value!r}")
+        raise bad_field(where, f"must be >= 0, got {value!r}")
     return result
 
 
 def _numbers(value: Any, where: str, count: int, **rules: bool) -> tuple[float, ...]:
     if not isinstance(value, list) or len(value) != count:
-        raise _bad_field(where, f"must be a list of {count} numbers")
+        raise bad_field(where, f"must be a list of {count} numbers")
     return tuple(_number(item, f"{where}[{index}]", **rules)
                  for index, item in enumerate(value))
 
 
 def _identifier(value: Any, where: str) -> str:
     if not isinstance(value, str) or not _ID.fullmatch(value):
-        raise _bad_field(where, f"must be a lower-case id ([a-z][a-z0-9_]*), got {value!r}")
+        raise bad_field(where, f"must be a lower-case id ([a-z][a-z0-9_]*), got {value!r}")
     return value
 
 
@@ -164,7 +165,7 @@ def _quaternion_from_rpy(roll: float, pitch: float, yaw: float) -> Quaternion:
 def _pose(value: Any, where: str) -> Pose:
     if value is None:
         return Pose()
-    fields = _mapping(value, where, (), ("position_m", "orientation"))
+    fields = require_mapping(value, where, (), ("position_m", "orientation"))
     position = (
         _numbers(fields["position_m"], f"{where}.position_m", 3)
         if "position_m" in fields else (0.0, 0.0, 0.0)
@@ -175,7 +176,7 @@ def _pose(value: Any, where: str) -> Pose:
         if not isinstance(orientation, dict) or len(orientation) != 1 or not (
             set(orientation) <= {"rpy_deg", "xyzw"}
         ):
-            raise _bad_field(f"{where}.orientation", "must be exactly one of rpy_deg or xyzw")
+            raise bad_field(f"{where}.orientation", "must be exactly one of rpy_deg or xyzw")
         if "rpy_deg" in orientation:
             roll, pitch, yaw = _numbers(orientation["rpy_deg"],
                                         f"{where}.orientation.rpy_deg", 3)
@@ -186,7 +187,7 @@ def _pose(value: Any, where: str) -> Pose:
             x, y, z, w = _numbers(orientation["xyzw"], f"{where}.orientation.xyzw", 4)
             norm = math.sqrt(x * x + y * y + z * z + w * w)
             if norm == 0.0:
-                raise _bad_field(f"{where}.orientation.xyzw", "must not have norm 0")
+                raise bad_field(f"{where}.orientation.xyzw", "must not have norm 0")
             rotation = (x / norm, y / norm, z / norm, w / norm)
     return Pose(position, rotation)  # type: ignore[arg-type]
 
@@ -196,31 +197,31 @@ def _mesh_path(value: Any, where: str) -> str:
     (``model_source_capture.resolve_tool_meshes``)."""
 
     if not isinstance(value, str) or not value.strip():
-        raise _bad_field(where, "must be a file path")
+        raise bad_field(where, "must be a file path")
     if PurePosixPath(value).suffix.casefold() not in MESH_SUFFIXES:
-        raise _bad_field(where, f"mesh {value!r} must be an .stl or .dae file")
+        raise bad_field(where, f"mesh {value!r} must be an .stl or .dae file")
     return value
 
 
 def _geometry(value: Any, where: str) -> Geometry:
     if not isinstance(value, dict) or len(value) != 1 or next(iter(value)) not in _GEOMETRY_KINDS:
-        raise _bad_field(where, f"must be exactly one of {', '.join(_GEOMETRY_KINDS)}")
+        raise bad_field(where, f"must be exactly one of {', '.join(_GEOMETRY_KINDS)}")
     kind, raw = next(iter(value.items()))
     at = f"{where}.{kind}"
     if kind == "box":
-        fields = _mapping(raw, at, ("size_m",))
+        fields = require_mapping(raw, at, ("size_m",))
         values = {"size_m": _numbers(fields["size_m"], f"{at}.size_m", 3, positive=True)}
     elif kind == "cylinder":
-        fields = _mapping(raw, at, ("radius_m", "length_m"))
+        fields = require_mapping(raw, at, ("radius_m", "length_m"))
         values = {
             "radius_m": _number(fields["radius_m"], f"{at}.radius_m", positive=True),
             "length_m": _number(fields["length_m"], f"{at}.length_m", positive=True),
         }
     elif kind == "sphere":
-        fields = _mapping(raw, at, ("radius_m",))
+        fields = require_mapping(raw, at, ("radius_m",))
         values = {"radius_m": _number(fields["radius_m"], f"{at}.radius_m", positive=True)}
     else:
-        fields = _mapping(raw, at, ("path",), ("scale",))
+        fields = require_mapping(raw, at, ("path",), ("scale",))
         values = {
             "path": _mesh_path(fields["path"], f"{at}.path"),
             "scale": (_numbers(fields["scale"], f"{at}.scale", 3, positive=True)
@@ -229,8 +230,8 @@ def _geometry(value: Any, where: str) -> Geometry:
     return Geometry(kind, tuple(sorted(values.items())))
 
 
-def _part(value: Any, where: str, *, collision_required: bool) -> Part:
-    fields = _mapping(
+def parse_part(value: Any, where: str, *, collision_required: bool) -> Part:
+    fields = require_mapping(
         value, where, ("name",),
         ("pose", "collision", "visual", "collision_pose", "visual_pose",
          "mass_kg", "center_of_mass_m"),
@@ -245,11 +246,11 @@ def _part(value: Any, where: str, *, collision_required: bool) -> Part:
     else:
         visual = _geometry(fields["visual"], f"{where}.visual")
     if collision is None and visual is None:
-        raise _bad_field(where, "needs collision or visual geometry")
+        raise bad_field(where, "needs collision or visual geometry")
     if collision_required and collision is None:
-        raise _bad_field(where, "needs collision geometry")
+        raise bad_field(where, "needs collision geometry")
     if "center_of_mass_m" in fields and "mass_kg" not in fields:
-        raise _bad_field(f"{where}.center_of_mass_m", "needs the part's mass_kg")
+        raise bad_field(f"{where}.center_of_mass_m", "needs the part's mass_kg")
     return Part(
         name=name,
         pose=_pose(fields.get("pose"), f"{where}.pose"),
@@ -428,8 +429,8 @@ def _inertial(parts: Sequence[tuple[Part, Pose]], mass: float,
     ]
 
 
-def _link(name: str, parts: Sequence[tuple[Part, Pose]],
-          inertial: list[str], mesh_files: Mapping[str, str]) -> list[str]:
+def link_xml(name: str, parts: Sequence[tuple[Part, Pose]],
+             inertial: list[str], mesh_files: Mapping[str, str]) -> list[str]:
     lines = [f'  <link name="{name}">', *inertial]
     for part, pose in parts:
         if part.visual is not None:
@@ -449,7 +450,7 @@ def _link(name: str, parts: Sequence[tuple[Part, Pose]],
     return [*lines, "  </link>"]
 
 
-def _fixed_joint(name: str, parent: str, child: str, pose: Pose) -> list[str]:
+def fixed_joint_xml(name: str, parent: str, child: str, pose: Pose) -> list[str]:
     return [
         f'  <joint name="{name}" type="fixed">',
         f'    <parent link="{parent}"/>',
@@ -496,12 +497,13 @@ def generate(parameters: "ToolParameters", mesh_files: Mapping[str, str]) -> Gen
     return _generate_tool(parameters, mesh_files)
 
 
-def captured_mesh_uri(path: str, content: bytes) -> str:
+def captured_mesh_uri(path: str, content: bytes, *,
+                      package_prefix: str = PACKAGE_PREFIX) -> str:
     """The URI Load names one mesh's captured content by: its digest, so the
     same content gives the same model wherever the file lies."""
 
     suffix = PurePosixPath(path).suffix.casefold()
-    return f"package://{PACKAGE_NAME}/meshes/{hashlib.sha256(content).hexdigest()}{suffix}"
+    return f"{package_prefix}meshes/{hashlib.sha256(content).hexdigest()}{suffix}"
 
 
 # --- the tool: body, chains, tool ends, TCPs --------------------------------
@@ -603,11 +605,11 @@ class ToolParameters:
 def _parts(value: Any, where: str, *, collision_required: bool,
            required: bool = True) -> tuple[Part, ...]:
     if not isinstance(value, list) or (required and not value) or len(value) > MAX_PARTS:
-        raise _bad_field(where, f"must be a list of {1 if required else 0} to {MAX_PARTS} parts")
-    parts = tuple(_part(row, f"{where}[{index}]", collision_required=collision_required)
+        raise bad_field(where, f"must be a list of {1 if required else 0} to {MAX_PARTS} parts")
+    parts = tuple(parse_part(row, f"{where}[{index}]", collision_required=collision_required)
                   for index, row in enumerate(value))
     if parts and not collision_required and not any(p.collision is not None for p in parts):
-        raise _bad_field(where, "needs at least one part with collision geometry")
+        raise bad_field(where, "needs at least one part with collision geometry")
     return parts
 
 
@@ -634,7 +636,7 @@ def _mirrored(parts: Sequence[Part], suffix: str) -> tuple[Part, ...]:
 
 def _jaw_pair(fields: Mapping[str, Any], where: str, element_id: str,
               parent: str, pose: Pose) -> JawPair:
-    fields = _mapping(
+    fields = require_mapping(
         fields, where, ("id", "positive_jaw", "min_aperture_m", "max_aperture_m"),
         ("pose", "negative_jaw", "pads", "open_aperture_m", "closed_aperture_m",
          "command_duration_s"),
@@ -646,7 +648,7 @@ def _jaw_pair(fields: Mapping[str, Any], where: str, element_id: str,
     positive_pads: tuple[Part, ...] = ()
     negative_pads: tuple[Part, ...] = ()
     if "pads" in fields:
-        pads = _mapping(fields["pads"], f"{where}.pads", ("positive",), ("negative",))
+        pads = require_mapping(fields["pads"], f"{where}.pads", ("positive",), ("negative",))
         positive_pads = _parts(pads["positive"], f"{where}.pads.positive",
                                collision_required=True)
         negative_pads = (_turned(_parts(pads["negative"], f"{where}.pads.negative",
@@ -655,16 +657,16 @@ def _jaw_pair(fields: Mapping[str, Any], where: str, element_id: str,
     low = _number(fields["min_aperture_m"], f"{where}.min_aperture_m", non_negative=True)
     high = _number(fields["max_aperture_m"], f"{where}.max_aperture_m", positive=True)
     if high <= low:
-        raise _bad_field(f"{where}.max_aperture_m", "must be > min_aperture_m")
+        raise bad_field(f"{where}.max_aperture_m", "must be > min_aperture_m")
     if positive_pads and "closed_aperture_m" not in fields:
-        raise _bad_field(f"{where}.closed_aperture_m", "is required with pads (the assumed "
+        raise bad_field(f"{where}.closed_aperture_m", "is required with pads (the assumed "
                          "grasp aperture)")
     opened = (_number(fields["open_aperture_m"], f"{where}.open_aperture_m")
               if "open_aperture_m" in fields else high)
     closed = (_number(fields["closed_aperture_m"], f"{where}.closed_aperture_m")
               if "closed_aperture_m" in fields else low)
     if not low <= closed < opened <= high:
-        raise _bad_field(f"{where}.open_aperture_m" if "open_aperture_m" in fields
+        raise bad_field(f"{where}.open_aperture_m" if "open_aperture_m" in fields
                          else f"{where}.closed_aperture_m",
                          "needs min_aperture_m <= closed_aperture_m < "
                          "open_aperture_m <= max_aperture_m")
@@ -684,7 +686,7 @@ def _unit(value: Any, where: str) -> Vector:
     x, y, z = _numbers(value, where, 3)
     norm = math.sqrt(x * x + y * y + z * z)
     if norm == 0.0:
-        raise _bad_field(where, "must not be the zero vector")
+        raise bad_field(where, "must not be the zero vector")
     return (x / norm, y / norm, z / norm)
 
 
@@ -819,78 +821,79 @@ def _default_contact_bodies(element: Element | None) -> tuple[str, ...]:
 
 
 def _tool(document: Mapping[str, Any]) -> ToolParameters:
-    fields = _mapping(
+    fields = require_mapping(
         document, "parameters", ("api_version", "kind", "body", "chains", "tcps"),
         ("mass_kg", "center_of_mass_m"),
     )
     body = _parts(fields["body"], "body", collision_required=False)
     chains = fields["chains"]
     if not isinstance(chains, list) or len(chains) > MAX_CHAINS:
-        raise _bad_field("chains", f"must be a list of 0 to {MAX_CHAINS} chains")
+        raise bad_field("chains", f"must be a list of 0 to {MAX_CHAINS} chains")
     elements: list[Element] = []
     by_id: dict[str, Element] = {}
     for chain_index, chain in enumerate(chains):
         at = f"chains[{chain_index}]"
-        chain_fields = _mapping(chain, at, ("elements",), ("attach_to", "jaw", "pose"))
+        chain_fields = require_mapping(chain, at, ("elements",), ("attach_to", "jaw", "pose"))
         target = chain_fields.get("attach_to", BODY_ROLE)
         if target == BODY_ROLE:
             parent = TOOL_BODY_LINK
             if "jaw" in chain_fields:
-                raise _bad_field(f"{at}.jaw", "applies only to a chain attached to a jaw pair")
+                raise bad_field(f"{at}.jaw", "applies only to a chain attached to a jaw pair")
         elif isinstance(target, str) and target in by_id:
             attached = by_id[target]
             if "jaw" in chain_fields:
                 if not isinstance(attached, JawPair) or chain_fields["jaw"] not in (
                     "positive", "negative"
                 ):
-                    raise _bad_field(f"{at}.jaw", "must be positive or negative, on a jaw pair")
+                    raise bad_field(f"{at}.jaw", "must be positive or negative, on a jaw pair")
                 parent = jaw_link(target, chain_fields["jaw"])
             else:
                 parent = element_link(target)
         else:
-            raise _bad_field(f"{at}.attach_to", f"must be 'body' or the id of an element of "
+            raise bad_field(f"{at}.attach_to", f"must be 'body' or the id of an element of "
                              f"an earlier chain, got {target!r}")
         chain_pose = _pose(chain_fields.get("pose"), f"{at}.pose")
         rows = chain_fields["elements"]
         if not isinstance(rows, list) or not rows or len(rows) > MAX_ELEMENTS:
-            raise _bad_field(f"{at}.elements", f"must be a list of 1 to {MAX_ELEMENTS} elements")
+            raise bad_field(f"{at}.elements", f"must be a list of 1 to {MAX_ELEMENTS} elements")
         for index, row in enumerate(rows):
             where = f"{at}.elements[{index}]"
             if not isinstance(row, dict) or len(row) != 1 or next(iter(row)) not in ELEMENT_KINDS:
-                raise _bad_field(where, f"must be exactly one of {', '.join(ELEMENT_KINDS)}")
+                raise bad_field(where, f"must be exactly one of {', '.join(ELEMENT_KINDS)}")
             kind, raw = next(iter(row.items()))
             where = f"{where}.{kind}"
             if not isinstance(raw, dict):
-                raise _bad_field(where, "must be a mapping")
+                raise bad_field(where, "must be a mapping")
             element_id = _identifier(raw.get("id"), f"{where}.id")
             if element_id in (BODY_ROLE, BODY_TARGET) or element_id in by_id:
-                raise _bad_field(f"{where}.id", f"duplicate or reserved element id {element_id!r}")
+                raise bad_field(f"{where}.id", f"duplicate or reserved element id {element_id!r}")
             pose = _compose(chain_pose, _pose(raw.get("pose"), f"{where}.pose"))
             element: Element
             if kind in ("fixed", "tip"):
-                element_fields = _mapping(raw, where, ("id", "parts"), ("pose",))
+                element_fields = require_mapping(raw, where, ("id", "parts"), ("pose",))
                 parts = _parts(element_fields["parts"], f"{where}.parts",
                                collision_required=False)
                 element = (FixedElement if kind == "fixed" else TipElement)(
                     element_id, parent, pose, parts)
             elif kind == "spring_slider":
-                element_fields = _mapping(raw, where, ("id", "parts", "stroke_m", "trip_depth_m"),
-                                          ("pose", "axis", "max_compression_step_m",
-                                           "swept_space", "release_depth_m"))
+                element_fields = require_mapping(
+                    raw, where, ("id", "parts", "stroke_m", "trip_depth_m"),
+                    ("pose", "axis", "max_compression_step_m", "swept_space", "release_depth_m"),
+                )
                 stroke = _number(element_fields["stroke_m"], f"{where}.stroke_m", positive=True)
                 trip = _number(element_fields["trip_depth_m"], f"{where}.trip_depth_m",
                                positive=True)
                 if trip > stroke:
-                    raise _bad_field(f"{where}.trip_depth_m", "must be <= stroke_m")
+                    raise bad_field(f"{where}.trip_depth_m", "must be <= stroke_m")
                 release = None
                 if "release_depth_m" in element_fields:
                     release = _number(element_fields["release_depth_m"],
                                       f"{where}.release_depth_m", positive=True)
                     if release >= trip:
-                        raise _bad_field(f"{where}.release_depth_m", "must be < trip_depth_m")
+                        raise bad_field(f"{where}.release_depth_m", "must be < trip_depth_m")
                 swept_space = element_fields.get("swept_space", False)
                 if not isinstance(swept_space, bool):
-                    raise _bad_field(f"{where}.swept_space", "must be true or false")
+                    raise bad_field(f"{where}.swept_space", "must be true or false")
                 slider_parts = _parts(element_fields["parts"], f"{where}.parts",
                                       collision_required=False)
                 axis = (_unit(element_fields["axis"], f"{where}.axis")
@@ -912,26 +915,26 @@ def _tool(document: Mapping[str, Any]) -> ToolParameters:
     for element in elements:
         for name in element_bodies(element):
             if name in roles:
-                raise _bad_field("chains", f"collision body id {name!r} is used twice")
+                raise bad_field("chains", f"collision body id {name!r} is used twice")
             roles.add(name)
 
     rows = fields["tcps"]
     if not isinstance(rows, list) or not rows or len(rows) > MAX_TCPS:
-        raise _bad_field("tcps", f"must be a list of 1 to {MAX_TCPS} TCPs (the first is "
+        raise bad_field("tcps", f"must be a list of 1 to {MAX_TCPS} TCPs (the first is "
                          "the default)")
     tcps: list[ToolTcp] = []
     for index, row in enumerate(rows):
         where = f"tcps[{index}]"
-        tcp_fields = _mapping(row, where, ("id",), ("attach_to", "pose", "contact_bodies"))
+        tcp_fields = require_mapping(row, where, ("id",), ("attach_to", "pose", "contact_bodies"))
         tcp_id = _identifier(tcp_fields["id"], f"{where}.id")
         if index == 0 and tcp_id != DEFAULT_TCP_ID:
-            raise _bad_field(f"{where}.id", "the first TCP is the default TCP; its id is 'tcp'")
+            raise bad_field(f"{where}.id", "the first TCP is the default TCP; its id is 'tcp'")
         if index > 0 and (tcp_id == DEFAULT_TCP_ID or tcp_id.startswith("tool")):
-            raise _bad_field(f"{where}.id", f"{tcp_id!r} is reserved for the family's frames")
+            raise bad_field(f"{where}.id", f"{tcp_id!r} is reserved for the family's frames")
         if any(tcp.tcp_id == tcp_id for tcp in tcps):
-            raise _bad_field(f"{where}.id", f"duplicate TCP id {tcp_id!r}")
+            raise bad_field(f"{where}.id", f"duplicate TCP id {tcp_id!r}")
         if isinstance(by_id.get(tcp_id), SpringSlider):
-            raise _bad_field(f"{where}.id", f"{tcp_id!r} is the frame of a spring slider")
+            raise bad_field(f"{where}.id", f"{tcp_id!r} is the frame of a spring slider")
         end_id = tcp_fields.get("attach_to", BODY_ROLE)
         if end_id == BODY_ROLE:
             end, parent = None, TOOL_BODY_LINK
@@ -940,17 +943,17 @@ def _tool(document: Mapping[str, Any]) -> ToolParameters:
             end, parent = by_id[end_id], element_link(end_id)
         else:
             known = sorted(i for i, e in by_id.items() if not isinstance(e, FixedElement))
-            raise _bad_field(f"{where}.attach_to", f"must be 'body' or a tool end "
+            raise bad_field(f"{where}.attach_to", f"must be 'body' or a tool end "
                              f"({', '.join(known) or 'none'}), got {end_id!r}")
         contact = tcp_fields.get("contact_bodies")
         if contact is None:
             bodies = _default_contact_bodies(end)
         else:
             if not isinstance(contact, list) or len(set(map(str, contact))) != len(contact):
-                raise _bad_field(f"{where}.contact_bodies", "must be a list of distinct body ids")
+                raise bad_field(f"{where}.contact_bodies", "must be a list of distinct body ids")
             unknown = [name for name in contact if name not in roles]
             if unknown:
-                raise _bad_field(f"{where}.contact_bodies",
+                raise bad_field(f"{where}.contact_bodies",
                                  f"unknown collision body {unknown[0]!r} "
                                  f"(known: {', '.join(sorted(roles))})")
             bodies = tuple(contact)
@@ -964,16 +967,16 @@ def _tool(document: Mapping[str, Any]) -> ToolParameters:
              *element.negative_pads] if isinstance(element, JawPair) else list(element.parts))
     names = [part.name for part in every_part]
     if len(set(names)) != len(names):
-        raise _bad_field("parts", "part names must be unique in the file (a mirrored jaw's "
+        raise bad_field("parts", "part names must be unique in the file (a mirrored jaw's "
                          "parts are named <name>_negative)")
     per_part = any(part.mass_kg is not None for part in every_part)
     mass = None
     if "mass_kg" in fields:
         if per_part:
-            raise _bad_field("mass_kg", "give the tool's mass_kg or per-part mass_kg, not both")
+            raise bad_field("mass_kg", "give the tool's mass_kg or per-part mass_kg, not both")
         mass = _number(fields["mass_kg"], "mass_kg", non_negative=True)
     elif "center_of_mass_m" in fields:
-        raise _bad_field("center_of_mass_m", "needs the tool's mass_kg")
+        raise bad_field("center_of_mass_m", "needs the tool's mass_kg")
     return ToolParameters(
         body=body, elements=tuple(elements), tcps=tuple(tcps), mass_kg=mass,
         center_of_mass_m=(
@@ -991,8 +994,8 @@ def _tool_link(name: str, parts: Sequence[Part], mesh_files: Mapping[str, str], 
         mass, center = tool_mass, tool_center
     else:
         mass, center = _part_mass(placed)
-    return _link(name, placed, _inertial(placed, mass, center) if mass > 0.0 else [],
-                 mesh_files)
+    return link_xml(name, placed, _inertial(placed, mass, center) if mass > 0.0 else [],
+                    mesh_files)
 
 
 def _prismatic(name: str, parent: str, child: str, pose: Pose, upper: float,
@@ -1123,12 +1126,13 @@ def _all_parts(parameters: ToolParameters) -> list[Part]:
     return parts
 
 
-def mesh_paths(parameters: ToolParameters) -> tuple[str, ...]:
-    """The mesh paths the parameters name, sorted and unique."""
+def mesh_paths(parameters: ToolParameters | Sequence[Part]) -> tuple[str, ...]:
+    """The mesh paths of a generated tool or selected parts, sorted and unique."""
 
+    parts = _all_parts(parameters) if isinstance(parameters, ToolParameters) else parameters
     return tuple(sorted({
         geometry.get("path")
-        for part in _all_parts(parameters)
+        for part in parts
         for geometry in (part.collision, part.visual)
         if geometry is not None and geometry.kind == "mesh"
     }))
@@ -1140,7 +1144,7 @@ def _generate_tool(parameters: ToolParameters, mesh_files: Mapping[str, str]) ->
         _header(),
         f'<robot name="{ROBOT_NAME}">',
         f'  <link name="{TOOL_MOUNT_LINK}"/>',
-        *_fixed_joint(f"{TOOL_BODY_LINK}_fix", TOOL_MOUNT_LINK, TOOL_BODY_LINK, Pose()),
+        *fixed_joint_xml(f"{TOOL_BODY_LINK}_fix", TOOL_MOUNT_LINK, TOOL_BODY_LINK, Pose()),
         *_tool_link(TOOL_BODY_LINK, parameters.body, mesh_files, tool_mass=parameters.mass_kg,
                     tool_center=parameters.center_of_mass_m),
     ]
@@ -1151,7 +1155,7 @@ def _generate_tool(parameters: ToolParameters, mesh_files: Mapping[str, str]) ->
     swept_links: list[tuple[str, str]] = []  # (swept link, its slider's link)
     for element in parameters.elements:
         link = element_link(element.element_id)
-        lines += _fixed_joint(f"{link}_fix", element.parent_link, link, element.pose)
+        lines += fixed_joint_xml(f"{link}_fix", element.parent_link, link, element.pose)
         parent_of[link] = element.parent_link
         if not isinstance(element, JawPair):
             lines += _tool_link(link, element.parts, mesh_files)
@@ -1160,7 +1164,7 @@ def _generate_tool(parameters: ToolParameters, mesh_files: Mapping[str, str]) ->
                 # A fixed body over the whole stroke (OD-358); it does not
                 # collide with the slider or with what the slider sits in.
                 swept = swept_link(element.element_id)
-                lines += [*_fixed_joint(f"{swept}_fix", link, swept, Pose()),
+                lines += [*fixed_joint_xml(f"{swept}_fix", link, swept, Pose()),
                           *_tool_link(swept, element.swept, mesh_files)]
                 parent_of[swept] = link
                 geometric.add(swept)
@@ -1182,8 +1186,8 @@ def _generate_tool(parameters: ToolParameters, mesh_files: Mapping[str, str]) ->
             geometric.add(jaw_link(pair, side))
             group_links.append(jaw_link(pair, side))
             if pads:
-                lines += [*_fixed_joint(f"{pad_link(pair, side)}_fix", jaw_link(pair, side),
-                                        pad_link(pair, side), Pose()),
+                lines += [*fixed_joint_xml(f"{pad_link(pair, side)}_fix", jaw_link(pair, side),
+                                           pad_link(pair, side), Pose()),
                           *_tool_link(pad_link(pair, side), pads, mesh_files)]
                 parent_of[pad_link(pair, side)] = jaw_link(pair, side)
                 geometric.add(pad_link(pair, side))
@@ -1202,7 +1206,7 @@ def _generate_tool(parameters: ToolParameters, mesh_files: Mapping[str, str]) ->
                             "  </group_state>"]
     for index, tcp in enumerate(parameters.tcps):
         link = tcp_link(index, tcp.tcp_id)
-        lines += [*_fixed_joint(f"{link}_fix", tcp.parent_link, link, tcp.pose),
+        lines += [*fixed_joint_xml(f"{link}_fix", tcp.parent_link, link, tcp.pose),
                   f'  <link name="{link}"/>']
     lines.append("</robot>")
 

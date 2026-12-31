@@ -4,11 +4,11 @@
 // manyforge_deployment/resources/closed_schema/value/manyforge.value_schema.runtime.empty.v1.yaml
 //   schema_revision: sha256:03457d535d31818fedaa7e44f48432a08feb705e4d22c9a8f5e50977c8dbf785
 // manyforge_deployment/resources/closed_schema/value/manyforge.value_schema.runtime.ros2_control_execution.v1.yaml
-//   schema_revision: sha256:119cae49ada8656bed681abfa60846b43a72237461b22b9165473cee767e39b3
+//   schema_revision: sha256:f99b8af30888406de8af78568bde19a64a2979e5955fab053660322bb1e2e93e
 // manyforge_deployment/resources/closed_schema/value/manyforge.value_schema.runtime.io_provider_execution.v1.yaml
 //   schema_revision: sha256:6361d1aba916492a795ee6206dceef5ccf79b514081b34436d26ac1fa367ca6f
 // manyforge_deployment/resources/closed_schema/value/manyforge.value_schema.runtime.pose_source.v2.yaml
-//   schema_revision: sha256:a7e77850ee255f3bfc989e5105e1c37ca7c767fa63768160e75e81bb8e6e7173
+//   schema_revision: sha256:0960c103a5bb7cf956cde720270b5aee95092ccd682b1fa2663589d3f000e51f
 //
 // A runtime unit's `configuration` in the full cell graph (OD-470 (bb)), typed
 // from the value schema its runtime profile selects. Producer: the Manager's
@@ -56,6 +56,28 @@ enum RuntimeConfigRos2ControlExecutionV1MotionTiming : ubyte { fast, smooth }
 
 /// ros2_control_execution_runtime_configuration.pose_sources[].detection3d_sources[].selector.selection.
 enum RuntimeConfigRos2ControlExecutionV1PoseSourcesItemDetection3dSourcesItemSelectorSelection : ubyte { empty_ (json: ""), best_score, first }
+
+table RuntimeConfigRos2ControlExecutionV1PoseSourcesItemSimulationEntitiesItemRelativeReferencesItem {
+  command_target_id:string (deprecated);
+  controllable_component_id:string (deprecated);
+  entity:string (deprecated);
+  gripper_link:string (deprecated);
+  link:string (deprecated);
+  source_header_frame_id:string (deprecated);
+}
+table RuntimeConfigPoseSourceV2SimulationRelativeReference {
+  entity:string (deprecated);
+  link:string (deprecated);
+  source_header_frame_id:string (deprecated);
+}
+table RuntimeConfigPoseSourceV2SimulationRelativeReferencesItem {
+  command_target_id:string (deprecated);
+  controllable_component_id:string (deprecated);
+  entity:string (deprecated);
+  gripper_link:string (deprecated);
+  link:string (deprecated);
+  source_header_frame_id:string (deprecated);
+}
 
 /// manyforge.value_schema.runtime.empty.v1 definition `empty_runtime_configuration`.
 table RuntimeConfigEmptyV1 {}
@@ -501,16 +523,6 @@ table RuntimeConfigRos2ControlExecutionV1PoseSourcesItemJointState {
   topic:string (required);
 }
 
-/// ros2_control_execution_runtime_configuration.pose_sources[].simulation_entities[].relative_references[].
-table RuntimeConfigRos2ControlExecutionV1PoseSourcesItemSimulationEntitiesItemRelativeReferencesItem {
-  command_target_id:string (required);
-  controllable_component_id:string (required);
-  entity:string (required);
-  gripper_link:string (required);
-  link:string (required);
-  source_header_frame_id:string (required);
-}
-
 /// ros2_control_execution_runtime_configuration.pose_sources[].simulation_entities[].
 table RuntimeConfigRos2ControlExecutionV1PoseSourcesItemSimulationEntitiesItem {
   eligible:bool;
@@ -523,8 +535,7 @@ table RuntimeConfigRos2ControlExecutionV1PoseSourcesItemSimulationEntitiesItem {
   local_position_xyz:[double] (required, capacity: 3);
   object_id:string (required);
   policy_id:string (required);
-  /// Validator rules: at least 1 items; keyed by (controllable_component_id, command_target_id), sorted.
-  relative_references:[RuntimeConfigRos2ControlExecutionV1PoseSourcesItemSimulationEntitiesItemRelativeReferencesItem] (omittable, capacity: 128);
+  relative_references:[RuntimeConfigRos2ControlExecutionV1PoseSourcesItemSimulationEntitiesItemRelativeReferencesItem] (deprecated);
   source_coordinate_frame_id:string (required);
   source_header_frame_id:string (required);
   target_frame_id:string (required);
@@ -665,29 +676,11 @@ table RuntimeConfigPoseSourceV2RobotOverlay {
   tcp_entity:RuntimeConfigPoseSourceV2RobotOverlayTcpEntity (omittable);
 }
 
-/// pose_source_component_configuration.simulation.relative_reference.
-table RuntimeConfigPoseSourceV2SimulationRelativeReference {
-  entity:string (required);
-  link:string (required);
-  source_header_frame_id:string (required);
-}
-
-/// pose_source_component_configuration.simulation.relative_references[].
-table RuntimeConfigPoseSourceV2SimulationRelativeReferencesItem {
-  command_target_id:string (required);
-  controllable_component_id:string (required);
-  entity:string (required);
-  gripper_link:string (omittable);
-  link:string (required);
-  source_header_frame_id:string (required);
-}
-
 /// pose_source_component_configuration.simulation.
 table RuntimeConfigPoseSourceV2Simulation {
   poll_period_ms:ulong;
-  relative_reference:RuntimeConfigPoseSourceV2SimulationRelativeReference (omittable);
-  /// Validator rules: at least 1 items; keyed by (controllable_component_id, command_target_id), sorted.
-  relative_references:[RuntimeConfigPoseSourceV2SimulationRelativeReferencesItem] (omittable, capacity: 128);
+  relative_reference:RuntimeConfigPoseSourceV2SimulationRelativeReference (deprecated);
+  relative_references:[RuntimeConfigPoseSourceV2SimulationRelativeReferencesItem] (deprecated);
   source_coordinate_frame_id:string (required);
   target_frame_id:string (required);
 }

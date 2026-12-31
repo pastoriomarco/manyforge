@@ -1,3 +1,5 @@
+import { useContext } from 'react';
+import { CollisionBodyLabelContext, type CollisionBodyLabel } from '../state/collisionBodyLabels';
 import { ERROR_CATALOG } from '../api/errorCatalog.generated';
 import { parseTypedError } from '../api/parsers/components';
 import { typedErrorText } from '../state/componentPresentation';
@@ -40,14 +42,16 @@ function programRunnerFaultCause(details: Record<string, unknown>): string | und
  */
 export function operatorAlarmCause(
   alarm: { definitionId: string; message: string; details: Record<string, unknown> },
+  bodyLabel?: CollisionBodyLabel,
 ): string {
   if (alarm.definitionId === PROGRAM_RUNNER_LOSS) {
     return programRunnerFaultCause(alarm.details) ?? alarm.message;
   }
-  const failure = alarm.details.failure;
+  const field = alarm.definitionId === 'scene.carried_object_lost' ? 'error' : 'failure';
+  const failure = alarm.details[field];
   if (failure !== null && typeof failure === 'object' && !Array.isArray(failure)
     && 'producer' in failure) {
-    return typedErrorText(parseTypedError(failure, 'alarm.details.failure'));
+    return typedErrorText(parseTypedError(failure, `alarm.details.${field}`), bodyLabel);
   }
   const message = failure !== null && typeof failure === 'object' && !Array.isArray(failure)
     ? (failure as Record<string, unknown>).message
@@ -88,7 +92,7 @@ export function OperatorAlarmPanel({
   onAcknowledge,
   onMinimize,
 }: OperatorAlarmPanelProps) {
-  const cause = operatorAlarmCause(alarm);
+  const cause = operatorAlarmCause(alarm, useContext(CollisionBodyLabelContext));
   const status = operatorAlarmStatus(alarm);
   return (
     <div className="operator-alarm-panel">

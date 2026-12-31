@@ -17,11 +17,13 @@
 #include <map>
 #include <manyforge_content_identity/content_identity.hpp>
 #include <manyforge_core/sqlite_operation_journal.hpp>
+#include <manyforge_core/types/carried_object_lost.hpp>
 #include <manyforge_core/io_rule_outcome_codec.hpp>
 #include <manyforge_core/types/io_rule_state.hpp>
 #include <manyforge_core/types/cell_admission.hpp>
 #include <manyforge_core/types/typed_error.hpp>
 #include <manyforge_deployment/canonical_empty_admission.hpp>
+#include <manyforge_link_schema/schema_json.hpp>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -2802,6 +2804,64 @@ TEST(HeadlessApiCore,
     FAIL() << "canonical-empty selection produced an assistant context";
   } catch (const OperatorAlarmError &error) {
     EXPECT_EQ(error.code(), "assistant_component_absent");
+  }
+}
+
+TEST(HeadlessApiCore, CarriedObjectLossAlarmDetailsRoundTripThroughHistory) {
+  const int table = link::schema_json::TableIndex(
+      "HistAlarmDetailsSceneCarriedObjectLost");
+  ASSERT_GE(table, 0);
+  for (const bool signal_failed : {false, true}) {
+    for (const bool stop_failed : {false, true}) {
+      SCOPED_TRACE(testing::Message() << "signal_failed=" << signal_failed
+                                      << " stop_failed=" << stop_failed);
+      TemporaryDirectory directory;
+      HeadlessApiCore api(Config(directory, "api.epoch.1"), Clocks());
+      ManagerStatusFeed status(api);
+      status.Section("manager", ManagerPayload());
+      status.Section("logical_scene", LogicalScenePayload());
+
+      link::ErrorDetailsScenePoseT pose;
+      pose.actual_position = 0.7;
+      pose.min_position = 0.4;
+      pose.max_position = 0.6;
+      pose.scene_resource_id = "box";
+      pose.carried_object_attachment_id = "attachment.1";
+      pose.controllable_component_id = "robot.1";
+      pose.command_target_id = "gripper";
+      pose.stop_motion = true;
+      pose.detach = false;
+      auto error = core::MakeError(core::kCarriedObjectLostReason,
+                                   link::ErrorReason::gripper_left_held_range,
+                                   std::move(pose));
+      error.producer = "component_manager";
+      CarriedObjectLossEvent loss{"event-0", "box", error, "attachment.1",
+                                  "robot.1", "gripper", core::GraspLostResponseDTO{}};
+      loss.signal = signal_failed ? CarriedObjectLossSignal::kFailed
+                                  : CarriedObjectLossSignal::kPublished;
+      if (signal_failed) loss.signal_error = "io_signal_service_unavailable";
+      if (stop_failed) loss.stop_error = "carrier_stop_refused";
+      SceneRuntimeStateSnapshot scene;
+      scene.initialization_generation = 1U;
+      scene.initialization_token = "scene-token";
+      scene.reason = "bootstrap";
+      scene.carried_object_losses.push_back(loss);
+      status.Section("scene_runtime", BuildSceneRuntimeSourcePayload(kCellId, scene));
+
+      const auto alarms = api.AlarmSnapshot();
+      const auto &alarm = OnlyAlarm(alarms);
+      ASSERT_EQ(Text(alarm, "definition_id"), "scene.carried_object_lost");
+      const auto &details = Member(alarm, "details");
+      EXPECT_EQ(Member(details, "error"), core::ErrorCanonicalValue(error));
+      EXPECT_EQ(details.find_object_member("signal_error") != nullptr, signal_failed);
+      EXPECT_EQ(details.find_object_member("stop_error") != nullptr, stop_failed);
+      flatbuffers::FlatBufferBuilder builder;
+      builder.Finish(link::schema_json::FromCanonicalValue(builder, table, details));
+      const auto *root = flatbuffers::GetRoot<flatbuffers::Table>(
+          builder.GetBufferPointer());
+      EXPECT_EQ(link::schema_json::CanonicalJson(root, table),
+                content_identity::canonical_json(details));
+    }
   }
 }
 
@@ -6641,7 +6701,11 @@ TEST(HeadlessApiCore, ARefusedOfflineOrEstopRaiseIsSubmittedAgain) {
   constexpr auto kOffline = "manyforge.runtime.component_offline";
   constexpr auto kEstop = "manyforge.runtime.component_estop";
   TemporaryDirectory directory;
-  HeadlessApiCore core(Config(directory, "api.epoch.1"), Clocks());
+  // Room for every record of the filled list: a lost one raises the
+  // missing-records alarm, which takes a place this test frees.
+  auto config = Config(directory, "api.epoch.1");
+  config.historian_queue_capacity = kDefaultHistorianQueueCapacity;
+  HeadlessApiCore core(std::move(config), Clocks());
   const CanonicalValue stop(CanonicalValue::Object{{"code", CanonicalValue("estop")}});
   // E-stops of other components fill the alarm list; "last" no longer fits.
   const auto observe = [&](const char *lifecycle, const char *reason) {

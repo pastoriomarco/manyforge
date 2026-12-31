@@ -1,9 +1,9 @@
 api_version: manyforge.program.v5
-program_revision: sha256:961df26f35c5d839979ba406c87f9ad0341a0b86330bcd24acaf549c2d405252
+program_revision: sha256:240746dad333de962e9dd641b053fe6758c762db94075767e6aba4f55ce9ad0f
 program_profile: manyforge-cell-v1
 catalog:
   api_version: manyforge.node_catalog.v4
-  content_version: 5.2.0
+  content_version: 5.3.0
 scene:
 - scene_resource_id: isaac_cheese_box
   shape:

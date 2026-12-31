@@ -1203,6 +1203,22 @@ def _site(tmp_path, **members):
     return path
 
 
+def test_site_model_folders_preserve_host_paths(tmp_path):
+    folders = ["/opt/models", "/srv/other models"]
+    path = _site(tmp_path, schema="manyforge.site.v4", model_folders=folders)
+    assert run_session.read_site_document(path)["model_folders"] == folders
+    with pytest.raises(ValueError, match="model_folders needs schema"):
+        run_session.read_site_document(_site(tmp_path, model_folders=folders))
+
+
+@pytest.mark.parametrize("folders", ["bad", None, [42], [""], ["relative"], ["/a", "/a"],
+                                      ["/a:b"], ["/a,b"], ["/a\0b"]])
+def test_site_model_folders_reject_invalid_entries(tmp_path, folders):
+    path = _site(tmp_path, schema="manyforge.site.v4", model_folders=folders)
+    with pytest.raises(ValueError, match="model[_ ]folder"):
+        run_session.read_site_document(path)
+
+
 def test_site_file_without_disk_members_uses_the_defaults(tmp_path):
     assert run_session.read_site_disk_limits(_site(tmp_path)) == run_session.DiskLimits()
     assert run_session.read_site_disk_limits(

@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cmath>
+#include <manyforge_core/types/preview_tool_position.hpp>
 #include <cstddef>
 #include <cstdint>
 #include <manyforge_core/ports/iexecution_port.hpp>
@@ -187,6 +188,7 @@ struct PlanRequestDTO final {
   PlannerCollisionMode collision_mode{PlannerCollisionMode::kEnforced};
   std::optional<ControlledStateDTO> diagnostic_qualified_target{};
   std::optional<BlendInputDTO> blend{};
+  std::optional<PreviewToolPosition> preview_tool_position{};
 };
 
 /// Where a qualified joined trajectory leaves A (`cut_s`, source-path time),

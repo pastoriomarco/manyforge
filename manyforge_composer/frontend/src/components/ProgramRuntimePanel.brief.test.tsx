@@ -3,7 +3,7 @@ import { afterEach, expect, it, vi } from 'vitest';
 
 import { BRIEF_NOTICE_MS, type WorkbenchNotice } from '../state/workbenchNotices';
 import type {
-  AutomaticRetryAuditEvent,
+  MotionFailedAuditEvent,
   RuntimeControlAuditEvent,
   TakeoverFallbackAuditEvent,
 } from '../types/api';
@@ -12,7 +12,7 @@ import type { HistoryMark } from './ExecutionHistoryPanel';
 import {
   blendMissNotice,
   type BlendMissHistoryReader,
-  useBriefAutomaticRetry,
+  useBriefMotionFailures,
   useBriefBlendMiss,
   useBriefIoSourceUnavailable,
   useBriefTakeoverFallback,
@@ -50,93 +50,180 @@ function stubDom() {
   return node('div');
 }
 
-function retry(eventRevision: number, attempt: number, cause: string): AutomaticRetryAuditEvent {
+function motionFailed(eventRevision: number, retry = false): MotionFailedAuditEvent {
   return {
     eventRevision,
-    kind: 'program_node_automatic_retry',
+    kind: 'program_motion_failed',
     facts: {
-      nodeInstanceId: 'move', attempt, maxAttempts: 4, cause, delayS: 1, failure: null,
+      nodeInstanceId: 'pick_part.plan', nodeAttemptId: 100 + eventRevision,
+      sceneResourceId: retry ? 'bin_perception.part.1.8' : null,
+      error: { code: 'test_failure', producer: 'planner', reason: 'test_reason', details: {} },
+      retryNumber: retry ? 1 : null, retryLimit: retry ? 3 : null,
     },
   };
 }
 
-it('shows a brief warning for each new automatic retry, and never re-shows one it has seen', async () => {
+async function motionProbe() {
   vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
   const host = stubDom();
-  let shown = null as WorkbenchNotice | null;
-  function Probe({ runId, audit }: { runId: number | null; audit: RuntimeControlAuditEvent[] | null }) {
-    const notice = useBriefAutomaticRetry(runId, audit);
-    useEffect(() => { shown = notice; });
+  let current: ReturnType<typeof useBriefMotionFailures>;
+  type Snapshot = Parameters<typeof useBriefMotionFailures>;
+  function Probe({ snapshot }: { snapshot: Snapshot }) {
+    const failures = useBriefMotionFailures(...snapshot);
+    useEffect(() => { current = failures; });
     return null;
   }
   const { createRoot } = await import('react-dom/client');
   const root = createRoot(host as unknown as Element);
-  const render = (runId: number | null, audit: RuntimeControlAuditEvent[] | null) => act(() => {
-    root.render(<Probe runId={runId} audit={audit} />);
-  });
+  return {
+    render: (...snapshot: Snapshot) => act(() => root.render(<Probe snapshot={snapshot} />)),
+    shown: () => current.notices,
+    rejected: () => current.rejected,
+    hide: () => act(() => current.hideRejectedPose?.()),
+    unmount: () => act(() => root.unmount()),
+  };
+}
 
-  // Events already in the history when the panel starts show nothing.
-  const history = [retry(2, 2, 'collision_stop_nominal')];
-  await render(1,history);
-  expect(shown).toBeNull();
+function withPose(revision: number) {
+  const event = motionFailed(revision);
+  event.facts.rejectedPose = { componentId: 'robot', joints: { jointNames: ['j1'], positionsRad: [revision] } };
+  return event;
+}
 
-  // A new retry shows one warning (amber, no acknowledgement) for BRIEF_NOTICE_MS.
-  await render(1,[...history, retry(3, 3, 'planning_no_effect')]);
-  expect(shown).toMatchObject({
-    severity: 'warning',
-    domain: 'runtime',
-    title: 'Planning failed on move · attempt 3 of 4',
-  });
+it('shows only the latest rejected pose, yields to a manual preview and expires with its message', async () => {
+  const { render, shown, rejected, unmount } = await motionProbe();
+  const first = withPose(1);
+  const second = withPose(2);
+  await render(1, [], null, null);
+  await render(1, [first], null, null);
+  expect(rejected()).toBe(first);
+  await act(() => { vi.advanceTimersByTime(1000); });
+  await render(1, [first, second], null, null);
+  expect(rejected()).toBe(second);
+  await render(1, [first, second], null, null, true);
+  expect(rejected()).toBeNull();
+  expect(shown()).toHaveLength(2);
   await act(() => { vi.advanceTimersByTime(BRIEF_NOTICE_MS - 1); });
-  expect(shown).not.toBeNull();
+  await render(1, [first, second], null, null);
+  expect(rejected()).toBe(second);
+  expect(shown()).toHaveLength(1);
   await act(() => { vi.advanceTimersByTime(1); });
-  expect(shown).toBeNull();
-
-  // The same events again, as a fresh snapshot: nothing re-shows.
-  await render(1,[...history, retry(3, 3, 'planning_no_effect')]);
-  expect(shown).toBeNull();
-
-  // A newer retry re-triggers, and restarts the timer.
-  await render(1,[...history, retry(3, 3, 'planning_no_effect'), retry(4, 4, 'collision_stop_nominal')]);
-  expect(shown?.title).toBe('Collision Stop on move · attempt 4 of 4');
-  await act(() => { vi.advanceTimersByTime(BRIEF_NOTICE_MS - 1); });
-  expect(shown?.title).toBe('Collision Stop on move · attempt 4 of 4');
-  await act(() => { vi.advanceTimersByTime(1); });
-  expect(shown).toBeNull();
-
-  // The first retry of a new run is new too.
-  await render(2,[retry(2, 2, 'collision_stop_nominal')]);
-  expect(shown?.title).toBe('Collision Stop on move · attempt 2 of 4');
-  await act(() => root.unmount());
+  expect(rejected()).toBeNull();
+  expect(shown()).toEqual([]);
+  await unmount();
 });
 
-it('shows the first retry of a run that started with none, and nothing before the audit loads', async () => {
-  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
-  const host = stubDom();
-  let shown = null as WorkbenchNotice | null;
-  function Probe({ runId, audit }: { runId: number | null; audit: RuntimeControlAuditEvent[] | null }) {
-    const notice = useBriefAutomaticRetry(runId, audit);
-    useEffect(() => { shown = notice; });
-    return null;
-  }
-  const { createRoot } = await import('react-dom/client');
-  const root = createRoot(host as unknown as Element);
-  const render = (runId: number | null, audit: RuntimeControlAuditEvent[] | null) => act(() => {
-    root.render(<Probe runId={runId} audit={audit} />);
-  });
+it('clears the old ghost immediately on a failure without a pose', async () => {
+  const { render, shown, rejected, unmount } = await motionProbe();
+  await render(1, [], null, null);
+  await render(1, [withPose(1)], null, null);
+  expect(rejected()).not.toBeNull();
+  await render(1, [withPose(1), motionFailed(2)], null, null);
+  expect(shown()).toHaveLength(2);
+  expect(rejected()).toBeNull();
+  await unmount();
+});
 
-  // Controls not loaded yet: nothing to announce, and nothing to baseline.
-  await render(1,null);
-  expect(shown).toBeNull();
-  // The first loaded audit has no retry: it is the baseline.
-  await render(1,[]);
-  expect(shown).toBeNull();
-  // The first retry of the run is new, and is announced.
-  await render(1,[retry(2, 2, 'planning_no_effect')]);
-  expect(shown?.title).toBe('Planning failed on move · attempt 2 of 4');
+it('retains the focused paused pose until hidden, released or reset without replaying it', async () => {
+  const { render, shown, rejected, hide, unmount } = await motionProbe();
+  const first = withPose(1);
+  const second = withPose(2);
+  await render(1, [first], first.facts, null);
+  await act(() => { vi.advanceTimersByTime(BRIEF_NOTICE_MS * 2); });
+  expect(shown()).toEqual([]);
+  expect(rejected()).toBe(first);
+  await hide();
+  await render(1, [withPose(1)], first.facts, null);
+  expect(rejected()).toBeNull();
+  await render(1, [first, second], second.facts, null);
+  expect(rejected()).toBe(second);
+  await render(1, [first, second], null, null);
+  expect(rejected()).toBeNull();
+  await render(1, [first, second, withPose(3)], withPose(3).facts, null);
+  expect(rejected()).not.toBeNull();
+  await render(null, [], null, null);
+  expect(rejected()).toBeNull();
+  await unmount();
+});
+
+it('times out a terminal pose even when the end message replaces its brief warning', async () => {
+  const { render, shown, rejected, unmount } = await motionProbe();
+  const failure = withPose(1);
+  await render(1, [], null, null);
+  await render(1, [failure], null, { end_reason: 'failed',
+    details: { node_instance_id: failure.facts.nodeInstanceId, error: failure.facts.error } });
+  expect(shown()).toEqual([]);
+  expect(rejected()).toBe(failure);
+  expect(vi.getTimerCount()).toBe(1);
   await act(() => { vi.advanceTimersByTime(BRIEF_NOTICE_MS); });
-  expect(shown).toBeNull();
-  await act(() => root.unmount());
+  expect(rejected()).toBeNull();
+  await unmount();
+});
+
+it('announces every new motion failure in a burst, once, with independent expiry', async () => {
+  const { render, shown, unmount } = await motionProbe();
+  const history = [motionFailed(1)];
+  await render(1, null, null, null);
+  await render(1, history, null, null);
+  expect(shown()).toEqual([]);
+  const burst = [...history, motionFailed(2, true), { eventRevision: 3, kind: 'other', facts: {} }, motionFailed(4)];
+  await render(1, burst, null, null);
+  expect(shown()).toMatchObject([
+    { id: 'program.motion-failed.1.2', severity: 'warning', domain: 'runtime',
+      title: 'pick_part.plan · part 1.8 · retry 1 of 3', message: 'test_failure: test_reason',
+      history: { programRunId: 1 } },
+    { id: 'program.motion-failed.1.4', title: 'pick_part.plan', message: 'test_failure: test_reason' },
+  ]);
+  await act(() => { vi.advanceTimersByTime(BRIEF_NOTICE_MS - 1); });
+  await render(1, [motionFailed(4), motionFailed(5)], null, null);
+  expect(shown()).toHaveLength(3);
+  await act(() => { vi.advanceTimersByTime(1); });
+  expect(shown().map((notice) => notice.id)).toEqual(['program.motion-failed.1.5']);
+  await act(() => { vi.advanceTimersByTime(BRIEF_NOTICE_MS); });
+  await render(1, [motionFailed(5)], null, null);
+  expect(shown()).toEqual([]);
+  await render(2, [motionFailed(1)], null, null);
+  expect(shown().map((notice) => notice.id)).toEqual(['program.motion-failed.2.1']);
+  await unmount();
+});
+
+it('shows even a first-snapshot failure when the panel observed idle', async () => {
+  const { render, shown, unmount } = await motionProbe();
+  await render(null, [], null, null);
+  await render(1, [motionFailed(1)], null, null);
+  expect(shown().map((notice) => notice.id)).toEqual(['program.motion-failed.1.1']);
+  await unmount();
+});
+
+it('suppresses only the paused attempt and never replays it on release', async () => {
+  const { render, shown, unmount } = await motionProbe();
+  await render(1, [], null, null);
+  const audit = [motionFailed(1), motionFailed(2, true), motionFailed(3)];
+  audit[1].facts.nodeAttemptId = audit[2].facts.nodeAttemptId;
+  await render(1, audit, audit[2].facts, null);
+  expect(shown().map((notice) => notice.id)).toEqual(['program.motion-failed.1.1', 'program.motion-failed.1.2']);
+  await render(1, audit, null, null);
+  expect(shown()).toHaveLength(2);
+  await render(1, audit, audit[0].facts, null);
+  expect(shown().map((notice) => notice.id)).toEqual(['program.motion-failed.1.2']);
+  await unmount();
+});
+
+it('only suppresses a failed end matching the latest non-retry node and typed error', async () => {
+  const { render, shown, unmount } = await motionProbe();
+  await render(1, [], null, null);
+  const audit = [motionFailed(1), motionFailed(2), motionFailed(3, true)];
+  const { nodeInstanceId, error } = audit[1].facts;
+  await render(1, audit, null, { end_reason: 'failed',
+    details: { node_instance_id: 'another_node', error } });
+  expect(shown()).toHaveLength(3);
+  await render(1, audit, null, { end_reason: 'failed',
+    details: { node_instance_id: nodeInstanceId, error: { ...error, reason: 'other' } } });
+  expect(shown()).toHaveLength(3);
+  await render(1, audit, null, { end_reason: 'failed',
+    details: { node_instance_id: nodeInstanceId, error: { ...error } } });
+  expect(shown().map((notice) => notice.id)).toEqual(['program.motion-failed.1.1', 'program.motion-failed.1.3']);
+  await unmount();
 });
 
 it('shows a brief warning when an io wait source becomes unavailable, not when it recovers', async () => {

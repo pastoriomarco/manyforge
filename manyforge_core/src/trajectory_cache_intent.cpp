@@ -76,6 +76,10 @@ void mix_reference(IntentIdentityBuilder& identity, const ReferenceDTO& referenc
   identity.mix(static_cast<std::int64_t>(reference.type))
       .mix(reference_identity_value(reference))
       .mix(static_cast<std::int64_t>(reference.pose.has_value()));
+  if (const auto& a = reference.vertical_alignment) {
+    identity.mix("vertical_alignment").mix(static_cast<std::int64_t>(a->axis))
+        .mix(static_cast<std::int64_t>(a->mode)).mix(a->roll_deg);
+  }
   if (reference.pose.has_value()) {
     mix_pose(identity, *reference.pose);
   }

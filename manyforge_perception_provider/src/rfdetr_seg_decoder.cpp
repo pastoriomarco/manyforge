@@ -155,7 +155,7 @@ Decoder::Decoder(DecoderConfig config)
   if (config_.input_width < 4 || config_.input_height < 4 || config_.input_width % 4 != 0 ||
     config_.input_height % 4 != 0 || config_.num_classes == 0 || config_.max_queries == 0 ||
     !(config_.score_threshold >= 0.0F && config_.score_threshold < 1.0F) ||
-    !(config_.tile_iou >= 0.0 && config_.tile_iou <= 1.0) ||
+    !(config_.duplicate_iou >= 0.0 && config_.duplicate_iou <= 1.0) ||
     !(config_.edge_tolerance_px >= 0.0))
   {
     throw std::invalid_argument("invalid RF-DETR-Seg decoder configuration");
@@ -200,7 +200,7 @@ DecodeError Decoder::Decode(std::span<const RawOutputs> runs, std::vector<Instan
     }
   }
   for (std::uint32_t tile = 0; tile < runs.size(); ++tile) {DecodeRun(runs[tile], tile, out);}
-  if (placements_.size() > 1) {Merge(out);}
+  RemoveRepeats(out);
   return DecodeError::None;
 }
 
@@ -304,7 +304,7 @@ void Decoder::DecodeRun(const RawOutputs & run, std::uint32_t tile, std::vector<
   }
 }
 
-void Decoder::Merge(std::vector<Instance> & instances)
+void Decoder::RemoveRepeats(std::vector<Instance> & instances)
 {
   const auto count = static_cast<std::uint32_t>(instances.size());
   for (auto & instance : instances) {
@@ -331,7 +331,7 @@ void Decoder::Merge(std::vector<Instance> & instances)
     bool drop = false;
     for (std::uint32_t j = 0; j < kept_count && !drop; ++j) {
       const auto & other = instances[kept[j]];
-      if (other.class_id != candidate.class_id || other.tile == candidate.tile) {continue;}
+      // Within one tile this is the tile itself.
       const auto shared = Intersection(placements_[other.tile].crop,
           placements_[candidate.tile].crop);
       if (!shared) {continue;}
@@ -361,7 +361,7 @@ void Decoder::Merge(std::vector<Instance> & instances)
       }
       const auto either = mine + theirs - both;
       if (either != 0 &&
-        static_cast<double>(both) / static_cast<double>(either) > config_.tile_iou)
+        static_cast<double>(both) / static_cast<double>(either) > config_.duplicate_iou)
       {
         drop = true;
       }

@@ -6,14 +6,14 @@
   },
   "description": "Isaac qualification for D7.",
   "members": {
-    "deployment.yaml": "sha256:82e95fbce5544179e1b4399cf19e7428df8d56f3babe7c6aaaced7ca94d49341",
+    "deployment.yaml": "sha256:09e518f20fc1d172eb3d9f5811e333d9a9e3941533d8958da57026c29b7b6077",
     "program.yaml": "sha256:adb4be4bd484aea66423f4cfd4eec5354664294af966079597cabf344340a420"
   },
   "name": "D7",
   "saved_status": {
-    "checked_content_digest": "sha256:700b4e9a9316a0319d4ba8a35a465d66e91250653cb1b041ccdd0f302a24545e",
+    "checked_content_digest": "sha256:0d11220d83689c9935d8d3045f2a4ce6204ec418200bbb346f700257bbdb09df",
     "last_known_status": "unknown",
-    "manyforge_version": "0.5.0"
+    "manyforge_version": "0.5.1"
   },
   "scenario_id": "D7",
   "source_snapshot": {

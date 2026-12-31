@@ -1050,7 +1050,7 @@ std::optional<engine_elements::ServoGraspCheck> ExecutionCommandSurface::EngineH
     if (!decoded.operation || decoded.operation->participants.size() != 1U) return std::nullopt;
     const auto &participant = decoded.operation->participants.front();
     const auto *command = std::get_if<core::CapabilityCommandIntentDTO>(&participant.payload);
-    if (command == nullptr) return std::nullopt;
+    if (command == nullptr || command->command_value.part_held) return std::nullopt;
     const auto &component = participant.target.component_id.value();
     const auto &target = participant.target.command_target_id.value();
     const auto policy = GripperDescriptor(component, target);
@@ -1431,7 +1431,7 @@ ExecutionCommandSurface::EngineHostPort::Perception(const std::string &component
   }
 }
 
-void ExecutionCommandSurface::EngineHostPort::ClosePerceptionRun() noexcept {
+void ExecutionCommandSurface::EngineHostPort::ClosePerceptionRun(bool scene_reloaded) noexcept {
   std::vector<std::shared_ptr<engine_elements::PerceptionElement>> elements;
   try {
     std::shared_lock composition_lock(surface_.composition_access_.mutex);
@@ -1444,7 +1444,7 @@ void ExecutionCommandSurface::EngineHostPort::ClosePerceptionRun() noexcept {
     return;
   }
   // Each list's own leaf mutex, outside the composition lock.
-  for (const auto &element : elements) element->parts.CloseRun();
+  for (const auto &element : elements) element->parts.CloseRun(scene_reloaded);
 }
 
 namespace {

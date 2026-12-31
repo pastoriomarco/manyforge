@@ -43,12 +43,18 @@ class IStampedTransforms {
 /// The owner's reusable lookup cache: one pose per distinct frame per image.
 using FramePoses = std::vector<std::pair<const std::string *, core::Pose3DTO>>;
 
+/// Only world-fixed objects already expressed in the map frame. All other
+/// bodies need the image's stamped transforms and wait for integration.
+void FixedSceneBodies(const roboplan_backend::OccupancyMask &mask, const std::string &map_frame,
+                      std::vector<occupancy_map::Body> &out);
+
 /// Poses every mask body in the map frame at `stamp_ns` into `out` (cleared
 /// first), in its own geometry: boxes, spheres, cylinders and meshes (the
 /// mesh borrows the mask's vertices and triangles, and carries their owner
-/// as its preparation identity). Robot, tool and attachment bodies clear
-/// their volume; scene objects are skipped unless `scene_objects`, and
-/// never clear. Each distinct frame is looked up once (`poses`, reused).
+/// as its preparation identity). Scene objects are skipped unless
+/// `scene_objects`. Included Scene bodies clear occupied cells touching their
+/// unpadded shape independently of robot volume clearing. Each distinct
+/// frame is looked up once (`poses`, reused).
 /// False, with `out` cleared, when a frame has no transform at the stamp:
 /// the caller drops the image rather than insert unmasked robot points.
 bool AssembleMaskBodies(const roboplan_backend::OccupancyMask &mask, bool scene_objects,

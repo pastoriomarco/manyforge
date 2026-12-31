@@ -110,16 +110,6 @@ for pkg in \
     check "${pkg} package.xml" "$(extract_rospkg_version "${REPO_ROOT}/${pkg}/package.xml")"
 done
 
-# ROS package — setup.py version="X.Y.Z" or version='X.Y.Z'
-extract_setup_py_version() {
-    local file="$1"
-    grep -oE "version=['\"][0-9]+\\.[0-9]+\\.[0-9]+['\"]" "${file}" \
-        | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' || true
-}
-for pkg in manyforge_ros_bringup; do
-    check "${pkg} setup.py" "$(extract_setup_py_version "${REPO_ROOT}/${pkg}/setup.py")"
-done
-
 # Python package metadata — __version__ = "X.Y.Z"
 check "manyforge_composer __init__.py" \
     "$(grep -oE '^__version__\s*=\s*"[0-9]+\.[0-9]+\.[0-9]+"' "${REPO_ROOT}/manyforge_composer/__init__.py" \

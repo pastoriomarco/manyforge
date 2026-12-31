@@ -56,7 +56,7 @@ const std::string kStart = "3f9a00000000002a";
                                        const char *api_version = "manyforge.program.v5") {
   return Obj({{"api_version", Text(api_version)},
               {"blackboard", Obj({{"keys", Arr(std::move(keys))}, {"namespaces", Arr({})}})},
-              {"catalog", Obj({{"api_version", Text("manyforge.node_catalog.v4")}, {"content_version", Text("5.2.0")}})},
+              {"catalog", Obj({{"api_version", Text("manyforge.node_catalog.v4")}, {"content_version", Text("5.3.0")}})},
               {"program_profile", Text("manyforge-cell-v1")},
               {"program_revision", Text(kRevision)},
               {"tree", tree}});
@@ -79,7 +79,7 @@ struct Document {
               {"graph_revision", Text(kGraph)},
               {"node_environment", Obj({{"catalog_digest", Text(kEnvironment)},
                                         {"catalog_id", Text("manyforge_builtin")},
-                                        {"content_version", Text("5.2.0")},
+                                        {"content_version", Text("5.3.0")},
                                         {"environment_digest", Text(kEnvironment)}})},
               {"node_policies", Arr(std::move(node_policies))},
               {"program_binding_id", Text(kBinding)},

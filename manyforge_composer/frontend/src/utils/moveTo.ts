@@ -5,7 +5,14 @@ import { rpyDegToXyzw } from './orientation';
 
 export type MoveToOrientationMode = 'keep-current' | 'face-down' | 'face-down-source' | 'use-entity';
 
+export type VerticalAlignment = {
+  axis: 'x' | 'y';
+  mode: 'slope_matched' | 'straight_down';
+  roll_deg?: number;
+};
+
 export interface CartesianMoveDraftOptions {
+  verticalAlignment?: VerticalAlignment;
   orientationMode: MoveToOrientationMode;
   offsetXyzM: [number, number, number];
   offsetRpyRad: [number, number, number];
@@ -129,7 +136,35 @@ export function canonicalProgramPose(value: unknown): PoseTuple | null {
   };
 }
 
-function referencePose(
+// Same base-frame convention as align_vertical_reference. Leave the source
+// snapshot untouched so a manual draft can be reverted or copied to a node.
+export function alignedReference(pose: PoseTuple, alignment: VerticalAlignment): PoseTuple | null {
+  if (!finitePose(pose) || !Number.isFinite(alignment.roll_deg ?? 0)
+    || !['x', 'y'].includes(alignment.axis)
+    || !['slope_matched', 'straight_down'].includes(alignment.mode)) return null;
+  const local = alignment.axis === 'x' ? new Vector3(1, 0, 0) : new Vector3(0, 1, 0);
+  const length = local.clone().applyQuaternion(new Quaternion(...pose.quaternion).normalize());
+  if (Math.hypot(length.x, length.y) < 1e-9) return null;
+  if (alignment.mode === 'straight_down') length.setZ(0).normalize();
+  const up = new Vector3(0, 0, 1);
+  const across = up.clone().cross(length).normalize();
+  const normal = length.clone().cross(across).normalize();
+  const basis = alignment.axis === 'x'
+    ? new Matrix4().makeBasis(length, across, normal)
+    : new Matrix4().makeBasis(across.negate(), length, normal);
+  const q = new Quaternion().setFromRotationMatrix(basis)
+    .multiply(new Quaternion().setFromAxisAngle(local, (alignment.roll_deg ?? 0) * (Math.PI / 180))).normalize();
+  return { position: pose.position, quaternion: [q.x, q.y, q.z, q.w] };
+}
+
+function referencePose(value: unknown, context: StoredPoseResolutionContext): PoseTuple | null {
+  const pose = rawReferencePose(value, context);
+  const alignment = recordAt(value)?.vertical_alignment;
+  if (pose === null || alignment === undefined) return pose;
+  return recordAt(alignment) ? alignedReference(pose, alignment as VerticalAlignment) : null;
+}
+
+function rawReferencePose(
   value: unknown,
   context: StoredPoseResolutionContext,
 ): PoseTuple | null {
@@ -229,6 +264,11 @@ export function computeCartesianMoveDraft(
   options: CartesianMoveDraftOptions,
 ): PoseTuple | null {
   if (!finitePose(entityPose)) return null;
+  if (options.verticalAlignment) {
+    const aligned = alignedReference(entityPose, options.verticalAlignment);
+    if (!aligned) return null;
+    entityPose = aligned;
+  }
   if (
     !options.offsetXyzM.every(Number.isFinite)
     || !options.offsetRpyRad.every(Number.isFinite)
@@ -264,6 +304,11 @@ export function cartesianMoveOffsetsFromTarget(
   target: PoseTuple,
 ): CartesianMoveDraftOptions | null {
   if (!finitePose(entityPose) || !finitePose(target)) return null;
+  if (options.verticalAlignment) {
+    const aligned = alignedReference(entityPose, options.verticalAlignment);
+    if (!aligned) return null;
+    entityPose = aligned;
+  }
   const reference = selectedOrientation(options.orientationMode, entityPose, currentTcpPose);
   if (reference === null) return null;
   const offset = new Vector3(...target.position).sub(new Vector3(...entityPose.position))

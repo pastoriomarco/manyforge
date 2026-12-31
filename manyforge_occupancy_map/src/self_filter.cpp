@@ -1,5 +1,8 @@
 #include "self_filter.hpp"
+#include "scene_mesh.hpp"
 
+#include <coal/collision.h>
+#include <coal/shape/geometric_shapes.h>
 #include <libqhull_r/qhull_ra.h>
 
 #include <algorithm>
@@ -186,7 +189,6 @@ bool SelfFilter::PrepareMasks(std::span<const Body> bodies, double padding_m,
       return false;
     }
     Mask mask;
-    mask.clear_volume = body.clear_volume;
     mask.center = Vector(body.pose.position_m);
     mask.cell_to_local = rotation.normalized().conjugate().toRotationMatrix();
     if (const auto *box = std::get_if<Box>(&body.shape)) {
@@ -220,6 +222,27 @@ bool SelfFilter::PrepareMasks(std::span<const Body> bodies, double padding_m,
       mask.center += mask.cell_to_local.transpose() * mask.hull->center;
       mask.half_size = mask.hull->half_size;
       mask.radius_squared = mask.hull->radius_squared;
+      if (!body.robot_body) {
+        // The hull identity already accounts for scale, padding and mesh
+        // lifetime. Only Scene meshes need the triangle index.
+        for (const auto *batch : {&masks_, &previous_}) {
+          for (const auto &other : *batch) {
+            if (other.scene && other.hull == mask.hull) {
+              mask.scene = other.scene;
+              break;
+            }
+          }
+          if (mask.scene) break;
+        }
+        if (!mask.scene) {
+          auto scene = std::make_shared<SceneMesh>();
+          if (!scene->Build(*mesh, mask.hull->center, scale, padding_m))
+            return false;
+          mask.scene = std::move(scene);
+        }
+        mask.half_size = mask.scene->HalfSize();
+        mask.radius_squared = mask.half_size.squaredNorm();
+      }
     }
     if (!mask.hull) {
       mask.half_size.array() = mask.half_size.array() * scale + padding_m;
@@ -253,10 +276,32 @@ bool SelfFilter::Contains(const Point &point) const noexcept {
                      [&](const Mask &mask) { return mask.Contains(cell); });
 }
 
-bool SelfFilter::ContainsRobot(std::size_t index,
+bool SelfFilter::ContainsBody(std::size_t index,
                                const Point &point) const noexcept {
-  return index < masks_.size() && masks_[index].clear_volume &&
-         masks_[index].Contains(Vector(point));
+  return index < masks_.size() && masks_[index].Contains(Vector(point));
+}
+
+bool SelfFilter::TouchesVoxel(std::size_t index, const Point &centre, double half) const {
+  const auto &mask = masks_.at(index);
+  const Eigen::Vector3d delta = Vector(centre) - mask.center;
+  if (mask.scene)
+    return mask.scene->TouchesVoxel(mask.cell_to_local * delta, mask.cell_to_local, half);
+  if (mask.kind == Kind::kSphere)
+    return (delta.cwiseAbs().array() - half).max(0.).matrix().squaredNorm() <= mask.radius_squared;
+  // Use the planner's primitive pair test, including rotated cylinders.
+  const double side = 2 * half;
+  const coal::Box voxel(side, side, side);
+  const coal::Transform3s pose(mask.cell_to_local.transpose(), coal::Vec3s::Zero());
+  const coal::Transform3s cell(coal::Matrix3s::Identity(), delta);
+  const auto touches = [&](const coal::CollisionGeometry &body) {
+    coal::CollisionResult result;
+    coal::collide(&body, pose, &voxel, cell, coal::CollisionRequest{}, result);
+    return result.isCollision();
+  };
+  const auto &h = mask.half_size;
+  if (mask.kind == Kind::kCylinder)
+    return touches(coal::Cylinder(h.x(), 2 * h.z()));
+  return mask.kind == Kind::kBox && touches(coal::Box(2 * h.x(), 2 * h.y(), 2 * h.z()));
 }
 
 bool SelfFilter::Mask::Contains(const Eigen::Vector3d &cell) const noexcept {
@@ -269,6 +314,7 @@ bool SelfFilter::Mask::Contains(const Eigen::Vector3d &cell) const noexcept {
   }
   const Eigen::Vector3d local = cell_to_local * delta;
   if (kind == Kind::kHull) {
+    if (scene) return scene->Contains(local);
     return std::all_of(
         hull->planes.begin(), hull->planes.end(),
         [&](const auto &plane) { return plane.signedDistance(local) <= 0; });

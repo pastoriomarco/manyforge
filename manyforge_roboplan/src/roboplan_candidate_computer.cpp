@@ -29,6 +29,7 @@
 #include <Eigen/Geometry>
 #include <roboplan/core/path_utils.hpp>
 #include <roboplan/core/types.hpp>
+#include <roboplan/core/scene_utils.hpp>
 #include <roboplan_cartesian_planning/cartesian_path_planner.hpp>
 #include <roboplan_rrt/rrt.hpp>
 #include <roboplan_simple_ik/simple_ik.hpp>
@@ -76,12 +77,30 @@ template <typename Value>
 }
 
 
+// Keep only the commanded group. The solver's full q also contains other
+// components and may use a cosine/sine pair for a continuous joint.
+void keep_rejected_target(link::ErrorDetailsPlanningFailureT &details,
+                          const roboplan::Scene &scene, const RoboPlanCandidateBindingDTO &binding,
+                          const Eigen::VectorXd &full) {
+  const auto group = scene.getJointGroupInfo(binding.compiled_group_name);
+  if (!group || group->joint_names != binding.compiled_joint_names) return;
+  const auto positions = roboplan::collapseContinuousJointPositions(
+      scene, binding.compiled_group_name, full(group->q_indices));
+  if (!positions || !positions->allFinite() ||
+      static_cast<std::size_t>(positions->size()) != group->joint_names.size()) return;
+  details.component_id = binding.controllable_component_id.value();
+  details.rejected_joint_names = binding.compiled_joint_names;
+  details.rejected_positions_rad.assign(positions->data(), positions->data() + positions->size());
+}
+
 /// The colliding pair of an already-failed state check (planning_failure).
 [[nodiscard]] link::ErrorDetailsPlanningFailureT
 collision_failure_details(const roboplan::Scene &scene,
                           const Eigen::VectorXd &positions,
                           std::string failure_stage) {
-  const bool start_state = failure_stage == "start_state";
+  // IK used a private SceneContext. Only distances recomputed here
+  // belong to this pose, never the Scene's previous collision results.
+  const bool use_collision_results = failure_stage == "goal_state";
   link::ErrorDetailsPlanningFailureT details;
   details.failure_stage = std::move(failure_stage);
   // RoboPlan's production broadphase query stops at the first collision but
@@ -91,13 +110,30 @@ collision_failure_details(const roboplan::Scene &scene,
   scene.computeCollisionDistances(positions);
   const auto &model = scene.getCollisionModel();
   const auto &data = scene.getCollisionData();
+  // The projection keys robot geometry by its owning frame, including
+  // links with several shapes. Appended scene and map geometry has its own
+  // key even when attached to a robot frame.
+  const auto native_body = [&](std::size_t index) -> const std::string & {
+    const auto &geometry = model.geometryObjects[index];
+    if (index < scene.getRobotCollisionGeometryIds().size() &&
+        geometry.parentFrame < scene.getModel().frames.size()) {
+      return scene.getModel().frames[geometry.parentFrame].name;
+    }
+    return geometry.name;
+  };
+  const auto keep_depth = [&](std::size_t index) {
+    if (index >= data.distanceRequests.size() || index >= data.distanceResults.size() ||
+        !data.distanceRequests[index].enable_signed_distance) return;
+    const double distance = data.distanceResults[index].min_distance;
+    if (std::isfinite(distance) && distance <= 0.0) details.penetration_depth_m = -distance;
+  };
   const auto pair_count =
       std::min(model.collisionPairs.size(), data.collisionResults.size());
   // Pairs the request's contact rules deactivated keep stale results. A result
   // also counts as a collision inside the pair's clearance: a pair still apart
   // is left to the distance pass below, which looks for a contact first and
   // names a clearance as one.
-  for (std::size_t index = 0U; !start_state && index < pair_count; ++index) {
+  for (std::size_t index = 0U; use_collision_results && index < pair_count; ++index) {
     if (!data.activeCollisionPairs[index] ||
         !data.collisionResults[index].isCollision() ||
         (index < data.distanceResults.size() &&
@@ -107,8 +143,9 @@ collision_failure_details(const roboplan::Scene &scene,
     const auto &pair = model.collisionPairs[index];
     if (pair.first < model.geometryObjects.size() &&
         pair.second < model.geometryObjects.size()) {
-      details.collision_body_a = model.geometryObjects[pair.first].name;
-      details.collision_body_b = model.geometryObjects[pair.second].name;
+      details.collision_body_a = native_body(pair.first);
+      details.collision_body_b = native_body(pair.second);
+      keep_depth(index);
     }
     return details;
   }
@@ -131,9 +168,10 @@ collision_failure_details(const roboplan::Scene &scene,
       const auto &pair = model.collisionPairs[index];
       if (pair.first < model.geometryObjects.size() &&
           pair.second < model.geometryObjects.size()) {
-        details.collision_body_a = model.geometryObjects[pair.first].name;
-        details.collision_body_b = model.geometryObjects[pair.second].name;
+        details.collision_body_a = native_body(pair.first);
+        details.collision_body_b = native_body(pair.second);
         details.collision_signed_distance_m = std::to_string(distance);
+        if (!clearance) keep_depth(index);
       }
       if (clearance) {
         details.classification = "clearance";
@@ -1489,6 +1527,12 @@ plan_cartesian_candidate(const std::shared_ptr<roboplan::Scene> &scene,
       *timed.speed_mode == core::CartesianSpeedModeDTO::kTimeOptimal;
 
   roboplan::CartesianPlannerOptions options;
+  if (control.cancellation_requested || control.deadline_expired) {
+    options.stop_requested = [&control] {
+      return (control.cancellation_requested && control.cancellation_requested()) ||
+             (control.deadline_expired && control.deadline_expired());
+    };
+  }
   options.group_name = binding.compiled_group_name;
   options.dt = config.trajectory_sample_period_s;
   options.speed_mode = time_optimal ? roboplan::CartesianSpeedMode::TimeOptimal
@@ -1560,6 +1604,7 @@ plan_cartesian_candidate(const std::shared_ptr<roboplan::Scene> &scene,
       roboplan::PathParameterizerTOPPRA parameterizer(
           scene, binding.compiled_group_name);
       roboplan::TOPPRAOptions timing;
+      timing.stop_requested = options.stop_requested;
       timing.dt = config.trajectory_sample_period_s;
       timing.mode = roboplan::SplineFittingMode::Hermite;
       timing.velocity_scale = options.velocity_scale;
@@ -1806,6 +1851,20 @@ constexpr double kPoseGoalRefineAngularRad = 1e-4;
       if (auto error = control_error(control, "ik"); error.has_value()) {
         return core::Result<std::vector<double>>::Err(std::move(*error));
       }
+    }
+    // Preserve the actual failed solve. Never restart IK to diagnose it.
+    if (const auto &rejected = solver.firstCollisionRejectedPositions();
+        rejected && !(control.deadline_expired && control.deadline_expired())) {
+      auto details = collision_failure_details(*scene, *rejected, "ik");
+      keep_rejected_target(details, *scene, binding, *rejected);
+      if (control.cancellation_requested && control.cancellation_requested()) {
+        if (auto error = control_error(control, "ik"); error.has_value())
+          return core::Result<std::vector<double>>::Err(std::move(*error));
+      }
+      if (!details.collision_body_a.empty() && details.classification.empty())
+        details.classification = "contact";
+      return fail<std::vector<double>>(core::MakeError(
+          "ik_failed", core::ErrorReason::native_ik_collision, std::move(details)));
     }
     return fail<std::vector<double>>(core::MakeError("ik_failed", core::ErrorReason::native_ik_no_solution));
   }
@@ -4282,6 +4341,7 @@ core::Result<core::TrajectoryDTO> RoboPlanCandidateComputer::compute_candidate(
         binding_.compiled_group_name, native_goal.positions);
     if (planning_scene->hasCollisions(full_goal)) {
       auto details = collision_failure_details(*planning_scene, full_goal, "goal_state");
+      keep_rejected_target(details, *planning_scene, binding_, full_goal);
       details.goal_source = resolved_from_pose ? "pose" : "joint";
       return fail<core::TrajectoryDTO>(core::MakeError(
           "planning_failed", core::ErrorReason::native_goal_state_collision,

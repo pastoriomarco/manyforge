@@ -3,6 +3,7 @@
 #include "host_io_signal_runtime.hpp"
 
 #include <algorithm>
+#include <manyforge_core/execution_event_change_signal.hpp>
 #include <manyforge_deployment/io_signal_catalog.hpp>
 #include <manyforge_deployment/program_io_condition_compiler.hpp>
 #include <manyforge_deployment/retained_io_policy_compiler.hpp>
@@ -151,8 +152,11 @@ core::Result<void> CommitAppliedGlobalIoRuleCatalog(
       // to its `active_at_start`.
       if (result.ok() && !restore)
         result = kernel.reset_rule_activation();
-      if (result.ok())
+      if (result.ok()) {
         AdoptCarriedObjectLostSignals(selected->runtime);
+        access.applied_grip_signals.store(selected->runtime);
+        core::NotifyComponentChange();
+      }
       if (result.ok() && selected->runtime)
         selected->runtime->RequestRuleEvidenceProcessing();
       return result;

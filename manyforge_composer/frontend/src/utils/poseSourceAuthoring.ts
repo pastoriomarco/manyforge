@@ -13,7 +13,6 @@ export const POSE_APPLY_POLICIES = [
   ['observe_only', 'Observe only'],
   ['continuous_unattached', 'Continuous while unattached'],
   ['continuous', 'Continuous, including attached'],
-  ['continuous_relative_to_attached', 'Continuous, relative to gripper when attached'],
   ['before_planning', 'Before planning'],
   ['between_nodes', 'Between motion nodes'],
 ] as const;

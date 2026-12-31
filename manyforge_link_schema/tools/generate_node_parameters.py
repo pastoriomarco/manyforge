@@ -98,6 +98,7 @@ sys.path.insert(0, str(REPO / "manyforge_behavior"))
 import node_parameters_native  # noqa: E402
 from generate_link_schema import ABSENT_OR_NULL_MEMBERS  # noqa: E402
 from fbs_model import Enum, Schema, SchemaError, Table, load  # noqa: E402
+from retired_fields import reserve_fields  # noqa: E402
 from manyforge_behavior import interrupt_condition  # noqa: E402
 from manyforge_behavior.catalog import NodeCatalog  # noqa: E402
 from manyforge_behavior.catalog_schema import CatalogSchema  # noqa: E402
@@ -112,6 +113,7 @@ INCLUDES = ["shared.fbs"]
 # Catalog path -> existing type (asserted identical). Paths:
 # `schema_types.<type>[.<property>...]`, `#<arm>` for a discriminated arm.
 REUSE = {
+    "schema_types.vertical_alignment": "VerticalAlignment",
     "schema_types.target_reference": "TargetReference",
     "schema_types.frame_reference": "FrameReference",
     "schema_types.signal_reference": "SignalReference",
@@ -140,10 +142,10 @@ REUSE = {
     "schema_types.shape#sphere": "SphereShape",
     "schema_types.shape#cylinder": "CylinderShape",
     "schema_types.shape#mesh": "ProgramMeshShape",
-    "schema_types.motion_reference#cell_frame": "CellFrameReference",
-    "schema_types.motion_reference#component_frame": "ComponentFrameReference",
+    "schema_types.motion_reference#cell_frame": "MotionCellFrameReference",
+    "schema_types.motion_reference#component_frame": "MotionComponentFrameReference",
     "schema_types.motion_reference#component_body": "ComponentBodyReference",
-    "schema_types.motion_reference#scene_resource": "SceneResourceReference",
+    "schema_types.motion_reference#scene_resource": "MotionSceneResourceReference",
     "schema_types.motion_reference#runtime_object": "RuntimeObjectReference",
     "schema_types.collision_rule_selection#component": "CollisionRuleComponentSelection",
     "schema_types.collision_rule_selection#collision_body": "CollisionRuleCollisionBodySelection",
@@ -157,6 +159,8 @@ REUSE = {
 # Enum value set -> enum name: an existing enum (asserted identical) or the
 # name of a generated enum that several properties share.
 ENUMS = {
+    ("x", "y"): "ReferenceAxis",
+    ("slope_matched", "straight_down"): "AlignmentMode",
     ("absolute", "relative"): "MotionTargetMode",
     ("default", "disable"): "MotionCacheMode",
     ("constant_speed", "time_optimal"): "CartesianSpeedMode",
@@ -194,6 +198,7 @@ RENAMES = {
     "schema_types.collision_rule_contact": "CollisionRuleContactParameter",
     "schema_types.collision_rule_release": "CollisionRuleReleaseParameter",
     "schema_types.joint_dynamics_limit": "JointDynamicsLimitParameter",
+    "schema_types.vertical_plane": "VerticalPlaneParameter",
     "schema_types.pick_synthesis": "PickSynthesisParameter",
 }
 # Lists and maps the catalog does not bound (no `length` / `max_items`): the
@@ -853,7 +858,8 @@ def render_fbs(gen: Generator, kinds: list[tuple[str, str]]) -> str:
             lines.append(f"table {decl.name}{_attrs_text(decl.attrs)} {{}}")
         else:
             lines.append(f"table {decl.name}{_attrs_text(decl.attrs)} {{")
-            for f in decl.fields:
+            for index, f in enumerate(decl.fields):
+                reserve_fields(lines, decl.name, index)
                 lines += ["  " + d for d in f.doc]
                 ftype = f"[{f.type}]" if f.vector else f.type
                 default = f" = {f.default}" if f.default is not None else ""

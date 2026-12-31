@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.14)
-project(manyforge_headless VERSION 0.5.0 LANGUAGES CXX)
+project(manyforge_headless VERSION 0.5.1 LANGUAGES CXX)
 
 cmake_policy(SET CMP0077 NEW)
 
@@ -275,14 +275,21 @@ target_link_libraries(manyforge_gateway PUBLIC
   Threads::Threads
   # The event follower's JSON view of the typed MFEV frames (schema_json).
   PRIVATE manyforge::link_schema_canonical
-  # GatewayError carries the one typed error (core::ErrorDTO, OD-516 (3.2));
-  # its object-API type stays out of the public header (forward declared).
+  # GatewayError carries the one typed error (core::ErrorDTO, OD-516 (3.2)),
+  # forward declared in the public header.
   manyforge_core)
-# The object-API readers' folder before the plain readers engine_link brings
-# (the same order as manyforge_headless_py).
-target_include_directories(manyforge_gateway BEFORE PRIVATE
-  $<TARGET_PROPERTY:manyforge_link_schema_object_api,INTERFACE_INCLUDE_DIRECTORIES>)
 set_target_properties(manyforge_gateway PROPERTIES POSITION_INDEPENDENT_CODE ON)
+# The Manager's P2 state and its P1/P2/M1/M2 frames: the one
+# product file built with the object API; its header has the plain readers.
+add_library(manyforge_manager_program_state STATIC
+  src/manager_program_state_internal.cpp)
+target_include_directories(manyforge_manager_program_state PUBLIC
+  $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>)
+target_link_libraries(manyforge_manager_program_state
+  PRIVATE manyforge::link_schema_object_api
+  PUBLIC manyforge_core manyforge::link_schema)
+set_target_properties(manyforge_manager_program_state PROPERTIES
+  POSITION_INDEPENDENT_CODE ON)
 if(MANYFORGE_HEADLESS_BUILD_PYTHON)
   target_sources(manyforge_headless_py PRIVATE
     python/gateway_bindings.cpp
@@ -291,14 +298,9 @@ if(MANYFORGE_HEADLESS_BUILD_PYTHON)
     # the generated codecs and the canonical writer, M2's deltas applied by
     # the Manager's own P2 state; the Manager's M1/M2 stand-ins for tests.
     python/program_link_bindings.cpp
-    python/program_link_standin_bindings.cpp
-    src/manager_program_state_internal.cpp)
-  # The P2 state with the object API: its readers' folder before the plain
-  # readers the module's earlier links bring.
-  target_include_directories(manyforge_headless_py BEFORE PRIVATE
-    $<TARGET_PROPERTY:manyforge_link_schema_object_api,INTERFACE_INCLUDE_DIRECTORIES>)
+    python/program_link_standin_bindings.cpp)
   target_link_libraries(manyforge_headless_py PRIVATE
-    manyforge::link_schema_object_api
+    manyforge_manager_program_state
     manyforge_gateway
     manyforge_core
     manyforge::link_schema_canonical)
@@ -330,17 +332,14 @@ set_target_properties(manyforge_scene_transaction_link_decode PROPERTIES
 add_executable(manyforge_manager_daemon src/manager_daemon.cpp
   src/application_process_supervisor.cpp
   # OD-541: the Manager's urgent-control link (its Halt and carrier Stops).
-  src/manager_urgent_link.cpp
-  # The Manager's P2 state and its P1/P2/M1/M2 frames (OD-470 (bd) 96).
-  src/manager_program_state_internal.cpp)
+  src/manager_urgent_link.cpp)
 target_link_libraries(manyforge_manager_daemon PRIVATE
   manyforge::manager_change_records
-  # The link schemas (P3, the host's execution command, control and event
-  # sockets) with the FlatBuffers object API of p2/p1_reply for the Manager's
-  # P2 state and its owned LinkError (OD-470 (bd) 96; manyforge_link_schema/
-  # CMakeLists.txt: linked INSTEAD of manyforge::link_schema). First: its
-  # readers' folder comes before the plain readers every other link brings.
-  manyforge::link_schema_object_api
+  # The link schemas: P3, the host's execution command, control and event
+  # sockets.
+  manyforge::link_schema
+  # The Manager's P2 state and its P1/P2/M1/M2 frames.
+  manyforge_manager_program_state
   manyforge_mesh_file_topology
   manyforge::private_stream
   # manager-engine.sock, the engine's link L2; its typed requests and the
@@ -417,7 +416,7 @@ if(BUILD_TESTING)
     src/manager_urgent_link.cpp)
   target_include_directories(test_manager_urgent_link PRIVATE src)
   target_link_libraries(test_manager_urgent_link PRIVATE
-    manyforge::link_schema_object_api
+    manyforge::link_schema
     manyforge_core
     GTest::gtest_main)
   gtest_discover_tests(test_manager_urgent_link
@@ -427,7 +426,7 @@ if(BUILD_TESTING)
   add_executable(test_manager_command_clients
     test/test_manager_command_clients.cpp)
   target_link_libraries(test_manager_command_clients PRIVATE
-    manyforge::link_schema_object_api
+    manyforge::link_schema
     manyforge::private_stream
     manyforge_gateway
     manyforge_core
@@ -463,9 +462,8 @@ if(BUILD_TESTING)
   foreach(_gateway_test test_gateway_core test_gateway_events test_program_link
       test_program_engine_sockets test_engine_link_codec test_engine_link)
     add_executable(${_gateway_test} test/${_gateway_test}.cpp)
-    # First: core's headers need the object-API readers ahead of the plain ones.
     target_link_libraries(${_gateway_test} PRIVATE
-      manyforge::link_schema_object_api
+      manyforge::link_schema
       manyforge_gateway
       GTest::gtest_main)
     gtest_discover_tests(${_gateway_test}
@@ -492,14 +490,14 @@ if(BUILD_TESTING)
     "${CMAKE_CURRENT_SOURCE_DIR}/../manyforge_roboplan/src"
     "${CMAKE_CURRENT_SOURCE_DIR}/../manyforge_roboplan/include")
   target_link_libraries(test_gateway_events_host PRIVATE
-    manyforge::link_schema_object_api manyforge_gateway manyforge_core GTest::gtest_main)
+    manyforge::link_schema manyforge_gateway manyforge_core GTest::gtest_main)
   gtest_discover_tests(test_gateway_events_host
     PROPERTIES TIMEOUT ${MANYFORGE_HEADLESS_GTEST_TIMEOUT_SECONDS})
   # OD-418 (3): the Manager's silent-engine gate; its refusal is a typed
-  # LinkError (the object API, manager_link_error_internal.hpp).
+  # LinkError (manager_link_error_internal.hpp).
   add_executable(test_engine_silence test/test_engine_silence.cpp)
   target_link_libraries(test_engine_silence PRIVATE
-    manyforge::link_schema_object_api manyforge_core GTest::gtest_main)
+    manyforge::link_schema manyforge_core GTest::gtest_main)
   gtest_discover_tests(test_engine_silence
     PROPERTIES TIMEOUT ${MANYFORGE_HEADLESS_GTEST_TIMEOUT_SECONDS})
   # Audit R2 review findings 1 and 3: the command lane's two schedules.
@@ -522,7 +520,7 @@ if(BUILD_TESTING)
   add_executable(test_manager_link_refusal test/test_manager_link_refusal.cpp)
   target_include_directories(test_manager_link_refusal PRIVATE src)
   target_link_libraries(test_manager_link_refusal PRIVATE
-    manyforge::link_schema_object_api manyforge::engine_link manyforge::event_historian GTest::gtest_main)
+    manyforge::link_schema manyforge::engine_link manyforge::event_historian GTest::gtest_main)
   gtest_discover_tests(test_manager_link_refusal
     PROPERTIES TIMEOUT ${MANYFORGE_HEADLESS_GTEST_TIMEOUT_SECONDS})
 
@@ -584,14 +582,12 @@ if(BUILD_TESTING)
   # Manager's Program status answering `cycle_status`, as the Manager makes
   # `program_cycle` (backend_snapshot_fixtures.py).
   set(_engine_test_dir "${CMAKE_CURRENT_SOURCE_DIR}/../manyforge_program_engine/test")
-  add_executable(generate_program_cycle_fixtures test/generate_program_cycle_fixtures.cpp
-    src/manager_program_state_internal.cpp)
+  add_executable(generate_program_cycle_fixtures test/generate_program_cycle_fixtures.cpp)
   target_include_directories(generate_program_cycle_fixtures PRIVATE src "${_engine_test_dir}")
   target_compile_definitions(generate_program_cycle_fixtures PRIVATE
     REAL_PRODUCER_FIXTURES_DIR="${_engine_test_dir}/fixtures/real_producers")
   target_link_libraries(generate_program_cycle_fixtures PRIVATE
-    # The P2 state with the object API (linked before the plain readers).
-    manyforge::link_schema_object_api
+    manyforge_manager_program_state
     manyforge_gateway
     manyforge_core
     manyforge_run_path_projection
@@ -606,10 +602,11 @@ if(BUILD_TESTING)
   # The Manager's run relay to the engine (S1.10, M1 and M2), over sockets.
   add_executable(test_manager_run_relay test/test_manager_run_relay.cpp)
   target_include_directories(test_manager_run_relay PRIVATE src)
-  target_sources(test_manager_run_relay PRIVATE src/manager_program_state_internal.cpp)
   target_link_libraries(test_manager_run_relay PRIVATE
-    # The P2 state with the object API (linked before the plain readers).
+    # The test builds P2 messages with the object API (linked before the
+    # plain readers).
     manyforge::link_schema_object_api
+    manyforge_manager_program_state
     manyforge_gateway
     # LogLine, ValidateProgramCycleStatus.
     manyforge_core
@@ -1392,7 +1389,7 @@ if(MANYFORGE_HEADLESS_BUILD_PYTHON AND BUILD_TESTING)
   target_compile_definitions(test_model_receiver_answers PRIVATE
     MANYFORGE_HEADLESS_PY_DIR="$<TARGET_FILE_DIR:manyforge_headless_py>")
   target_link_libraries(test_model_receiver_answers PRIVATE
-    manyforge::link_schema_object_api manyforge_gateway manyforge_event_historian pybind11::embed GTest::gtest)
+    manyforge::link_schema manyforge_gateway manyforge_event_historian pybind11::embed GTest::gtest)
   add_dependencies(test_model_receiver_answers manyforge_headless_py)
   gtest_discover_tests(test_model_receiver_answers
     PROPERTIES TIMEOUT ${MANYFORGE_HEADLESS_GTEST_TIMEOUT_SECONDS})

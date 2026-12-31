@@ -1,0 +1,685 @@
+{
+  "api_version": "manyforge.deployment_intent.v4",
+  "assistant_profile_id": null,
+  "attachments": [
+    {
+      "child": {
+        "component_id": "wrist_bracket",
+        "interface": "mount"
+      },
+      "parent": {
+        "component_id": "lite6_robot",
+        "interface": "flange"
+      }
+    },
+    {
+      "child": {
+        "component_id": "bin_camera",
+        "interface": "mount"
+      },
+      "parent": {
+        "component_id": "wrist_bracket",
+        "interface": "camera_seat"
+      }
+    },
+    {
+      "child": {
+        "component_id": "pincopen",
+        "interface": "mount"
+      },
+      "collision_exclusions": [
+        {
+          "child_link": "po_mount",
+          "parent_link": "d435_bracket_mount"
+        }
+      ],
+      "parent": {
+        "component_id": "wrist_bracket",
+        "interface": "flange"
+      }
+    }
+  ],
+  "collision_rules": [
+    {
+      "clearance_m": 0.001,
+      "rule_id": "everything"
+    }
+  ],
+  "components": [
+    {
+      "component_id": "bin_camera",
+      "component_profile_id": "intel.realsense_d435",
+      "configuration": {
+        "runtime_configuration": {
+          "camera": {
+            "topics": {
+              "color_camera_info": "/camera_info",
+              "color_image": "/image_rect",
+              "depth_camera_info": "/camera_info",
+              "depth_image": "/depth"
+            }
+          }
+        },
+        "runtime_kind": "ros2_control"
+      },
+      "frame_prefix": "",
+      "lane": "isaac",
+      "model_source": {
+        "package_roots": {
+          "realsense_d435": {
+            "project_path": "../../manyforge_example_models/models/realsense_d435"
+          }
+        },
+        "srdf": {
+          "project_path": "../../manyforge_example_models/models/realsense_d435/realsense_d435.srdf"
+        },
+        "urdf": {
+          "project_path": "../../manyforge_example_models/models/realsense_d435/realsense_d435.urdf"
+        }
+      },
+      "target_settings": {}
+    },
+    {
+      "component_id": "bin_perception",
+      "component_profile_id": "manyforge.perception",
+      "configuration": {
+        "runtime_configuration": {
+          "camera": {
+            "component_id": "bin_camera"
+          },
+          "failed_mark_match_tolerance_m": 0.01,
+          "isaac_ros": {
+            "detector": {
+              "fit": "tiles",
+              "input_height": 720,
+              "input_width": 720,
+              "kind": "instance_masks",
+              "model_uri": "/var/lib/manyforge/models/rfdetr-seg-medium.onnx",
+              "score_threshold": 0.5
+            },
+            "foundationpose": {
+              "refine_model_uri": "/var/lib/manyforge/models/refine_model.onnx",
+              "score_model_uri": "/var/lib/manyforge/models/score_model.onnx"
+            }
+          },
+          "max_instances": 16,
+          "order_policy": "highest_first",
+          "workpiece_model": {
+            "class_names": [
+              "yellow_capped",
+              "yellow_uncapped",
+              "orange_capped",
+              "orange_uncapped",
+              "red_capped",
+              "red_uncapped",
+              "pink_capped",
+              "pink_uncapped",
+              "light_blue_capped",
+              "light_blue_uncapped",
+              "blue_capped",
+              "blue_uncapped",
+              "violet_capped",
+              "violet_uncapped",
+              "light_green_capped",
+              "light_green_uncapped",
+              "dark_green_capped",
+              "dark_green_uncapped",
+              "brown_capped",
+              "brown_uncapped",
+              "grey_capped",
+              "grey_uncapped",
+              "black_capped",
+              "black_uncapped",
+              "cap"
+            ],
+            "meshes": [
+              {
+                "class_names": [
+                  "black_capped",
+                  "blue_capped",
+                  "brown_capped",
+                  "dark_green_capped",
+                  "grey_capped",
+                  "light_blue_capped",
+                  "light_green_capped",
+                  "orange_capped",
+                  "pink_capped",
+                  "red_capped",
+                  "violet_capped",
+                  "yellow_capped"
+                ],
+                "flip_check": {
+                  "accept_score": 0.3
+                },
+                "grasp_set": [
+                  {
+                    "approach_direction": [
+                      0.0,
+                      0.0,
+                      1.0
+                    ],
+                    "tcp_pose_in_part": {
+                      "orientation_xyzw": [
+                        1.0,
+                        0.0,
+                        0.0,
+                        0.0
+                      ],
+                      "position_m": [
+                        0.012,
+                        0.0,
+                        0.00853
+                      ]
+                    },
+                    "tool_kind": "fingers",
+                    "width_m": 0.015
+                  },
+                  {
+                    "approach_direction": [
+                      0.0,
+                      0.0,
+                      1.0
+                    ],
+                    "tcp_pose_in_part": {
+                      "orientation_xyzw": [
+                        0.0,
+                        1.0,
+                        0.0,
+                        0.0
+                      ],
+                      "position_m": [
+                        0.012,
+                        0.0,
+                        0.00853
+                      ]
+                    },
+                    "tool_kind": "fingers",
+                    "width_m": 0.015
+                  },
+                  {
+                    "approach_direction": [
+                      0.0,
+                      0.0,
+                      1.0
+                    ],
+                    "tcp_pose_in_part": {
+                      "orientation_xyzw": [
+                        1.0,
+                        0.0,
+                        0.0,
+                        0.0
+                      ],
+                      "position_m": [
+                        -0.0167,
+                        0.0,
+                        0.00853
+                      ]
+                    },
+                    "tool_kind": "fingers",
+                    "width_m": 0.015
+                  },
+                  {
+                    "approach_direction": [
+                      0.0,
+                      0.0,
+                      1.0
+                    ],
+                    "tcp_pose_in_part": {
+                      "orientation_xyzw": [
+                        0.0,
+                        1.0,
+                        0.0,
+                        0.0
+                      ],
+                      "position_m": [
+                        -0.0167,
+                        0.0,
+                        0.00853
+                      ]
+                    },
+                    "tool_kind": "fingers",
+                    "width_m": 0.015
+                  }
+                ],
+                "mesh_id": "marker_capped",
+                "mesh_resource_uri": "../../manyforge_example_models/models/markers/marker_capped.obj",
+                "symmetry": {
+                  "continuous_axes": [
+                    "x"
+                  ],
+                  "discrete_rotations_xyzw": [
+                    [
+                      0.0,
+                      0.0,
+                      0.0,
+                      1.0
+                    ]
+                  ]
+                }
+              },
+              {
+                "class_names": [
+                  "black_uncapped",
+                  "blue_uncapped",
+                  "brown_uncapped",
+                  "dark_green_uncapped",
+                  "grey_uncapped",
+                  "light_blue_uncapped",
+                  "light_green_uncapped",
+                  "orange_uncapped",
+                  "pink_uncapped",
+                  "red_uncapped",
+                  "violet_uncapped",
+                  "yellow_uncapped"
+                ],
+                "flip_check": {
+                  "accept_score": 0.3
+                },
+                "mesh_id": "marker_uncapped",
+                "mesh_resource_uri": "../../manyforge_example_models/models/markers/marker_uncapped.obj",
+                "symmetry": {
+                  "continuous_axes": [],
+                  "discrete_rotations_xyzw": [
+                    [
+                      0,
+                      0,
+                      0,
+                      1
+                    ]
+                  ]
+                }
+              },
+              {
+                "class_names": [
+                  "cap"
+                ],
+                "flip_check": {
+                  "accept_score": 0.3
+                },
+                "mesh_id": "cap",
+                "mesh_resource_uri": "../../manyforge_example_models/models/markers/cap.obj",
+                "symmetry": {
+                  "continuous_axes": [],
+                  "discrete_rotations_xyzw": [
+                    [
+                      0,
+                      0,
+                      0,
+                      1
+                    ]
+                  ]
+                }
+              }
+            ],
+            "model_id": "markers_v1",
+            "model_revision": "1.0.0"
+          }
+        },
+        "runtime_kind": "perception"
+      },
+      "lane": "isaac",
+      "target_settings": {}
+    },
+    {
+      "component_id": "cell_occupancy",
+      "component_profile_id": "manyforge.occupancy_map",
+      "configuration": {
+        "runtime_configuration": {
+          "cameras": [
+            {
+              "component_id": "bin_camera",
+              "decimation": 3,
+              "padding_m": 0.02,
+              "require_accepted_handeye": false
+            }
+          ],
+          "mask_scene_objects": true,
+          "max_m": [
+            0.49,
+            0.23,
+            0.32
+          ],
+          "max_nodes": 500000,
+          "min_m": [
+            0.125,
+            -0.23,
+            -0.01
+          ],
+          "occupancy_threshold": 0.8,
+          "resolution_m": 0.006
+        },
+        "runtime_kind": "sensor"
+      },
+      "target_settings": {}
+    },
+    {
+      "component_id": "isaac_sim",
+      "component_profile_id": "nvidia.isaac_sim",
+      "configuration": {
+        "runtime_configuration": {},
+        "runtime_kind": "simulator"
+      },
+      "lane": "isaac",
+      "target_settings": {}
+    },
+    {
+      "component_id": "lite6",
+      "component_profile_id": "ufactory.lite6_controller",
+      "configuration": {},
+      "lane": "isaac"
+    },
+    {
+      "component_id": "lite6_observer",
+      "component_profile_id": "pose_source_v0",
+      "configuration": {
+        "runtime_configuration": {
+          "robot_overlay": {
+            "joint_state": {
+              "required_joint_names": [
+                "joint1",
+                "joint2",
+                "joint3",
+                "joint4",
+                "joint5",
+                "joint6"
+              ],
+              "topic": "/isaac_joint_states"
+            },
+            "robot_component_id": "lite6_robot"
+          },
+          "stream_budget_ns": 1000000000
+        },
+        "runtime_kind": "pose_source"
+      },
+      "target_settings": {}
+    },
+    {
+      "component_id": "lite6_robot",
+      "component_profile_id": "ufactory.lite6",
+      "configuration": {
+        "default_fault_stop_profile": {
+          "deceleration_time_s": 1.0,
+          "per_joint_max_deceleration_rad_s2": {
+            "joint1": 8.0,
+            "joint2": 8.0,
+            "joint3": 8.0,
+            "joint4": 8.0,
+            "joint5": 8.0,
+            "joint6": 8.0
+          },
+          "profile_id": "fault_spring_back_fast",
+          "require_backend_confirmation": true,
+          "stop_mode": "spring_back_fast"
+        },
+        "runtime_configuration": {
+          "collision_monitor_period_ms": 50.0,
+          "component_streams": [
+            {
+              "budget_ns": 250000000,
+              "controllable_component_id": "lite6_robot",
+              "stream_id": "measured_joints"
+            }
+          ],
+          "execution_tick_hz": 100,
+          "planner_rng_seed": 12345
+        },
+        "runtime_kind": "ros2_control"
+      },
+      "frame_prefix": "",
+      "lanes": {
+        "isaac": {
+          "initial_joint_positions_rad": [
+            0.0,
+            -0.785,
+            0.785,
+            0.0,
+            1.57,
+            0.0
+          ]
+        },
+        "mock": {
+          "initial_joint_positions_rad": [
+            0.0,
+            0.0,
+            1.57,
+            0.0,
+            0.0,
+            0.0
+          ]
+        }
+      },
+      "model_source": {
+        "package_roots": {
+          "manyforge_example_models": {
+            "project_path": "../../manyforge_example_models"
+          }
+        },
+        "srdf": {
+          "project_path": "../../manyforge_example_models/models/lite6/lite6.srdf"
+        },
+        "urdf": {
+          "project_path": "../../manyforge_example_models/models/lite6/lite6.urdf"
+        }
+      },
+      "owner": "lite6",
+      "role": "arm",
+      "root_pose_in_cell": {
+        "orientation_xyzw": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "position_m": [
+          0.0,
+          0.0,
+          0.0
+        ]
+      },
+      "target_settings": {
+        "arm": {
+          "controlled_stop": {
+            "allow_natural_completion_on_short_path": true,
+            "deceleration_time_s": 1.0,
+            "jerk_limits_enabled": true,
+            "per_joint_limits": [
+              {
+                "max_deceleration_rad_s2": 10.0,
+                "settle_velocity_threshold_rad_s": 0.01,
+                "source_joint_name": "joint1"
+              },
+              {
+                "max_deceleration_rad_s2": 10.0,
+                "settle_velocity_threshold_rad_s": 0.01,
+                "source_joint_name": "joint2"
+              },
+              {
+                "max_deceleration_rad_s2": 10.0,
+                "settle_velocity_threshold_rad_s": 0.01,
+                "source_joint_name": "joint3"
+              },
+              {
+                "max_deceleration_rad_s2": 10.0,
+                "settle_velocity_threshold_rad_s": 0.01,
+                "source_joint_name": "joint4"
+              },
+              {
+                "max_deceleration_rad_s2": 10.0,
+                "settle_velocity_threshold_rad_s": 0.01,
+                "source_joint_name": "joint5"
+              },
+              {
+                "max_deceleration_rad_s2": 10.0,
+                "settle_velocity_threshold_rad_s": 0.01,
+                "source_joint_name": "joint6"
+              }
+            ],
+            "stop_mode": "soft_on_path"
+          },
+          "maximum_tcp_linear_speed_mps": 0.15
+        }
+      }
+    },
+    {
+      "active": false,
+      "component_id": "lite6_robot_controller_io",
+      "component_profile_id": "ufactory.lite6_controller_io",
+      "owner": "lite6",
+      "role": "controller_io"
+    },
+    {
+      "active": false,
+      "component_id": "lite6_robot_tool_io",
+      "component_profile_id": "ufactory.lite6_tool_io",
+      "owner": "lite6",
+      "role": "tool_io"
+    },
+    {
+      "component_id": "pincopen",
+      "component_profile_id": "pollen.pincopen",
+      "configuration": {
+        "runtime_configuration": {
+          "component_streams": [
+            {
+              "budget_ns": 1000000000,
+              "controllable_component_id": "pincopen",
+              "stream_id": "gripper_feedback"
+            },
+            {
+              "budget_ns": 250000000,
+              "controllable_component_id": "pincopen",
+              "stream_id": "measured_joints"
+            }
+          ],
+          "gripper_target_configurations": [
+            {
+              "actuation_kind": "position_commanded",
+              "attach_frame": "po_tcp",
+              "auxiliary_frames": [
+                "po_body"
+              ],
+              "closed_state_ref": "closed",
+              "command_duration_s": 1.5,
+              "command_target_id": "gripper",
+              "controllable_component_id": "pincopen",
+              "description": "Simulated PincOpen parallel gripper",
+              "mount_frame": "po_mount",
+              "open_state_ref": "open",
+              "output_mode": "commanded",
+              "tcp_frame": "po_tcp"
+            }
+          ]
+        },
+        "runtime_kind": "ros2_control"
+      },
+      "custom_tcps": [
+        {
+          "contact_bodies": [
+            "gripper_pads"
+          ],
+          "parent_frame": "po_tcp",
+          "pose": {
+            "orientation": {
+              "rpy_deg": [
+                0.0,
+                0.0,
+                0.0
+              ]
+            },
+            "position_m": [
+              0.0,
+              0.0,
+              0.03
+            ]
+          },
+          "tcp_id": "long_pad_tcp"
+        }
+      ],
+      "default_tcp": {
+        "command_target_id": "gripper",
+        "frame_role_id": "long_pad_tcp"
+      },
+      "frame_prefix": "",
+      "lane": "isaac",
+      "model_source": {
+        "jaw_geometry": {
+          "left": {
+            "pad": {
+              "collision": {
+                "mesh": {
+                  "path": "../../manyforge_example_models/models/pincopen/meshes/pad_long_collision.stl"
+                }
+              },
+              "visual": {
+                "mesh": {
+                  "path": "../../manyforge_example_models/models/pincopen/meshes/pad_long_visual.stl"
+                }
+              }
+            }
+          },
+          "right": {
+            "pad": {
+              "collision": {
+                "mesh": {
+                  "path": "../../manyforge_example_models/models/pincopen/meshes/pad_long_collision.stl"
+                }
+              },
+              "pose": {
+                "orientation": {
+                  "rpy_deg": [
+                    180.0,
+                    0.0,
+                    0.0
+                  ]
+                }
+              },
+              "visual": {
+                "mesh": {
+                  "path": "../../manyforge_example_models/models/pincopen/meshes/pad_long_visual.stl"
+                }
+              }
+            }
+          }
+        },
+        "package_roots": {
+          "manyforge_example_models": {
+            "project_path": "../../manyforge_example_models"
+          }
+        },
+        "srdf": {
+          "project_path": "../../manyforge_example_models/models/pincopen/pincopen.srdf"
+        },
+        "urdf": {
+          "project_path": "../../manyforge_example_models/models/pincopen/pincopen.urdf"
+        }
+      },
+      "target_settings": {}
+    },
+    {
+      "component_id": "wrist_bracket",
+      "component_profile_id": "ufactory.d435_bracket",
+      "configuration": {
+        "runtime_configuration": {
+          "component_streams": []
+        },
+        "runtime_kind": "ros2_control"
+      },
+      "frame_prefix": "",
+      "model_source": {
+        "package_roots": {
+          "d435_bracket": {
+            "project_path": "../../manyforge_example_models/models/d435_bracket"
+          }
+        },
+        "srdf": {
+          "project_path": "../../manyforge_example_models/models/d435_bracket/d435_bracket.srdf"
+        },
+        "urdf": {
+          "project_path": "../../manyforge_example_models/models/d435_bracket/d435_bracket.urdf"
+        }
+      },
+      "target_settings": {}
+    }
+  ],
+  "policies": {}
+}

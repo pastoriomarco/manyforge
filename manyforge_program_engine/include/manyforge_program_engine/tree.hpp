@@ -199,6 +199,10 @@ class RunObserver {
   virtual void OnLeafEntered(const NodeAttempt &attempt) {
     static_cast<void>(attempt);
   }
+  /// The motion retries inside the same attempt. Its failed operation is
+  /// already in History. The retry number starts at one.
+  virtual void OnAutomaticRetry(const NodeAttempt &, const NodeFailure &, std::uint64_t, std::uint64_t,
+                                const link::RejectedPose *) {}
   /// A node attempt sent a request (S2.4: the pushed F4 facts and the
   /// results name the request; the owner maps them to the node for its Stop
   /// recording, E12, D17). `sent` as encoded, valid for this call only.

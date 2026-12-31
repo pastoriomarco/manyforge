@@ -25,8 +25,10 @@ class IAddressedMotionPreviewSession {
   /// Resolve an arbitrary public participant through the exact active
   /// Program Binding. This is used by a composite owner to bind its tool and
   /// carrier roles; no provider or compiled identity comes from public JSON.
+  /// A place preview also needs the sealed pneumatic classification. Its
+  /// command is a valve state even when the URDF has movable fingers.
   [[nodiscard]] virtual Result<RuntimeParticipantBindingDTO> resolve_binding(
-      const OperationIntentDTO& intent) const = 0;
+      const OperationIntentDTO& intent, bool* pneumatic = nullptr) const = 0;
 
   /// Resolve one motion intent to the same private request consumed by actual
   /// execution. The result is available only to the C++ owner composing the

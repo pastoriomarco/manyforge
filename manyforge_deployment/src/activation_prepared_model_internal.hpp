@@ -50,12 +50,13 @@ struct ActivationPreparedModel final {
 
 /// OD-352 A1: `semantics` without the bindings of the family's optional
 /// collision bodies whose links `urdf` lacks (all of them when `urdf` is
-/// null). An optional body with any link in the model stays bound, so a link
-/// without geometry is refused as for every body (OD-350).
+/// null). Each optional body binds just its present links. A present link
+/// without geometry is refused as for every body (OD-350). Optional pads
+/// also belong to the gripper's overall grip body.
 [[nodiscard]] CanonicalValue without_absent_optional_bodies(
     const CanonicalValue &semantics,
     const std::vector<std::string> &optional_collision_body_role_ids,
-    const UrdfDocumentIr *urdf);
+    const UrdfDocumentIr *urdf, std::string_view grip_body = {});
 
 /// The family's optional collision bodies (`roles.optional_collision_bodies`
 /// of its component descriptor); empty without a descriptor.
@@ -72,7 +73,7 @@ optional_collision_body_role_ids(const CanonicalValue &model_descriptor);
     std::string_view original_urdf_bytes,
     std::optional<std::string_view> original_srdf_bytes,
     std::vector<PreparedModelSourceArtifact> artifacts,
-    const std::vector<std::string> &optional_collision_body_role_ids = {});
+    const CanonicalValue &model_descriptor = {});
 
 /// Join the three independently validated preparation inputs exactly once.
 ///

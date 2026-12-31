@@ -49,9 +49,9 @@ using OccupancyMaskShape = std::variant<OccupancyMaskBox, OccupancyMaskSphere,
                                         std::shared_ptr<const OccupancyMaskMesh>>;
 
 /// What a mask body is. Robot links, tools and carried attachments are
-/// mandatory and their volume is cleared of old evidence
-/// (`clear_robot_volume`); known scene objects are optional (setting
-/// `mask_scene_objects`) and only masked, never cleared.
+/// mandatory and clear old evidence in their volume (`clear_robot_volume`).
+/// Known scene objects are optional (setting `mask_scene_objects`) and clear
+/// occupied cells centred inside their unpadded shape.
 enum class OccupancyMaskRole : std::uint8_t { kRobot = 0, kTool, kAttachment, kSceneObject };
 
 /// One body the map leaves out of its updates, in its real collision

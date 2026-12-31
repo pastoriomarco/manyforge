@@ -1,9 +1,29 @@
 # Built-in node catalog. Edit the entries here, then run manyforge_behavior/scripts/generate_effective_node_catalog.py to refresh catalog_digest.
 api_version: manyforge.node_catalog.v4
-content_version: 5.2.0
+content_version: 5.3.0
 catalog_id: manyforge_builtin
-catalog_digest: sha256:e60871b4108a77c38f774b6b98b22b87678b90a6fb653459287ad2a935e0b9a9
+catalog_digest: sha256:b414bb39b43ae6e84619cd118905ad72c9629b1cc07546ba8db31b331ce65e76
 schema_types:
+  part_held:
+    type: object
+    description: Joint positions at which the gripper holds the part. The command
+      target must be outside this range. A measured stall in the range confirms a
+      grip. Mock simulates the grip at the expected position.
+    additional_properties: false
+    required:
+    - min_position
+    - max_position
+    - expected_position
+    properties:
+      min_position:
+        type: float
+        description: Lowest accepted joint position, in the commanded unit.
+      max_position:
+        type: float
+        description: Highest accepted joint position, in the commanded unit.
+      expected_position:
+        type: float
+        description: Position to use for planning with the part held.
   tcp_selector:
     type: object
     description: 'Selects the TCP a motion uses: the active TCP held on the blackboard,
@@ -329,6 +349,30 @@ schema_types:
           for this waypoint only.
         constraints:
           min_inclusive: 0.0
+  vertical_alignment:
+    type: object
+    description: Orient a relative reference in the robot base before applying offsets.
+    additional_properties: false
+    required:
+    - axis
+    - mode
+    properties:
+      axis:
+        type: enum
+        description: Local length axis. An upright axis has no heading.
+        values:
+        - x
+        - y
+      mode:
+        type: enum
+        description: Retain the axis slope or use only its horizontal heading.
+        values:
+        - slope_matched
+        - straight_down
+      roll_deg:
+        type: float
+        description: Signed rotation about the resulting length axis in degrees. Omitted
+          means zero.
   motion_reference:
     type: object
     description: 'Names what a motion targets: a component frame or collision body,
@@ -386,6 +430,9 @@ schema_types:
           type: component_body
         allowed_when:
           type: component_body
+      vertical_alignment:
+        schema_ref: '#/schema_types/vertical_alignment'
+        description: Optional base-relative orientation for this reference.
   pose_authoring_input:
     type: object
     description: 'Authoring form of a pose that the Draft resolves into a stored_pose.
@@ -575,6 +622,32 @@ schema_types:
         items:
           type: float
         length: 3
+  vertical_plane:
+    type: object
+    description: Align a grasp to a part with one continuous symmetry axis.
+    additional_properties: false
+    required:
+    - include_straight_down
+    - max_roll_deg
+    - roll_step_deg
+    properties:
+      include_straight_down:
+        type: bool
+        description: Also try straight down after matching the slope, keeping the
+          heading.
+      max_roll_deg:
+        type: float
+        description: Maximum roll to either side of the slope-matched grasp. Zero
+          disables roll.
+        constraints:
+          min_inclusive: 0.0
+          max_inclusive: 180.0
+      roll_step_deg:
+        type: float
+        description: Positive roll increment in degrees. Only full steps within the
+          limit are tried.
+        constraints:
+          min_exclusive: 0.0
   pick_synthesis:
     type: object
     description: 'Settings for generating pick candidates: pick and approach offset
@@ -621,7 +694,7 @@ schema_types:
         type: float
         description: 'Sampling step in degrees, above 0. Applies to rotation offsets
           when force_vertical_pick is false and to continuous symmetry rolls of a
-          part grasp set regardless of force_vertical_pick. Omitted: 15.'
+          part grasp set unless vertical_plane is selected. Omitted: 15.'
         default: 15.0
         constraints:
           min_exclusive: 0.0
@@ -654,6 +727,10 @@ schema_types:
         values:
         - first_feasible
         - best_cost
+      vertical_plane:
+        schema_ref: '#/schema_types/vertical_plane'
+        description: Match the part slope in its vertical plane instead of sampling
+          a full turn.
   pick_motion_options:
     type: object
     description: Speed, acceleration, tolerance, timeout and cache options for the
@@ -3565,33 +3642,14 @@ entries:
       max_items: 256
       items:
         schema_ref: '#/schema_types/collision_body_reference'
-  - id: grasp_lost_translation_m
-    required: false
-    description: Translation in meters from the attached pose that counts as a lost
-      grasp; must be greater than zero, default 0.03.
-    default: 0.03
-    schema:
-      type: float
-      constraints:
-        min_exclusive: 0.0
-  - id: grasp_lost_rotation_rad
-    required: false
-    description: Rotation in radians from the attached pose that counts as a lost
-      grasp; must be greater than zero, default 0.26.
-    default: 0.26
-    schema:
-      type: float
-      constraints:
-        min_exclusive: 0.0
   - id: on_grasp_lost
     required: false
-    description: 'Response on a lost grasp: raise_alarm, stop_motion, detach and an
-      optional blackboard set_key. Omitted: alarm, stop and detach, no key.'
+    description: On loss of a held grip, optionally Stop, raise an alarm, set a key
+      or detach on excess closure.
     default:
       raise_alarm: true
       stop_motion: true
       set_key: null
-      detach: true
     schema:
       type: object
       properties:
@@ -3603,7 +3661,7 @@ entries:
           type: string
           nullable: true
           semantic_type: blackboard_key
-        detach:
+        detach_on_overclose:
           type: bool
       additional_properties: false
   required_capabilities:
@@ -4638,6 +4696,11 @@ entries:
       type: float
       constraints:
         min_exclusive: 0.0
+  - id: part_held
+    required: false
+    description: Accept a measured stop in this opening range instead of reaching
+      the target. Use radians or meters to match the joint.
+    schema_ref: '#/schema_types/part_held'
   required_capabilities:
   - capability_id: tool.gripper.command
     scope: target_binding
@@ -5916,6 +5979,11 @@ entries:
       values:
       - pause_for_operator
       - condition_failure
+  - id: tool_part_held
+    required: false
+    description: Accept a measured stop in this opening range instead of reaching
+      the target. Use radians or meters to match the joint.
+    schema_ref: '#/schema_types/part_held'
   required_capabilities:
   - capability_id: planning.motion.pose_goal
     scope: target_binding

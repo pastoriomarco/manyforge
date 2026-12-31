@@ -128,7 +128,6 @@ TEST(GpuBuffers, CudaImagesBecomeAHostCaptureWithMetricDepth)
   config.provider_session = "session";
   config.settle_frames = 0;
   config.capture_wait_ns = 60'000'000'000;
-  config.duplicate_iou = 0.8;
   perception::ProviderModel model(config);
   perception::Request request;
   request.request_id = "gpu";

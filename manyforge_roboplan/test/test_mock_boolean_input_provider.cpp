@@ -46,7 +46,8 @@ core::IoSourceCursorDTO origin() {
 class MockBooleanInputProviderTest : public ::testing::Test {
 protected:
   void Build(std::size_t capacity = 8,
-             std::optional<std::uint64_t> prepared = std::nullopt) {
+             std::optional<std::uint64_t> prepared = std::nullopt,
+             std::optional<bool> initial = true) {
     auto created =
         core::IoSignalSubsystem::Create({1,
                                          {descriptor("off"), descriptor("on")},
@@ -60,8 +61,10 @@ protected:
     auto queued = core::IoSignalIngress::Create(signals);
     ASSERT_TRUE(queued.ok());
     ingress = std::shared_ptr<core::IoSignalIngress>(std::move(queued.value()));
+    auto inputs = source();
+    inputs.inputs.back().initial_value = initial;
     auto provided =
-        MockBooleanInputProvider::Create(ingress, clock, source(), prepared);
+        MockBooleanInputProvider::Create(ingress, clock, std::move(inputs), prepared);
     ASSERT_TRUE(provided.ok());
     provider = std::move(provided.value());
   }
@@ -89,6 +92,41 @@ protected:
   std::shared_ptr<core::IoSignalIngress> ingress;
   std::unique_ptr<MockBooleanInputProvider> provider;
 };
+
+TEST_F(MockBooleanInputProviderTest, GripperStartsUnavailableOnInstallAndRebind) {
+  Build(8, std::nullopt, std::nullopt);
+  ASSERT_TRUE(provider->PublishInitial().ok());
+  ASSERT_EQ(ingress->Drain(8).value().applied, 1U);
+  EXPECT_EQ(signals->ReadSignal(id("on")).value().availability,
+            core::IoSignalAvailability::kUnavailable);
+  ASSERT_TRUE(provider->SetValue(id("on"), true).ok());
+  ASSERT_EQ(ingress->Drain(8).value().applied, 1U);
+  std::shared_ptr<core::IoSignalSubsystem> next;
+  std::shared_ptr<core::IoSignalIngress> queue;
+  const core::IoSourceIncarnation incarnation("activation.2");
+  Successor(incarnation, next, queue);
+  ASSERT_TRUE(provider->RebindIngress(queue, incarnation, 1U).ok());
+  ASSERT_EQ(queue->Drain(8).value().applied, 1U);
+  EXPECT_EQ(next->ReadSignal(id("on")).value().availability,
+            core::IoSignalAvailability::kUnavailable);
+}
+
+TEST_F(MockBooleanInputProviderTest, MissingGripperFeedbackSurvivesSiblingUpdates) {
+  Build();
+  ASSERT_TRUE(provider->PublishInitial().ok());
+  ASSERT_TRUE(provider->SetValue(id("on"), std::nullopt).ok());
+  ASSERT_TRUE(provider->SetValue(id("off"), true).ok());
+  ASSERT_EQ(ingress->Drain(8).value().applied, 3U);
+  const auto missing = signals->ReadSignal(id("on")).value();
+  ASSERT_TRUE(missing.latest_sample);
+  EXPECT_EQ(missing.availability, core::IoSignalAvailability::kUnavailable);
+  EXPECT_FALSE(missing.latest_sample->publication.value.has_value());
+  ASSERT_TRUE(provider->SetValue(id("on"), false).ok());
+  ASSERT_EQ(ingress->Drain(8).value().applied, 1U);
+  const auto recovered = signals->ReadSignal(id("on")).value();
+  ASSERT_TRUE(recovered.latest_sample);
+  EXPECT_EQ(recovered.latest_sample->publication.value, false);
+}
 
 TEST_F(MockBooleanInputProviderTest,
        InitialSnapshotUsesDefaultsAndIsAtomicIdempotentAndCallerDriven) {

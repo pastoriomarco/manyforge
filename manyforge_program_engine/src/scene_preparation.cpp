@@ -591,7 +591,8 @@ std::variant<ScenePreparation::View, TypedError> ScenePreparation::ViewOf(
   return view;
 }
 
-bool ScenePreparation::ObjectMatches(const View &view, const SceneAddObject &operation) const {
+bool ScenePreparation::ObjectMatches(const View &view, const SceneAddObject &operation,
+                                     const Compare compare) const {
   // Typed, the same answer as the comparison of their canonical JSON: the
   // strings exactly, the numbers by value (RFC 8785 spells each finite
   // double apart, and -0.0 as 0.0).
@@ -599,7 +600,7 @@ bool ScenePreparation::ObjectMatches(const View &view, const SceneAddObject &ope
   if (current == view.objects.end())
     return false;
   const ViewObject &object = current->second;
-  if (object.provider_evidence)
+  if (object.provider_evidence && compare == Compare::kAuthored)
     return false;
   if (object.collision_shapes.size() != 1U || object.collision_shapes.front() != operation.shape)
     return false;
@@ -607,10 +608,10 @@ bool ScenePreparation::ObjectMatches(const View &view, const SceneAddObject &ope
   if (!std::holds_alternative<SceneCommitCellFrame>(operation.frame_ref))
     return false;
   return object.cell_fixed.has_value() && object.cell_fixed->cell_id == view.cell_id &&
-         object.cell_fixed->pose_in_cell == operation.pose;
+         (object.provider_evidence || object.cell_fixed->pose_in_cell == operation.pose);
 }
 
-bool ScenePreparation::Matches(const View &view) const {
+bool ScenePreparation::Matches(const View &view, const Compare compare) const {
   if (!view.attachments.empty())
     return false;
   std::vector<std::string_view> ids;
@@ -622,7 +623,7 @@ bool ScenePreparation::Matches(const View &view) const {
     return false;
   return std::all_of(target_.operations.begin(), target_.operations.end(),
                      [&](const SceneAddObject &operation) {
-                       return ComponentFrame(operation) || ObjectMatches(view, operation);
+                       return ComponentFrame(operation) || ObjectMatches(view, operation, compare);
                      });
 }
 
@@ -713,7 +714,8 @@ void ScenePreparation::Converge() {
   // `prepare_initial_scene`: always against the current objects.
   // Component-frame objects still need a commit so the owner resolves
   // their frame. Only the post-commit check can accept the resolved pose.
-  if (std::none_of(target_.operations.begin(), target_.operations.end(), ComponentFrame) && Matches(view_)) {
+  if (std::none_of(target_.operations.begin(), target_.operations.end(), ComponentFrame) &&
+      Matches(view_, Compare::kAuthored)) {
     proof_ = Proof(view_);
     ReadScene(Await::kVerifyRead);
     return;
@@ -730,7 +732,7 @@ void ScenePreparation::Converge() {
     std::set<std::string_view> desired;
     for (const auto &operation : target_.operations) {
       desired.insert(operation.scene_resource_id);
-      if (ObjectMatches(view_, operation))
+      if (ObjectMatches(view_, operation, Compare::kAuthored))
         continue;
       if (view_.objects.contains(operation.scene_resource_id))
         commits_.emplace_back(SceneUpsertObject{operation});
@@ -954,7 +956,7 @@ void ScenePreparation::OnAnswer(const RequestRef request, const LinkFrame &frame
       }
       const View &verified = std::get<View>(view);
       if (!Same(CanonicalValue(Identity(verified)), CanonicalValue(Identity(view_))) || !verified.attachments.empty() ||
-          !Matches(verified)) {
+          !Matches(verified, Compare::kRestored)) {
         Fail(Failure(ErrorReason::scene_not_published));
         return;
       }

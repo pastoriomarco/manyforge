@@ -144,7 +144,7 @@ NodeFailure LostFailure(const std::string_view code, const LinkLost &lost) {
 
 bool HeldBeforeAdmission(const std::string_view code) noexcept {
   return code == codes::kProgramNodeStopFenceActive || code == codes::kProgramRunStopFenceActive ||
-         code == codes::kSimulationNotPlaying;
+         code == codes::kSimulationNotPlaying || code == codes::kPerceptionCameraUnavailable;
 }
 
 

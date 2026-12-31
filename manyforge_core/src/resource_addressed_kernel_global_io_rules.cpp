@@ -791,6 +791,31 @@ std::optional<ErrorDTO> ResourceAddressedExecutionKernel::global_io_rule_command
   return std::nullopt;
 }
 
+std::optional<ErrorDTO>
+ResourceAddressedExecutionKernel::global_io_rule_program_refusal_locked() const {
+  if (!global_io_rule_catalog_ || !program_cycle_claim_run_ ||
+      !program_cycle_claim_run_->capture)
+    return std::nullopt;
+  const auto& targets = program_cycle_claim_run_->capture->binding->target_bindings;
+  const auto meets_program = [&](const IoActivationRulePolicyBindingDTO& rule) {
+    if (std::holds_alternative<IoActivationEverythingScopeDTO>(rule.scope)) return true;
+    const auto* groups = std::get_if<IoActivationExecutionGroupsScopeDTO>(&rule.scope);
+    return std::any_of(targets.begin(), targets.end(), [&](const auto& row) {
+      if (!row.robot_tcps) return false;  // Only a trajectory target has them.
+      return !groups ||
+             std::any_of(groups->subjects.begin(), groups->subjects.end(),
+                         [&](const auto& subject) {
+                           return subject.controllable_component_id == row.target.component_id &&
+                                  subject.command_target_id == row.target.command_target_id;
+                         });
+    });
+  };
+  for (std::size_t index = 0; index < global_io_rules_.size(); ++index)
+    if (meets_program(global_io_rule_catalog_->rules[index]))
+      if (auto hold = global_io_rule_hold_locked(index, false)) return hold;
+  return std::nullopt;
+}
+
 std::vector<ErrorDTO> ResourceAddressedExecutionKernel::ReadRuleHolds() const {
   std::lock_guard lock(state_mutex_);
   std::vector<ErrorDTO> holds;

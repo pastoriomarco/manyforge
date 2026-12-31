@@ -18,6 +18,7 @@ import type {
   TypedCause,
 } from '../types/components';
 import { LIFECYCLE_ACTIONS, OWNER_UNAVAILABLE, STOPPED_BY_ESTOP, type ComponentAction } from '../types/components';
+import type { CollisionBodyLabel } from './collisionBodyLabels';
 import { errorCatalogRow } from './commandRefusal';
 
 export type PresentationTone = 'ok' | 'neutral' | 'warning' | 'error';
@@ -236,12 +237,153 @@ function namedComponentFault(error: { code: string; details?: Record<string, unk
     ? `${component}: ${compactText(fault)}` : null;
 }
 
-/** One typed error: its catalogue text (a component fault names its component and fault),
- * then ` — cause: <cause text>` and its marked outside text. */
-export function typedErrorText(error: {
-  code: string; reason?: string | null; cause?: TypedCause; external_text?: ExternalText;
+interface TypedErrorSource {
+  code: string;
+  reason?: string | null;
+  cause?: TypedCause;
+  external_text?: ExternalText;
   details?: Record<string, unknown> | null;
-}): string {
+}
+
+/** Only planning failures that can carry the planner's blocking pair. */
+export function hasPlanningPairCode(code: string): boolean {
+  return code === 'validation_collision' || code === 'contact_rule_violation'
+    || code === 'no_feasible_candidate' || code === 'ik_failed' || code === 'planning_failed';
+}
+
+/** Report the same pair on the ghost and in the notice. first_pair may be allowed. */
+export function blockingPair(error: TypedErrorSource) {
+  const d = error.details;
+  if (error.code !== 'validation_collision' && error.code !== 'contact_rule_violation') {
+    return { a: d?.collision_body_a, b: d?.collision_body_b, classification: d?.classification,
+      depth: d?.penetration_depth_m };
+  }
+  if (error.reason === 'collision_validation_inconclusive' || error.reason === 'collision_validation_cancelled'
+    || error.reason === 'collision_validation_wall_timeout') return {};
+  const record = (v: unknown) => v && typeof v === 'object' && !Array.isArray(v)
+    ? v as Record<string, unknown> : undefined;
+  const result = record(d?.collision_result);
+  const rule = record(d?.contact_rule);
+  const names = result?.first_failure_pair;
+  const fromResult = Array.isArray(names) && names.length === 2 && names[0] && names[1];
+  const a: unknown = fromResult ? names[0] : rule?.contact_body_a;
+  const b: unknown = fromResult ? names[1] : rule?.contact_body_b;
+  const matched = rule?.contact_present === true && ((a === rule.contact_body_a && b === rule.contact_body_b)
+    || (a === rule.contact_body_b && b === rule.contact_body_a));
+  const depth = (fromResult ? result?.penetration_depth_m : undefined) ?? (matched ? rule.penetration_depth_m : undefined);
+  return { a, b, depth, classification: fromResult && result?.signed_clearance_m != null ? 'clearance' : 'contact' };
+}
+
+/** The planning clock covers one stage, unlike the duration of the entire attempt. */
+function planningTimeoutText(error: TypedErrorSource): string | null {
+  const details = error.details;
+  if (!details || error.cause?.code !== 'planning_timeout') return null;
+  // Only a pick timeout carries the attempted candidate index (including zero).
+  const place = details.candidate_index == null;
+  const point = place ? 'the drop point' : 'the part';
+  const step = details.failure_stage === 'approach' ? `above ${point}`
+    : details.failure_stage === 'descend' ? `the descent to ${point}`
+    : details.failure_stage === 'retreat' ? `the retreat from ${place ? point : 'the pick point'}` : null;
+  if (!step) return null;
+  const number = (value: unknown) => {
+    const n = typeof value === 'string' && /^\d+$/.test(value) ? Number(value) : value;
+    return typeof n === 'number' && Number.isFinite(n) ? n : null;
+  };
+  const budget = number(details.planning_budget_ns);
+  const elapsed = number(details.planning_elapsed_ns);
+  const limit = budget !== null && budget > 0 ? ageText(budget) : null;
+  const time = elapsed !== null && elapsed >= 0 ? ageText(elapsed) : null;
+  const message = limit === null ? 'timed out' : `reached its ${limit} limit`;
+  return `Planning ${step} ${message}` + (time && time !== limit ? ` (${time} elapsed)` : '');
+}
+
+const contactConditions = new Map<string, string>([
+  ['initial_sample_in_contact', 'already touching at the start'],
+  ['contact_before_terminal_window', 'contact before the allowed window'],
+  ['grasp_contact_before_terminal_window', 'grasp contact before the allowed window'],
+  ['contact_penetration_exceeded', 'overlap exceeded the limit'],
+  ['contact_compression_step_exceeded', 'compression increased too quickly'],
+  ['initial_penetration_exceeds_policy', 'initial overlap exceeded the limit'],
+  ['final_sample_not_separated', 'still touching at the end'],
+  ['penetration_increased', 'overlap increased during release'],
+  ['insufficient_release_progress', 'overlap decreased too little during release'],
+  ['new_active_contact_after_clear_start', 'new contact during release'],
+  ['recontact_after_release', 'contact resumed after separation'],
+  ['recontact_penetration_exceeds_policy', 'overlap exceeded the limit on recontact'],
+]);
+
+const incompleteChecks = new Map<string, string>([
+  ['collision_validation_inconclusive', ''],
+  ['missing_contact_release_clearance', 'release clearance unavailable'],
+  ['missing_grasp_contact_clearance', 'grasp clearance unavailable'],
+  ['missing_signed_clearance', 'signed clearance unavailable'],
+]);
+
+function planningCheckText(error: TypedErrorSource) {
+  const d = error.details;
+  if (error.code !== 'no_feasible_candidate' || !d) return { text: '', incomplete: false };
+  const key = typeof d.contact_rule_violation === 'string' ? d.contact_rule_violation : '';
+  const incomplete = incompleteChecks.has(key);
+  const fraction = d.sample_fraction;
+  const text = [incomplete && 'Collision check incomplete',
+    incomplete ? incompleteChecks.get(key) : contactConditions.get(key),
+    typeof fraction === 'number' && fraction >= 0 && fraction <= 1 && `at ${Math.round(fraction * 100)}% of the move`,
+    typeof d.collision_rule_id === 'string' && d.collision_rule_id && `rule ${d.collision_rule_id}`]
+    .filter(Boolean).join(' · ');
+  return { text, incomplete };
+}
+
+function planningFailureText(error: TypedErrorSource, label?: CollisionBodyLabel): string | null {
+  if (!hasPlanningPairCode(error.code)) return null;
+  // A prior grasp's collision remains inspectable even when a later
+  // internal failure ended the search.
+  if (error.code === 'no_feasible_candidate' && error.cause?.code === 'invariant_violation') {
+    return error.cause.reason ? compactText(error.cause.reason) : compactText(error.cause.code);
+  }
+  const { text: check, incomplete } = planningCheckText(error);
+  if (incomplete) return check;
+  const { a, b, classification, depth } = blockingPair(error);
+  if (typeof a === 'string' && a !== '' && typeof b === 'string' && b !== '') {
+    const start = error.reason === 'native_start_state_collision';
+    const goal = error.reason === 'native_goal_state_collision';
+    const where = start ? 'Start position · ' : goal ? 'Goal pose · ' : '';
+    // A native start or goal contact can omit classification. Clearance is explicit.
+    const action = classification === 'clearance' ? 'is too close to'
+      : classification === 'contact' || (classification == null && (start || goal)) ? 'touches' : null;
+    const metric = action === 'touches' && typeof depth === 'number' && Number.isFinite(depth) && depth >= 0
+      ? ` · overlap ${depth < 0.0001 ? 'under 0.1' : (depth * 1000).toFixed(1)} mm` : '';
+    if (action !== null) return [`${where}${label?.(a) ?? a} ${action} ${label?.(b) ?? b}${metric}`, check]
+      .filter(Boolean).join(' · ');
+  }
+  if (error.code !== 'no_feasible_candidate') return null;
+  if (check) return check;
+  const timeout = planningTimeoutText(error);
+  if (timeout) return timeout;
+  if (error.cause?.reason === 'native_ik_collision') return 'The collision check blocked this arm position';
+  // An unsuccessful search does not prove that the pose is unreachable.
+  return error.cause?.reason === 'native_ik_no_solution' ? 'No arm position found for this grasp' : null;
+}
+
+/** One typed error, naming a blocked candidate's pair or a stopped component's fault
+ * when known. Preserve marked outside text on both the cause and the error. */
+export function typedErrorText(error: TypedErrorSource, label?: CollisionBodyLabel): string {
+  if (error.code === 'carried_object_lost' && (
+    error.reason === 'gripper_left_held_range' ||
+    error.reason === 'gripper_overclosed_detached_estimate'
+  )) {
+    const { actual_position: actual, min_position: min, max_position: max } = error.details ?? {};
+    const values = [actual, min, max].every(Number.isFinite)
+      ? ` (${actual}, expected ${min} to ${max})` : '';
+    const outcome = error.reason === 'gripper_overclosed_detached_estimate'
+      ? 'Detached at the last carried Scene pose (estimated).'
+      : 'Check the part before detaching it.';
+    return `Gripper position left the held range${values}. ${outcome}`
+      + externalTextSuffix(error.external_text);
+  }
+  const candidate = planningFailureText(error, label);
+  if (candidate !== null) {
+    return candidate + externalTextSuffix(error.cause?.external_text) + externalTextSuffix(error.external_text);
+  }
   const cause = error.cause === undefined ? '' : ` — cause: ${causeText(error.cause)}`;
   return `${namedComponentFault(error) ?? codedErrorText(error)}${cause}${externalTextSuffix(error.external_text)}`;
 }
@@ -518,9 +660,9 @@ export function haltCauseText(halt: { kind: string; sourceLabel: string | null }
 }
 
 /** Why a run ended. */
-export function runEndPresentation(end: ProgramRunEnd): RunEndPresentation {
+export function runEndPresentation(end: ProgramRunEnd, label?: CollisionBodyLabel): RunEndPresentation {
   const { details } = end;
-  const error = details.error === undefined ? null : typedErrorText(details.error);
+  const error = details.error === undefined ? null : typedErrorText(details.error, label);
   switch (end.end_reason) {
     case 'completed':
       return { label: 'Completed', tone: 'neutral', text: 'Completed' };

@@ -33,7 +33,8 @@ struct Sphere {
 struct Cylinder {
   double radius_m, height_m;
 };
-// Convex hull of the indexed geometry.
+// Scene meshes mask their triangle surfaces plus padding and closed interiors,
+// never the enclosing convex hull. Robot and attached meshes retain hulls.
 struct Mesh {
   std::span<const Point> vertices;
   std::span<const std::array<std::uint32_t, 3>> triangles;
@@ -45,7 +46,7 @@ using Shape = std::variant<Box, Sphere, Cylinder, Mesh>;
 struct Body {
   Shape shape;
   core::Pose3DTO pose;
-  bool clear_volume = true; // False for known scene objects.
+  bool robot_body = true; // Robot, tool or attachment. False for Scene objects.
 };
 
 // A map revision. Owning when made by MakeSnapshot or Deserialize. Through
@@ -180,6 +181,9 @@ public:
     return evicted_.load(std::memory_order_relaxed);
   }
   Error Clear(std::int64_t stamp_ns);
+  // Owner only. Publish changed touching cells immediately, retaining
+  // the image timestamp. No value means every spare snapshot is pinned.
+  std::optional<Error> ClearScene(std::span<const Body> bodies);
 
 private:
   friend class Updater;

@@ -145,7 +145,8 @@ AdmittedRules(const std::vector<CollisionRuleDTO> &rules) {
 class MotionPreviewSession final : public IAddressedMotionPreviewSession {
 public:
   Result<RuntimeParticipantBindingDTO>
-  resolve_binding(const OperationIntentDTO &operation) const override {
+  resolve_binding(const OperationIntentDTO &operation, bool *pneumatic) const override {
+    if (pneumatic) *pneumatic = false;
     if (operation.participants.size() != 1U) {
       return Result<RuntimeParticipantBindingDTO>::Err(MakeError("invalid_request"));
     }

@@ -20,6 +20,7 @@ import {
   gripperTargetsForStatus,
   initialRobotControlState,
   operationStateIsTerminal,
+  previewIkRejectionReason,
   ROBOT_CONTROL_AUTHOR_DEBOUNCE_MS,
   robotControlHasActiveOperation,
   robotControlHasLocalDraft,
@@ -193,7 +194,11 @@ export function motionPreviewRejectionMessage(
   // The current proxy also uses HTTP 500 for these normal negative results.
   // Match the owner's exact result, never its broad code or HTTP status alone:
   // IK/planner transport failures use those same broad codes.
-  if (detail?.code === 'ik_failed' && detail.details?.reason === 'native_ik_no_solution') {
+  const ikReason = previewIkRejectionReason(detail);
+  if (ikReason === 'native_ik_collision') {
+    return 'The planner found an arm position for the target, but it failed the collision check. Change the target position or orientation.';
+  }
+  if (ikReason === 'native_ik_no_solution') {
     return 'No collision-free pose found. The target may be out of reach, outside joint limits, or in collision. Change its position or orientation.';
   }
   if (detail?.code === 'planning_failed' && detail.details?.reason === 'native_goal_state_collision') {

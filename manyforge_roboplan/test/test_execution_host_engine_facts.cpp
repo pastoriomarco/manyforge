@@ -15,9 +15,11 @@
 #include "execution_host_engine_facts.hpp"
 #include "execution_host_typed_values.hpp"
 
+#include <manyforge_content_identity/content_identity.hpp>
 #include <manyforge_link_schema/encoder.hpp>
 #include <manyforge_link_schema/l1_encode.generated.hpp>
 #include <manyforge_link_schema/l1_values_encode.generated.hpp>
+#include <manyforge_link_schema/schema_json.hpp>
 #include <manyforge_private_stream/engine_link.hpp>
 #include <manyforge_private_stream/engine_link_connection.hpp>
 #include <manyforge_private_stream/packet_framing.hpp>
@@ -628,6 +630,39 @@ TEST_F(FactsTest, AGripperStatusIsPublishedOnlyWhenNewer) {
             link::GripperCommandState::completed);
 }
 
+// A robot replaced by a Load starts at the new cell's End-effector TCP without
+// a change event: its baseline replaces the previous robot's TCP, and a read
+// older than the published one never does.
+TEST_F(FactsTest, AReplacedRobotsActiveTcpReplacesThePreviousCells) {
+  const auto tcp = [](const char *tool) {
+    return core::TcpEntryReferenceDTO{
+        {core::ControllableComponentId("arm"), core::CommandTargetId("arm")},
+        {core::ControllableComponentId(tool), core::FrameRoleId("tcp")}};
+  };
+  const auto tool_of = [](const auto &frames) {
+    return FactOf(frames.front().frame)->fact_as_system_value()->value_as_active_tcp()->entry()
+        ->frame()->component_id()->str();
+  };
+  kernel_.active_tcp = {ActiveTcpRead{"arm", tcp("first_tool"), 1U, 0U}};
+  static_cast<void>(Drain());
+  publisher_.PushActiveTcp(ActiveTcpRead{"arm", tcp("first_tool"), 1U, 1U});
+  static_cast<void>(Drain());
+  // An older read of the same robot.
+  Changed(core::kFactMarkBaselines);
+  EXPECT_EQ(Count(Drain(), L1Fact::system_value), 0U);
+  // The replaced robot, read for the next cell's declared subjects.
+  kernel_.active_tcp = {ActiveTcpRead{"arm", tcp("second_tool"), 2U, 0U}};
+  const auto members = MembersOf({{}, {}, {"arm"}});
+  publisher_.CurrentFacts(42U, Members(members),
+                          [&](std::string frame) { return publisher_.Answer(std::move(frame)); });
+  const auto frames = Drain();
+  ASSERT_EQ(Names(frames), (std::vector<std::string>{"fact:system_value", "result:42"}));
+  EXPECT_EQ(tool_of(frames), "second_tool");
+  // The previous robot's late change.
+  publisher_.PushActiveTcp(ActiveTcpRead{"arm", tcp("first_tool"), 1U, 2U});
+  EXPECT_EQ(Count(Drain(), L1Fact::system_value), 0U);
+}
+
 // F7 `io_anomaly`: a device's counters are handed over before the result of
 // the write they belong to, so a Check right after a failed write sees the
 // raised counter (the hand-offs keep call order); an unchanged counter is not
@@ -1010,7 +1045,7 @@ TEST_F(RingTest, BlendMissPrecedesTheArmNotStartedResultWithTheWriterHeld) {
   ASSERT_NE(NextFact(), nullptr);
   wire_.HoldWriter();
   publisher_.BlendStatus(17U, link::P2BlendStatus::ready, std::nullopt);
-  link::P2BlendReasonT reason;
+  BlendReason reason;
   reason.code = link::P2BlendReasonCode::speed_changed_before_commit;
   publisher_.BlendStatus(17U, link::P2BlendStatus::will_stop_exactly, reason);
   publisher_.BlendNotPossible(17U, reason.code, "next",
@@ -1108,6 +1143,80 @@ TEST_F(RingTest, ARunAtItsStructuralMaximumWithAStopFitsTheSlotsOfItsOpen) {
     const auto frame = wire_.Next();
     ASSERT_TRUE(frame.has_value());
     EXPECT_EQ(NameOf(Sent{Sent::Kind::kSend, 0U, *frame}), name);
+  }
+}
+
+// One operation_prepared row as the journal stores it: `@ERROR@` is the error
+// of a path that failed its collision check, in the two places a row holds one.
+constexpr std::string_view kPreparedRow = R"json({"api_version":"manyforge.operation_journal_record.v11",
+"intent":{"prepared_motion_diagnostics":[{"admitted_tcp_linear_speed_mps":0.15,
+"deployment_maximum_tcp_linear_speed_mps":0.15,"joint_names":["joint1"],
+"move_id":"80000000000000040000000000060002","participant_id":{"operation_id":11,"ordinal":1},
+"planning_attempt_index":1,"prepared_contract_digest":"@DIGEST@","replan_error":"@ERROR@",
+"requested_tcp_linear_speed_mps":null,"speed_check_frame_role_ids":["tcp"],
+"trajectory_metrics":{"peak_abs_joint_acceleration_rad_s2":[0.5],
+"peak_abs_joint_velocity_rad_s":[0.25],"peak_tcp_linear_speed_frame":"tcp",
+"peak_tcp_linear_speed_mps":0.058799891236782545,"trajectory_duration_s":19.541048683864563}}],
+"transition_reason":"subordinate_motion_prepared"},"operation_state":{"journal_capture_order":"6",
+"operation_id":11,"operation_revision":1,
+"participants":[{"capability_id":"execution.trajectory.execute",
+"capability_provider_binding_id":null,"capability_provider_binding_revision":null,
+"command_id":{"generation":1,"operation_id":11,"ordinal":1},"command_target_id":"arm",
+"control_binding_id":"isaac_lite6_robot.arm.execution-trajectory-execute",
+"control_binding_revision":"@DIGEST@","control_domain_id":"isaac_lite6_robot.arm.control",
+"control_domain_revision":"@DIGEST@","controllable_component_id":"isaac_lite6_robot",
+"execution_scope":{"node_attempt_id":6,"node_instance_id":"move_to_pick_approach"},
+"participant_id":{"operation_id":11,"ordinal":1},"payload_kind":"motion","progress":0,
+"resources":["isaac_lite6_robot.arm.coordinate.000000"],"state":"prepared","stop":null,
+"terminal_error":"@ERROR@"}],"program_binding_id":"@DIGEST@","program_run_id":4,
+"runtime_scale_generation":0,"state":"prepared","stop_event_id":null,
+"updated_at_ns":694993611679270},"record_kind":"operation_prepared","result":null,
+"runtime_scale_status":null})json";
+
+std::string Replaced(std::string text, const std::string_view from, const std::string_view to) {
+  for (auto at = text.find(from); at != std::string::npos; at = text.find(from, at + to.size()))
+    text.replace(at, from.size(), to);
+  return text;
+}
+
+// History keeps the journal's row whole and checks it against the journal's
+// digest: the typed row must give back exactly the stored bytes, whatever the
+// length of its errors' lists.
+TEST(OperationEventRow, KeepsItsErrorListsWhole) {
+  namespace sj = link::schema_json;
+  constexpr std::string_view first = R"json({"key":"snapshot_sync_duration_ns","value":"194"})json";
+  constexpr std::string_view second = R"json({"key":"total_call_duration_ns","value":"203537"})json";
+  const std::vector<std::pair<std::string, std::string>> lists{
+      {"", ""},
+      {R"json(,"raw_diagnostics":[])json", R"json("first_failure_joint_names":[],)json"},
+      {R"json(,"raw_diagnostics":[)json" + std::string(first) + "]",
+       R"json("first_failure_joint_names":["joint1"],)json"},
+      {R"json(,"raw_diagnostics":[)json" + std::string(first) + "," + std::string(second) + "]",
+       R"json("first_failure_joint_names":["joint1","joint2","joint3","joint4","joint5","joint6"],)json"},
+  };
+  for (const auto &[raw_diagnostics, joint_names] : lists) {
+    SCOPED_TRACE(raw_diagnostics);
+    const auto error = R"json({"code":"validation_collision","details":{"collision_result":{"in_collision":true)json" +
+                       raw_diagnostics + R"json(,"waypoint_index":282},"first_failing_waypoint":282,)json" + joint_names +
+                       R"json("workers_used":4},"producer":"kernel"})json";
+    core::OperationJournalEventDTO event{};
+    event.sequence = 110U;
+    event.record_kind = "operation_prepared";
+    event.operation_id.emplace(11U);
+    event.operation_revision.emplace(1U);
+    auto stored = Replaced(std::string(kPreparedRow), "\n", "");
+    stored = Replaced(std::move(stored), "@DIGEST@", "sha256:" + std::string(64U, 'a'));
+    stored = Replaced(std::move(stored), "\"@ERROR@\"", error);
+    event.payload_json = content_identity::canonical_json(content_identity::parse_canonical_json(stored));
+    event.payload_digest = content_identity::sha256_digest(event.payload_json);
+
+    flatbuffers::FlatBufferBuilder fbb;
+    fbb.Finish(typed_values::WriteOperationEvent(fbb, event));
+    const auto row = sj::ToCanonicalValue(flatbuffers::GetRoot<flatbuffers::Table>(fbb.GetBufferPointer()),
+                                          sj::TableIndex("OperationEvent"));
+    const auto payload = content_identity::canonical_json(*row.find_object_member("payload"));
+    EXPECT_EQ(payload, event.payload_json);
+    EXPECT_EQ(content_identity::sha256_digest(payload), event.payload_digest);
   }
 }
 

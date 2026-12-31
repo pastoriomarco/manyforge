@@ -1,5 +1,6 @@
 #include <cmath>
 #include <functional>
+#include <manyforge_core/pick_place_candidate.hpp>
 #include <manyforge_core/types/error_catalog.generated.hpp>
 #include <manyforge_core/geometry/pose_math.hpp>
 #include <manyforge_core/kinematic_state_view_provider.hpp>
@@ -1100,8 +1101,13 @@ core::Result<core::Pose3DTO> RetainedSceneFrameResolver::resolve_reference_pose(
     return resolution_error<core::Pose3DTO>(
         core::ErrorReason::program_reference_context_mismatch);
   }
+  const auto resolved = [&](const core::Pose3DTO& pose) {
+    return reference.vertical_alignment
+               ? core::align_vertical_reference(pose, *reference.vertical_alignment)
+               : core::Result<core::Pose3DTO>::Ok(pose);
+  };
   if (reference.type == core::ReferenceDTO::Type::kPose) {
-    return core::Result<core::Pose3DTO>::Ok(*reference.pose);
+    return resolved(*reference.pose);
   }
   // Each lookup of the requested reference names it when it fails; the base
   // frame's lookup names the base frame. A context or state failure met on
@@ -1339,8 +1345,7 @@ core::Result<core::Pose3DTO> RetainedSceneFrameResolver::resolve_reference_pose(
   if (!target_in_cell.ok()) {
     return target_in_cell;
   }
-  return core::Result<core::Pose3DTO>::Ok(core::multiply_poses(
-      core::inverse_pose(base_in_cell.value()), target_in_cell.value()));
+  return resolved(core::multiply_poses(core::inverse_pose(base_in_cell.value()), target_in_cell.value()));
 }
 
 core::Result<core::ResolvedSceneFramePoseDTO>

@@ -17,7 +17,7 @@ SCHEMAS = {
     "/api/manager/graph": "manyforge.manager_graph_projection.v2",
     "/api/manager/diff": "manyforge.manager_diff_projection.v2",
     "/api/node-environment": "manyforge.node_environment_projection.v4",
-    "/api/source-model": "manyforge.source_model_projection.v4",
+    "/api/source-model": "manyforge.source_model_projection.v5",
     "/api/scene": "manyforge.scene_projection.v2",
     "/api/execution/alarms": "manyforge.operator_alarm_snapshot.v3",
     "/api/execution/alarms/metrics": "manyforge.operator_alarm_metrics.v2",
@@ -53,7 +53,7 @@ def test_read_client_exposes_only_the_closed_observation_set() -> None:
             "projection.v4"
         )
         assert reader.invoke("source_model")["schema_version"].endswith(
-            "projection.v4"
+            "projection.v5"
         )
         assert "manager_apply" not in reader.operations()
         assert "acknowledge_alarm" not in reader.operations()

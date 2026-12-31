@@ -470,9 +470,17 @@ def _pick_request() -> dict[str, object]:
         },
     ],
 )
+@pytest.mark.parametrize("alignment", [
+    None,
+    {"axis": "x", "mode": "slope_matched"},
+    {"axis": "y", "mode": "straight_down", "roll_deg": -5.0},
+])
 def test_pick_offset_reference_uses_closed_portable_forms(
     reference: dict[str, object],
+    alignment: dict[str, object] | None,
 ) -> None:
+    if alignment is not None:
+        reference = {**reference, "vertical_alignment": alignment}
     request = _pick_request()
     synthesis = request["synthesis"]
     assert isinstance(synthesis, dict)
@@ -2017,41 +2025,6 @@ def test_scene_policy_and_attachment_sets_require_canonical_order() -> None:
         SceneTransactionRequest.model_validate(body)
 
 
-def test_attach_grasp_lost_bound_is_optional_positive_and_absent_on_the_wire() -> None:
-    from manyforge_headless_api.manager import _transaction_body
-
-    body = _scene_transaction()
-    body["operation"] = {
-        "kind": "attach_carried_object",
-        "carried_object_attachment_id": "attachment.1",
-        "scene_resource_id": "part.1",
-        "controllable_component_id": "robot.1",
-        "command_target_id": "arm",
-        "frame_role_id": "tool0",
-        "touch_body_roles": [],
-        "expected_component_attachment_revisions": [],
-    }
-    plain = SceneTransactionRequest.model_validate(body)
-    assert plain.operation.grasp_lost_bound is None
-    assert "grasp_lost_bound" not in _transaction_body(plain, None)["operation"]
-
-    bound = {"translation_m": 0.03, "rotation_rad": 0.26}
-    body["operation"] = {**body["operation"], "grasp_lost_bound": bound}
-    bounded = SceneTransactionRequest.model_validate(body)
-    assert _transaction_body(bounded, None)["operation"]["grasp_lost_bound"] == bound
-
-    for invalid in (
-        {"translation_m": 0.0, "rotation_rad": 0.26},
-        {"translation_m": 0.03, "rotation_rad": -1.0},
-        {"translation_m": float("inf"), "rotation_rad": 0.26},
-        {"translation_m": 0.03},
-        {"translation_m": 0.03, "rotation_rad": 0.26, "extra": 1},
-    ):
-        body["operation"] = {**body["operation"], "grasp_lost_bound": invalid}
-        with pytest.raises(ValidationError):
-            SceneTransactionRequest.model_validate(body)
-
-
 def test_scene_object_mass_is_optional_positive_and_absent_on_the_wire() -> None:
     from manyforge_headless_api.manager import _transaction_body
 
@@ -2084,24 +2057,24 @@ def test_attach_on_grasp_lost_is_optional_closed_and_absent_on_the_wire() -> Non
         "frame_role_id": "tool0",
         "touch_body_roles": [],
         "expected_component_attachment_revisions": [],
-        "grasp_lost_bound": {"translation_m": 0.03, "rotation_rad": 0.26},
     }
     plain = SceneTransactionRequest.model_validate(body)
     assert plain.operation.on_grasp_lost is None
     assert "on_grasp_lost" not in _transaction_body(plain, None)["operation"]
 
     for response in (
-        {"raise_alarm": False, "stop_motion": True, "set_key": "part_lost", "detach": False},
-        {"raise_alarm": False, "stop_motion": False, "set_key": None, "detach": True},
+        {"raise_alarm": False, "stop_motion": True, "set_key": "part_lost"},
+        {"raise_alarm": True, "stop_motion": True, "set_key": None, "detach_on_overclose": True},
+        {"raise_alarm": False, "stop_motion": False, "set_key": None},
     ):
         body["operation"] = {**body["operation"], "on_grasp_lost": response}
         model = SceneTransactionRequest.model_validate(body)
         assert _transaction_body(model, None)["operation"]["on_grasp_lost"] == response
 
     for invalid in (
-        {"raise_alarm": False, "stop_motion": True, "detach": False},
-        {"raise_alarm": "no", "stop_motion": True, "set_key": None, "detach": False},
-        {"raise_alarm": False, "stop_motion": True, "set_key": None, "detach": False, "extra": 1},
+        {"raise_alarm": False, "stop_motion": True},
+        {"raise_alarm": "no", "stop_motion": True, "set_key": None},
+        {"raise_alarm": False, "stop_motion": True, "set_key": None, "detach": True},
     ):
         body["operation"] = {**body["operation"], "on_grasp_lost": invalid}
         with pytest.raises(ValidationError):
@@ -2252,12 +2225,10 @@ def _recovery_action(**changes: object) -> dict[str, object]:
     return {**body, **changes}
 
 
-def test_recovery_action_accepts_close_operation() -> None:
-    parsed = OperationRecoveryActionRequest.model_validate(
-        _recovery_action(action="close_operation")
-    )
-    assert parsed.action == "close_operation"
-    for unknown in ("report_final_motion_failure", "Close_operation"):
+def test_recovery_action_refuses_what_is_no_recovery() -> None:
+    parsed = OperationRecoveryActionRequest.model_validate(_recovery_action())
+    assert parsed.action == "retry_motion_from_current_state"
+    for unknown in ("report_final_motion_failure", "close_operation"):
         with pytest.raises(ValidationError):
             OperationRecoveryActionRequest.model_validate(_recovery_action(action=unknown))
 
@@ -2268,12 +2239,13 @@ def test_runtime_control_audit_rows_pass_through_the_cycle_frame_unchanged():
     audit = [
         {
             "event_revision": 7,
-            "kind": "program_node_automatic_retry",
+            "kind": "program_motion_failed",
             "node_instance_id": "move.1",
-            "attempt": 2,
-            "max_attempts": 4,
-            "cause": "planning_no_effect",
-            "delay_s": 1.0,
+            "node_attempt_id": 1,
+            "scene_resource_id": None,
+            "error": {"code": "operation_failed", "message": "Operation failed"},
+            "retry_number": 2,
+            "retry_limit": 4,
         }
     ]
     frame = {
@@ -2794,3 +2766,20 @@ def test_collision_policy_names_static_bodies_not_static_pairs() -> None:
         CollisionPolicyRequest.model_validate(
             _collision_policy(allowed_static_static_pairs=[])
         )
+
+
+def test_alignment_is_optional_and_only_for_relative_references() -> None:
+    request = _planning_motion("relative-pose", {"kind": "pose_goal", "goal": _planning_pose(0.1)})
+    choice = {"axis": "x", "mode": "slope_matched", "roll_deg": -5.0}
+    reference = {"type": "cell_frame", "vertical_alignment": choice}
+    with pytest.raises(ValidationError):
+        MotionParticipantRequest.model_validate({**request, "goal_frame_reference": reference})
+    request.update(target_mode="relative", target_reference=reference, offset_reference=reference)
+    parsed = MotionParticipantRequest.model_validate(request).model_dump(mode="json")
+    assert parsed["target_reference"] == parsed["offset_reference"] == reference
+    for invalid in (None, {}, {**choice, "axis": "z"}, {**choice, "roll_deg": None},
+                    {**choice, "roll_deg": float("inf")}, {**choice, "roll_step_deg": 2}):
+        with pytest.raises(ValidationError):
+            MotionParticipantRequest.model_validate({
+                **request, "offset_reference": {**reference, "vertical_alignment": invalid},
+            })

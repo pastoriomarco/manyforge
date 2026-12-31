@@ -65,7 +65,13 @@ def generate_test_description():
         name='action_fixture', namespace='', package='rclcpp_components',
         executable='component_container_mt', output='screen',
         composable_node_descriptions=[])
-    return LaunchDescription([container, launch_testing.actions.ReadyToTest()])
+    # The sequencer's own plugin: a process that loaded the fixture, which links
+    # the sequencer's library, cannot load that library as a plugin again.
+    plugin_container = ComposableNodeContainer(
+        name='plugin_container', namespace='', package='rclcpp_components',
+        executable='component_container_mt', output='screen',
+        composable_node_descriptions=[])
+    return LaunchDescription([container, plugin_container, launch_testing.actions.ReadyToTest()])
 
 
 class TestActionContract(unittest.TestCase):
@@ -277,10 +283,10 @@ class TestActionContract(unittest.TestCase):
         handle = self.send(self.goal('posed', max_posed=1))
         self.assertTrue(handle.accepted)
         source, request = self.capture()
-        count = len(self.pose_requests[1])
+        count, masks = len(self.pose_requests[1]), len(self.masks[1])
         # class 2 -> mesh 1 (best score), class 0 -> mesh 0 (not posed: max_posed)
         self.detections(request, [(2, 0.9, 1), (0, 0.6, 3)])
-        self.until(lambda: len(self.pose_requests[1]) > count)
+        self.until(lambda: len(self.pose_requests[1]) > count and len(self.masks[1]) > masks)
         self.assertEqual(list(self.masks[1][-1].data), [0, 255, 0, 0, 0, 255, 0, 0])
         self.answer_pose(1, self.pose_requests[1][-1])
         terminal = self.wait(handle.get_result_async())
@@ -501,7 +507,9 @@ class TestActionContract(unittest.TestCase):
         values = dict(VALUES, class_mesh=[0, 2])
         request.parameters = [Parameter(name, value=value).to_parameter_msg()
                               for name, value in values.items()]
-        self.assertTrue(self.wait(self.loader.call_async(request)).success)
+        loader = self.node.create_client(LoadNode, '/plugin_container/_container/load_node')
+        self.assertTrue(loader.wait_for_service(timeout_sec=10.0))
+        self.assertTrue(self.wait(loader.call_async(request)).success)
         self.until(lambda: statuses)
         self.assertEqual(statuses[-1].state, ProviderStatus.CONFIGURATION_INVALID)
         self.assertEqual(statuses[-1].reason, 'class_mesh names a mesh outside mesh_count')

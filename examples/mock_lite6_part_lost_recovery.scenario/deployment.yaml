@@ -267,13 +267,26 @@
         "active_at_start": true,
         "after_stop": "fail_node",
         "condition": {
-          "compare": {
-            "op": "==",
-            "operand": {
-              "key": "part_lost"
+          "all": [
+            {
+              "compare": {
+                "op": "==",
+                "operand": {
+                  "key": "part_lost"
+                },
+                "value": true
+              }
             },
-            "value": true
-          }
+            {
+              "compare": {
+                "op": "==",
+                "operand": {
+                  "key": "part_detached"
+                },
+                "value": false
+              }
+            }
+          ]
         },
         "on_trip": "stop",
         "priority": 0,

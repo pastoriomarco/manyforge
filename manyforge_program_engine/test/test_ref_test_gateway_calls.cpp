@@ -124,7 +124,7 @@ class NoScene final : public SceneTargetSource {
   return O({{"program",
              O({{"api_version", Text("manyforge.program.v5")},
                 {"blackboard", O({{"keys", Arr0()}, {"namespaces", Arr0()}})},
-                {"catalog", O({{"api_version", Text("manyforge.node_catalog.v4")}, {"content_version", Text("5.2.0")}})},
+                {"catalog", O({{"api_version", Text("manyforge.node_catalog.v4")}, {"content_version", Text("5.3.0")}})},
                 {"program_profile", Text("manyforge-cell-v1")},
                 {"program_revision", Text("p1")},
                 {"tree", O({{"children", Arr0()}, {"instance_id", Text("a")}, {"node_id", Text("logic.wait_for_value")},

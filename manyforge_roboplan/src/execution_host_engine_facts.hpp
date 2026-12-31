@@ -305,6 +305,12 @@ struct Capacities {
 };
 
 /// One subject a `current_facts` read names (OD-470 (bg) 111).
+/// Why a blend ends in an exact stop; `node_instance_id` empty: no node.
+struct BlendReason {
+  link::P2BlendReasonCode code{};
+  std::string node_instance_id;
+};
+
 struct SubjectKey {
   L1Fact fact{L1Fact::NONE};
   /// system_value: the subject's kind (SystemValueSubject); else unused.
@@ -357,7 +363,7 @@ class EngineFactPublisher {
   /// Before B's terminal result, in the same publisher sequence. These
   /// changes are edges of one arm; they are not replayed after reconnect.
   void BlendStatus(std::uint64_t request_id, link::P2BlendStatus status,
-                   std::optional<link::P2BlendReasonT> reason);
+                   std::optional<BlendReason> reason);
   /// F13; `error_reason` (OD-652): the original typed refusal behind `reason`.
   void BlendNotPossible(std::uint64_t request_id, link::P2BlendReasonCode reason,
                         std::string node_instance_id,
@@ -425,7 +431,7 @@ class EngineFactPublisher {
   struct BlendStatusEntry {
     std::uint64_t request_id;
     link::P2BlendStatus status;
-    std::optional<link::P2BlendReasonT> reason;
+    std::optional<BlendReason> reason;
   };
   struct BlendNotPossibleEntry {
     std::uint64_t request_id;
@@ -540,7 +546,7 @@ class EngineFactPublisher {
   void PublishOperation(std::uint64_t request_id, const OperationRead &operation);
   void PublishRule(const core::IoRuleStateFactDTO &rule);
   void PublishRuleDropped(const std::string &rule_id);
-  void PublishActiveTcp(const ActiveTcpRead &value, bool baseline);
+  void PublishActiveTcp(const ActiveTcpRead &value);
   void PublishGraspLost(const GraspLostRead &value, bool baseline);
   void PublishIoAnomaly(const IoAnomalyRead &value, bool baseline);
   void PublishGripperStatus(const GripperStatusRead &value, bool baseline);

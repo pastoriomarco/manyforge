@@ -1109,7 +1109,7 @@ TEST(DeploymentApplicabilityCodec, ScenePosePoliciesAreClosedAndRetained) {
   };
   for (const auto *policy :
        {"observe_only", "continuous", "continuous_unattached",
-        "continuous_relative_to_attached", "before_planning",
+        "before_planning",
         "between_nodes"}) {
     const auto row =
         std::string(

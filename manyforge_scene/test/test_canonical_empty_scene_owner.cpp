@@ -992,7 +992,7 @@ core::PublicRequestContextDTO
 SceneRequestContext(std::string request_id,
                     const ProjectionRevisionDTO &expected);
 
-TEST(LogicalSceneTransactionCodec, AttachGraspLostBoundIsOptionalAndRoundTrips) {
+TEST(LogicalSceneTransactionCodec, AttachGraspLostResponseIsOptionalAndRoundTrips) {
   const ProjectionRevisionDTO expected{
       core::RetainedBundleId(Digest('b').value()),
       GraphRevision(Digest('c').value()),
@@ -1008,36 +1008,31 @@ TEST(LogicalSceneTransactionCodec, AttachGraspLostBoundIsOptionalAndRoundTrips) 
       {},
       {}};
   const auto plain = logical_scene_codec_internal::EncodeRequest(request);
-  EXPECT_EQ(plain.find("grasp_lost_bound"), std::string::npos);
-  EXPECT_FALSE(std::get<core::AttachCarriedObjectRequestDTO>(
-                   DecodeCanonicalSceneTransactionRequest(plain).operation)
-                   .grasp_lost_bound.has_value());
-  std::get<core::AttachCarriedObjectRequestDTO>(request.operation)
-      .grasp_lost_bound = core::CarriedObjectGraspLostBoundDTO{0.03, 0.26};
-  const auto bounded = logical_scene_codec_internal::EncodeRequest(request);
-  const auto decoded = DecodeCanonicalSceneTransactionRequest(bounded);
-  EXPECT_EQ(std::get<core::AttachCarriedObjectRequestDTO>(decoded.operation)
-                .grasp_lost_bound,
-            (core::CarriedObjectGraspLostBoundDTO{0.03, 0.26}));
-  EXPECT_EQ(logical_scene_codec_internal::EncodeRequest(decoded), bounded);
   // The defaults are absent on the wire, also when given explicitly.
-  EXPECT_EQ(bounded.find("on_grasp_lost"), std::string::npos);
+  EXPECT_EQ(plain.find("on_grasp_lost"), std::string::npos);
   auto &attach = std::get<core::AttachCarriedObjectRequestDTO>(request.operation);
   attach.on_grasp_lost = core::GraspLostResponseDTO{};
-  EXPECT_EQ(logical_scene_codec_internal::EncodeRequest(request), bounded);
-  // A non-default response carries all four keys and round-trips.
+  EXPECT_EQ(logical_scene_codec_internal::EncodeRequest(request), plain);
+  // The optional over-close response is omitted by default.
   attach.on_grasp_lost =
-      core::GraspLostResponseDTO{false, false, "part_lost", true};
+      core::GraspLostResponseDTO{false, false, "part_lost", false};
   const auto keyed = logical_scene_codec_internal::EncodeRequest(request);
   EXPECT_NE(
       keyed.find(
-          R"("on_grasp_lost":{"detach":true,"raise_alarm":false,"set_key":"part_lost","stop_motion":false})"),
+          R"("on_grasp_lost":{"raise_alarm":false,"set_key":"part_lost","stop_motion":false})"),
       std::string::npos);
   const auto keyed_decoded = DecodeCanonicalSceneTransactionRequest(keyed);
   EXPECT_EQ(std::get<core::AttachCarriedObjectRequestDTO>(keyed_decoded.operation)
                 .on_grasp_lost,
             attach.on_grasp_lost);
   EXPECT_EQ(logical_scene_codec_internal::EncodeRequest(keyed_decoded), keyed);
+  attach.on_grasp_lost->detach_on_overclose = true;
+  const auto estimated = logical_scene_codec_internal::EncodeRequest(request);
+  EXPECT_NE(estimated.find(R"("detach_on_overclose":true)"), std::string::npos);
+  const auto estimated_decoded = DecodeCanonicalSceneTransactionRequest(estimated);
+  EXPECT_EQ(std::get<core::AttachCarriedObjectRequestDTO>(estimated_decoded.operation).on_grasp_lost,
+            attach.on_grasp_lost);
+  EXPECT_EQ(logical_scene_codec_internal::EncodeRequest(estimated_decoded), estimated);
   // Without a key: `set_key` is null.
   attach.on_grasp_lost = core::GraspLostResponseDTO{false, true, std::nullopt, false};
   const auto unkeyed = logical_scene_codec_internal::EncodeRequest(request);
@@ -1057,12 +1052,12 @@ TEST(LogicalSceneTransactionCodec, AttachGraspLostBoundIsOptionalAndRoundTrips) 
   refused(R"("raise_alarm":false)", R"("raise_alarm":true)");
   // A present member equal to the defaults.
   refused(
-      R"({"detach":true,"raise_alarm":false,"set_key":"part_lost","stop_motion":false})",
-      R"({"detach":true,"raise_alarm":true,"set_key":null,"stop_motion":true})");
+      R"({"raise_alarm":false,"set_key":"part_lost","stop_motion":false})",
+      R"({"raise_alarm":true,"set_key":null,"stop_motion":true})");
   // A missing key, an empty key name, a wrong type.
-  refused(R"("detach":true,)", "");
+  refused(R"("raise_alarm":false,)", "");
   refused(R"("set_key":"part_lost")", R"("set_key":"")");
-  refused(R"("detach":true)", R"("detach":"yes")");
+  refused(R"("raise_alarm":false)", R"("raise_alarm":"yes")");
   // OD-372: a mounted component's carrier frame is named only when present.
   EXPECT_EQ(keyed.find("carrier_component_id"), std::string::npos);
   attach.carrier_component_id = core::ControllableComponentId("tube_holder");
@@ -6600,7 +6595,7 @@ TEST(CanonicalEmptySceneOwnerProviderFreshness,
 }
 
 TEST(CanonicalEmptySceneOwnerProviderFreshness,
-     AttachKeepsGraspLostBoundWithAttachTimeOffset) {
+     AttachKeepsGraspLostResponseWithAttachTimeOffset) {
   ProviderFreshnessScene scene;
   auto &owner = scene.owner();
   const core::ComponentAttachmentRevision structural_revision(
@@ -6617,7 +6612,6 @@ TEST(CanonicalEmptySceneOwnerProviderFreshness,
   added_object.pose = core::Pose3DTO{{1.5, 2.0, 3.25}, {0, 0, 0, 1}};
   ASSERT_TRUE(owner.Commit(add).success);
   const auto attach_with = [&](const std::string &id,
-                               const std::optional<core::CarriedObjectGraspLostBoundDTO> &bound,
                                const std::optional<core::GraspLostResponseDTO>
                                    &response = std::nullopt) {
     const auto active = owner.CurrentProjectionRevision();
@@ -6633,7 +6627,6 @@ TEST(CanonicalEmptySceneOwnerProviderFreshness,
             core::FrameRoleId("tool_frame"),
             {core::CollisionBodyRoleId("finger")},
             {structural_revision},
-            bound,
             response,
         },
         core::AdmissionGeneration(1U),
@@ -6646,29 +6639,17 @@ TEST(CanonicalEmptySceneOwnerProviderFreshness,
         "scene.carried_attachment"};
     return owner.Commit(attach);
   };
-  const auto invalid = attach_with(
-      "grasp-bound-invalid", core::CarriedObjectGraspLostBoundDTO{0.0, 0.26});
-  ASSERT_FALSE(invalid.success);
-  EXPECT_FALSE(
-      owner.GetObjectState(core::SceneResourceId("carried-box")).attached);
-  // A non-default response needs a bound.
   const core::GraspLostResponseDTO keyed{false, false, "part_lost", true};
-  const auto unbounded =
-      attach_with("grasp-response-unbounded", std::nullopt, keyed);
-  ASSERT_FALSE(unbounded.success);
-  EXPECT_FALSE(
-      owner.GetObjectState(core::SceneResourceId("carried-box")).attached);
   // An alarm without the Stop is refused.
   const auto alarm_without_stop =
       attach_with("grasp-response-alarm-no-stop",
-                  core::CarriedObjectGraspLostBoundDTO{0.03, 0.26},
                   core::GraspLostResponseDTO{true, false, std::nullopt, true});
   ASSERT_FALSE(alarm_without_stop.success);
   EXPECT_FALSE(
       owner.GetObjectState(core::SceneResourceId("carried-box")).attached);
 
   const auto attached = attach_with(
-      "grasp-bound-attach", core::CarriedObjectGraspLostBoundDTO{0.03, 0.26},
+      "grasp-response-attach",
       keyed);
   ASSERT_TRUE(attached.success)
       << (attached.error.has_value() ? core::ErrorJson(*attached.error)
@@ -6676,12 +6657,9 @@ TEST(CanonicalEmptySceneOwnerProviderFreshness,
   const core::Pose3DTO attach_offset{{0.5, 0.0, 0.25}, {0, 0, 0, 1}};
   const auto row = owner.LogicalSnapshot()->carried_object_attachments.front();
   EXPECT_EQ(row.pose_in_carrier_frame, attach_offset);
-  ASSERT_TRUE(row.grasp_lost_check.has_value());
-  EXPECT_EQ(row.grasp_lost_check->bound,
-            (core::CarriedObjectGraspLostBoundDTO{0.03, 0.26}));
-  EXPECT_EQ(row.grasp_lost_check->on_grasp_lost, std::optional(keyed));
+  EXPECT_EQ(row.on_grasp_lost, std::optional(keyed));
 
-  // A measured update moves the offset; the bound stays.
+  // A measured update moves the offset; the loss response stays.
   const auto expected = owner.CurrentProjectionRevision();
   const auto updated = owner.Commit(core::SceneTransactionRequestDTO{
       SceneRequestContext("grasp-bound-update", expected),
@@ -6696,7 +6674,7 @@ TEST(CanonicalEmptySceneOwnerProviderFreshness,
   ASSERT_TRUE(updated.success) << core::ErrorJson(*updated.error);
   const auto moved = owner.LogicalSnapshot()->carried_object_attachments.front();
   EXPECT_DOUBLE_EQ(moved.pose_in_carrier_frame.position_m.x_m, 0.51);
-  EXPECT_EQ(moved.grasp_lost_check, row.grasp_lost_check);
+  EXPECT_EQ(moved.on_grasp_lost, row.on_grasp_lost);
   EXPECT_NO_THROW(static_cast<void>(owner.VerifyIntegrity()));
 }
 

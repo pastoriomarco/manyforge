@@ -2,8 +2,8 @@
 // manyforge_behavior/resources/node_catalog.yaml. Do not edit.
 //
 // catalog_id: manyforge_builtin
-// content_version: 5.2.0
-// catalog_digest: sha256:e60871b4108a77c38f774b6b98b22b87678b90a6fb653459287ad2a935e0b9a9
+// content_version: 5.3.0
+// catalog_digest: sha256:b414bb39b43ae6e84619cd118905ad72c9629b1cc07546ba8db31b331ce65e76
 //
 // The authored parameters of a Program node, per catalog node kind (OD-470 (y)).
 // Producer: the Manager's L2 encoder, from the stored Program's node
@@ -204,16 +204,17 @@ table MotionPose {
 /// schema_types.motion_reference#pose.
 table MotionReferenceParameterPose {
   pose:MotionPose (required);
+  vertical_alignment:VerticalAlignment (omittable);
 }
 
 /// schema_types.motion_reference, json_tag "type".
 union MotionReferenceParameter {
-  component_frame:ComponentFrameReference,
+  component_frame:MotionComponentFrameReference,
   component_body:ComponentBodyReference,
-  scene_resource:SceneResourceReference,
+  scene_resource:MotionSceneResourceReference,
   runtime_object:RuntimeObjectReference,
   pose:MotionReferenceParameterPose,
-  cell_frame:CellFrameReference
+  cell_frame:MotionCellFrameReference
 }
 
 /// schema_types.cartesian_waypoint.
@@ -282,7 +283,8 @@ table SceneAttachCarriedObjectOnGraspLost {
   raise_alarm:bool = null (omittable);
   stop_motion:bool = null (omittable);
   set_key:NullableString (omittable);
-  detach:bool = null (omittable);
+  detach:bool = null (deprecated);
+  detach_on_overclose:bool = null (omittable);
 }
 
 /// schema_types.io_anomaly_reactions.
@@ -316,6 +318,13 @@ table GripperCommandPositionRequiredInputsItem {
   value:bool;
 }
 
+/// schema_types.part_held.
+table PartHeld {
+  min_position:double;
+  max_position:double;
+  expected_position:double;
+}
+
 /// schema_types.pose_offset.
 table PoseOffset {
   position_m:[double] (required, capacity: 3);
@@ -327,6 +336,13 @@ table AssistantQueryModelTemplateVariablesEntry {
   name:string (key, required);
   /// Program value of type bool | float64 | int64 | string | string_list.
   value:ProgramValue (required, json_bare);
+}
+
+/// schema_types.vertical_plane.
+table VerticalPlaneParameter {
+  include_straight_down:bool;
+  max_roll_deg:double;
+  roll_step_deg:double;
 }
 
 /// schema_types.pick_synthesis.
@@ -342,6 +358,7 @@ table PickSynthesisParameter {
   min_tcp_z_m:double = null (omittable);
   maximum_candidate_count:ulong = null (omittable);
   search_strategy:PickSearchStrategy = null (omittable);
+  vertical_plane:VerticalPlaneParameter (omittable);
 }
 
 /// schema_types.pick_motion_options.
@@ -649,10 +666,8 @@ table MotionProbeSearchDefaults {
 /// The catalog defaults of entries.scene.attach_carried_object (spread into its
 /// rows' `default` members, common.fbs `json_spread`).
 table SceneAttachCarriedObjectDefaults {
-  /// Catalog default of entries.scene.attach_carried_object.grasp_lost_translation_m.
-  grasp_lost_translation_m:double = null (nullable);
-  /// Catalog default of entries.scene.attach_carried_object.grasp_lost_rotation_rad.
-  grasp_lost_rotation_rad:double = null (nullable);
+  grasp_lost_translation_m:double = null (deprecated);
+  grasp_lost_rotation_rad:double = null (deprecated);
   /// Catalog default of entries.scene.attach_carried_object.on_grasp_lost.
   on_grasp_lost:SceneAttachCarriedObjectOnGraspLost (nullable);
 }
@@ -1282,11 +1297,9 @@ table SceneAttachCarriedObjectParameters {
   carrier_frame:ActiveTcpCarrierFrame (omittable);
   /// Required: a literal or a value source.
   touch_bodies:[ComponentBodyRef] (omittable, capacity: 256);
-  /// Catalog default: 0.03.
-  grasp_lost_translation_m:double = null (omittable);
-  /// Catalog default: 0.26.
-  grasp_lost_rotation_rad:double = null (omittable);
-  /// Catalog default: {"raise_alarm": true, "stop_motion": true, "set_key": null, "detach": true}.
+  grasp_lost_translation_m:double = null (deprecated);
+  grasp_lost_rotation_rad:double = null (deprecated);
+  /// Catalog default: {"raise_alarm": true, "stop_motion": true, "set_key": null}.
   on_grasp_lost:SceneAttachCarriedObjectOnGraspLost (omittable);
 }
 
@@ -1443,6 +1456,7 @@ table GripperCommandPositionParameters {
   dwell_while_held:WhileHeldTime = null (omittable);
   /// Catalog default: 5.0.
   completion_timeout_s:double = null (omittable);
+  part_held:PartHeld (omittable);
 }
 
 /// gripper.check_status (entries[gripper.check_status]).
@@ -1643,6 +1657,7 @@ table PlanningPlanPickSequenceParameters {
   collision_rules:[SequenceCollisionRule] (omittable, capacity: 64);
   /// Catalog default: "pause_for_operator".
   no_feasible_plan_policy:ConditionFailurePolicy = null (omittable);
+  tool_part_held:PartHeld (omittable);
 }
 
 /// planning.plan_place_sequence (entries[planning.plan_place_sequence]).

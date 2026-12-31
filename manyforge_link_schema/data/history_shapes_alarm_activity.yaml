@@ -371,12 +371,13 @@ shapes:
       error_reference: {type: string, presence: required, note: "the error reference of the same record (also the alarm's evidence)"}
 
   alarm_details.scene.carried_object_lost:
-    producers: ["HAC:3180-3194 (activation and immediate return, same details)"]
+    producers: ["HAC:4097-4114 (activation and immediate return, same details)"]
     members:
-      code: {type: string, presence: required, enum: [scene.carried_object_lost], note: "HAC:3181; scene_runtime_state_owner.cpp:807-808 kCarriedObjectLostRow.code (carried_object_lost.hpp:23-24)"}
-      event_id: {type: string, presence: required, note: "HAC:3182"}
-      full_text: {type: string, presence: required, note: "HAC:3183"}
-      signal_error: {type: string, presence: omittable, note: "HAC:3185-3186; only on a failed publication (scene_runtime_state_owner.cpp:823-829)"}
+      code: {type: string, presence: required, enum: [scene.carried_object_lost]}
+      event_id: {type: string, presence: required}
+      signal_error: {type: string, presence: omittable, note: "Signal publication failure code"}
+      error: {type: object, presence: required, ref: LinkError, note: "Gripper opening and held range"}
+      stop_error: {type: string, presence: omittable, note: "Carrier Stop failure code"}
 
   alarm_details.operator_alarms_acknowledged:
     producers: ["OAO:881-904"]

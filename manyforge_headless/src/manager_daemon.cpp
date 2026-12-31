@@ -101,6 +101,7 @@
 #include <cctype>
 #include <cerrno>
 #include <chrono>
+#include <cmath>
 #include <condition_variable>
 #include <deque>
 #include <cstdint>
@@ -2410,67 +2411,6 @@ CanonicalValue Pose(const core::Pose3DTO &value) {
   });
 }
 
-CanonicalValue SceneRuntimeFrame(
-    const core::ComponentSceneFrameRefDTO &value) {
-  return CanonicalValue(CanonicalValue::Object{
-      {"controllable_component_id",
-       CanonicalValue(value.controllable_component_id.value())},
-      {"frame_role_id", CanonicalValue(value.frame_role_id.value())},
-      {"kind", CanonicalValue("component")},
-      {"model_instance_id", CanonicalValue(value.model_instance_id.value())},
-  });
-}
-
-CanonicalValue SceneRuntimePoseDistanceValue(
-    const SceneRuntimePoseDistance &value) {
-  return CanonicalValue(CanonicalValue::Object{
-      {"rotation_rad", CanonicalValue(value.rotation_rad)},
-      {"translation_m", CanonicalValue(value.translation_m)},
-  });
-}
-
-void AppendSceneRuntimePoseMeasurement(
-    CanonicalValue::Object &row,
-    const SceneRuntimePoseMeasurement &measurement) {
-  if (measurement.holder) {
-    row.emplace_back(
-        "holder",
-        CanonicalValue(CanonicalValue::Object{
-            {"command_target_id",
-             CanonicalValue(measurement.holder->command_target_id.value())},
-            {"controllable_component_id",
-             CanonicalValue(
-                 measurement.holder->controllable_component_id.value())},
-            {"gripper_link", CanonicalValue(measurement.holder->gripper_link)},
-        }));
-  }
-  const auto measured_against = std::visit(
-      [](const auto &value) -> CanonicalValue {
-        using T = std::decay_t<decltype(value)>;
-        if constexpr (std::is_same_v<T, std::string>) {
-          return CanonicalValue(value);
-        } else {
-          return CanonicalValue(CanonicalValue::Object{
-              {"entity", CanonicalValue(value.entity)},
-              {"link", CanonicalValue(value.link)},
-          });
-        }
-      },
-      measurement.measured_against);
-  row.emplace_back("measured_against", measured_against);
-  row.emplace_back("frame", SceneRuntimeFrame(measurement.frame));
-  row.emplace_back("current_offset", Pose(measurement.current_offset));
-  if (measurement.source_header_frame_id) {
-    row.emplace_back("source_header_frame_id",
-                     CanonicalValue(*measurement.source_header_frame_id));
-  }
-  if (measurement.baseline_offset && measurement.drift) {
-    row.emplace_back("baseline_offset", Pose(*measurement.baseline_offset));
-    row.emplace_back("drift",
-                     SceneRuntimePoseDistanceValue(*measurement.drift));
-  }
-}
-
 CanonicalValue ScenePoseResponse(
     const core::ProjectionRevisionDTO &projection_revision,
     const std::vector<std::pair<core::SceneResourceId, core::Pose3DTO>>
@@ -3665,98 +3605,6 @@ public:
     return product_artifacts_.back().second;
   }
 
-  // Fixed pose of an attachment carrier frame in a source-local link of the
-  // carrier's model instance, plus the carrier's source link name. Only
-  // successful resolutions are cached.
-  [[nodiscard]] core::Result<SceneRuntimeReferenceLinkResolution>
-  CarrierInReferenceLink(const core::RetainedBundleId &retained_bundle_id,
-                         const core::ComponentSceneFrameRefDTO &carrier,
-                         const std::string &reference_link) const {
-    using Reply = core::Result<SceneRuntimeReferenceLinkResolution>;
-    const auto unresolved = [&] {
-      link::ErrorDetailsScenePoseT details;
-      details.reference_link = reference_link;
-      details.frame_role_id = carrier.frame_role_id.value();
-      details.model_instance_id = carrier.model_instance_id.value();
-      return core::MakeError("scene_runtime_pose_reference_unresolved",
-                             std::move(details));
-    };
-    const auto link_unknown = [&] {
-      link::ErrorDetailsScenePoseT details;
-      details.reference_link = reference_link;
-      return core::MakeError("scene_runtime_pose_reference_link_unknown",
-                             std::move(details));
-    };
-    const auto key = std::make_tuple(
-        retained_bundle_id.value(), carrier.controllable_component_id.value(),
-        carrier.model_instance_id.value(), carrier.frame_role_id.value(),
-        reference_link);
-    {
-      std::lock_guard lock(mutex_);
-      if (const auto cached = carrier_reference_poses_.find(key);
-          cached != carrier_reference_poses_.end())
-        return Reply::Ok(cached->second);
-    }
-    try {
-      const auto bundle = get_verified(retained_bundle_id);
-      if (bundle == nullptr) return Reply::Err(unresolved());
-      const auto &maps = bundle->value().compiled_products.symbol_role_maps;
-      if (maps.size() != 1U) return Reply::Err(unresolved());
-      const auto model_map =
-          deployment::FilesystemVerifiedRetainedModelMapSource(package_root_,
-                                                               activation_root_)
-              .get_verified({retained_bundle_id, maps.front().product_id});
-      if (!model_map.has_value()) return Reply::Err(unresolved());
-      std::vector<const std::string *> carrier_links;
-      for (const auto &path : model_map->frame_paths())
-        if (const auto *frame =
-                std::get_if<deployment::CompositionComponentModelFrame>(
-                    &path.terminal_frame);
-            frame != nullptr &&
-            frame->controllable_component_id ==
-                carrier.controllable_component_id &&
-            frame->model_instance_id == carrier.model_instance_id &&
-            frame->frame_role_id == carrier.frame_role_id)
-          carrier_links.push_back(&frame->compiled_frame_name);
-      std::vector<const std::string *> reference_links;
-      std::vector<const std::string *> carrier_source_links;
-      for (const auto &symbol : model_map->symbols())
-        if (symbol.source.model_instance_id == carrier.model_instance_id &&
-            symbol.source.kind == deployment::OccurrenceSymbolKind::kLink &&
-            symbol.source.scope_name.empty()) {
-          if (symbol.source.source_name == reference_link)
-            reference_links.push_back(&symbol.compiled_name);
-          if (carrier_links.size() == 1U &&
-              symbol.compiled_name == *carrier_links.front())
-            carrier_source_links.push_back(&symbol.source.source_name);
-        }
-      if (carrier_links.size() != 1U || reference_links.size() != 1U ||
-          carrier_source_links.size() != 1U)
-        return Reply::Err(link_unknown());
-      const auto &planning = bundle->value().compiled_products.planning_collision_model;
-      const auto urdf = get_verified(deployment::RetainedProductArtifactQuery{
-          retained_bundle_id, planning.product_id, planning.product_kind,
-          core::ArtifactRoleId("urdf")});
-      if (!urdf.has_value()) return Reply::Err(unresolved());
-      auto transform = SceneRuntimeFixedLinkTransform(
-          deployment::parse_model_documents_for_projection(urdf->bytes(),
-                                                           std::nullopt)
-              .urdf,
-          *reference_links.front(), *carrier_links.front());
-      if (!transform.ok())
-        return Reply::Err(transform.error());
-      SceneRuntimeReferenceLinkResolution result{
-          transform.value(), *carrier_source_links.front()};
-      std::lock_guard lock(mutex_);
-      if (carrier_reference_poses_.size() >= 16U)
-        carrier_reference_poses_.clear();
-      carrier_reference_poses_.emplace(key, result);
-      return Reply::Ok(std::move(result));
-    } catch (const std::exception &error) {
-      return Reply::Err(SceneRuntimeFailureFromException(unresolved(), error));
-    }
-  }
-
   /// The cell collision rule changes of applying `candidate` over `current`
   /// (the impact's `collision_rules`), resolved against each bundle's model
   /// map. Two candidate rules that hold one pair are refused with
@@ -3932,10 +3780,6 @@ private:
   mutable std::vector<std::pair<deployment::RetainedProductArtifactQuery,
                                 deployment::VerifiedRetainedProductArtifact>>
       product_artifacts_;
-  mutable std::map<std::tuple<std::string, std::string, std::string,
-                              std::string, std::string>,
-                   SceneRuntimeReferenceLinkResolution>
-      carrier_reference_poses_;
 };
 
 [[nodiscard]] bool HasConvergedKernelApplyOwner(
@@ -4103,12 +3947,6 @@ public:
         scene_runtime_pose_projector_(
             scene_owner_, admission_.cell_id(),
             [this] { return MintRequestKey(); },
-            [this](const core::RetainedBundleId &retained_bundle_id,
-                   const core::ComponentSceneFrameRefDTO &carrier,
-                   const std::string &reference_link) {
-              return verified_package_.CarrierInReferenceLink(
-                  retained_bundle_id, carrier, reference_link);
-            },
             [this](const SceneRuntimeCarriedObjectLoss &loss) {
               return RequestCarrierStop(loss);
             },
@@ -4630,6 +4468,7 @@ public:
           state = message.message_as_state()->state();
         else
           continue;
+        UpdateLostGrips(*state);
         const auto health = state->staging_projection()->health_revision();
         if (revision.has_value() && health > *revision) RequestApplyProgress();
         revision = health;
@@ -4901,6 +4740,7 @@ public:
         //    carried-object-lost Stops whose reply came.
         SettlePendingReplies(scene_pending_replies_, descriptors.data() + first_pending);
         SettleCarrierStops(descriptors.data() + first_stop);
+        CheckLostGrips();
         // 1. L2's scene element: every request the link thread handed over,
         //    in arrival order (the revision precedes each answer).
         PushSceneRevisionFact();
@@ -7522,82 +7362,6 @@ private:
                                                runtime_snapshot);
       auto payload_object =
           std::get<CanonicalValue::Object>(payload.storage());
-      const auto state = std::find_if(
-          payload_object.begin(), payload_object.end(), [](const auto &field) {
-            return field.first == "state";
-          });
-      if (state != payload_object.end() &&
-          runtime_snapshot.runtime_identity) {
-        auto state_object =
-            std::get<CanonicalValue::Object>(state->second.storage());
-        const auto sources = std::find_if(
-            state_object.begin(), state_object.end(), [](const auto &field) {
-              return field.first == "pose_sources";
-            });
-        if (sources != state_object.end()) {
-          auto rows =
-              std::get<CanonicalValue::Array>(sources->second.storage());
-          const auto text_field = [](const CanonicalValue::Object &object,
-                                     const std::string_view name)
-              -> const std::string * {
-            const auto field = std::find_if(
-                object.begin(), object.end(), [&](const auto &entry) {
-                  return entry.first == name;
-                });
-            return field != object.end() && field->second.is_string()
-                       ? &field->second.as_string()
-                       : nullptr;
-          };
-          const auto number_field = [](const CanonicalValue::Object &object,
-                                       const std::string_view name)
-              -> const double * {
-            const auto field = std::find_if(
-                object.begin(), object.end(), [&](const auto &entry) {
-                  return entry.first == name;
-                });
-            return field == object.end()
-                       ? nullptr
-                       : std::get_if<double>(&field->second.storage());
-          };
-          for (auto &source : rows) {
-            if (!source.is_object())
-              continue;
-            auto row = source.as_object();
-            const auto *source_id = text_field(row, "source_id");
-            const auto *object_id = text_field(row, "object_id");
-            const auto *policy_id = text_field(row, "policy_id");
-            const auto *source_epoch = text_field(row, "source_epoch");
-            const auto *source_epoch_order =
-                number_field(row, "source_epoch_order");
-            const auto *source_sequence = number_field(row, "source_sequence");
-            if (source_id == nullptr || object_id == nullptr ||
-                policy_id == nullptr || source_epoch == nullptr ||
-                source_epoch_order == nullptr || source_sequence == nullptr)
-              continue;
-            const PoseObservationKey key{*source_id, *object_id, *policy_id};
-            const auto replay = read.measured_replays.find(key);
-            if (replay == read.measured_replays.end())
-              continue;
-            const auto &observation = replay->second.observation;
-            if (replay->second.runtime_identity !=
-                    *runtime_snapshot.runtime_identity ||
-                observation.source_epoch != *source_epoch ||
-                static_cast<double>(observation.source_epoch_order) !=
-                    *source_epoch_order ||
-                static_cast<double>(observation.source_sequence) !=
-                    *source_sequence ||
-                !replay->second.application ||
-                !replay->second.application->valid() ||
-                !replay->second.application->pose_measurement)
-              continue;
-            AppendSceneRuntimePoseMeasurement(
-                row, *replay->second.application->pose_measurement);
-            source = CanonicalValue(std::move(row));
-          }
-          sources->second = CanonicalValue(std::move(rows));
-        }
-        state->second = CanonicalValue(std::move(state_object));
-      }
       CanonicalValue::Array joint_states;
       for (const auto &source : read.joint_states) {
         joint_states.emplace_back(CanonicalValue::Object{
@@ -8197,9 +7961,9 @@ private:
   }
 
   /// The host's ordinary command socket (`set_carried_object_lost`,
-  /// OD-537) and its observation socket (`read_stop`, OD-541).
+  /// OD-537) and its component socket (`read_stop`).
   static constexpr std::string_view kExecutionCommandSocket = "execution-command.sock";
-  static constexpr std::string_view kExecutionObservationSocket = "execution-observation.sock";
+  static constexpr std::string_view kExecutionComponentSocket = "execution-component.sock";
 
   /// One command on the host's socket `socket` (ExecutionCommand "MFXC" /
   /// ExecutionReply "MFXR", OD-470 (b): the host's one decoder): the verified
@@ -8600,7 +8364,7 @@ private:
   /// Planned application stop (OD-121 (7), (19); stop state model S17): one
   /// Halt on the Manager's urgent-control link (OD-541 (2): its Halt sender;
   /// RequestCarrierStop uses the same link), its acceptance waited for, then
-  /// one held `read_stop` on the host's observation socket (OD-541) with
+  /// one held `read_stop` on the host's component socket with
   /// `known_state: pending` (OD-499 (48), OD-214): the host answers when the
   /// Stop's state differs, on the Kernel's change; a `pending` answer reads
   /// again. No time limit (OD-187 (1), OD-306 (a)): the wait ends when the
@@ -8660,7 +8424,7 @@ private:
         read_stop.known_state = link::StopStatusState::pending;
         std::string read_reply;
         const auto &read = ExchangeExecutionCommand(
-            kExecutionObservationSocket, "Kernel Stop status", link::Command::read_stop,
+            kExecutionComponentSocket, "Kernel Stop status", link::Command::read_stop,
             &read_stop, read_reply, forced_end);
         if (!read.ok() || read.reply_type() != link::Reply::read_stop) {
           // The host answered the read with an error: the Stop's state
@@ -8801,6 +8565,13 @@ private:
             &transaction.operation)) {
       ClearCarriedObjectLost(attach->controllable_component_id,
                              attach->command_target_id);
+      // A departure can precede this commit by one host publication.
+      {
+        std::lock_guard lock(grip_mutex_);
+        if (lost_grips_.empty()) return;
+        check_grips_ = true;
+      }
+      WakeSceneLane();
     } else if (detached) {
       ClearCarriedObjectLost(detached->first, detached->second);
     }
@@ -8849,7 +8620,8 @@ private:
       if (!catalog.ok())
         return;
       for (const auto &row : catalog.value())
-        if (row.provider.profile == deployment::kSystemCarriedObjectProfile)
+        if (row.provider.profile == deployment::kSystemCarriedObjectProfile &&
+            row.resource_role_id.value() == deployment::kCarriedObjectLostResourceRole)
           ClearCarriedObjectLost(row.descriptor.signal_id.controllable_component_id,
                                  row.command_target_id);
     } catch (...) {
@@ -8864,8 +8636,7 @@ private:
         [](const SceneRuntimePoseApplicationStatus status) {
           return core::Result<SceneRuntimePoseApplicationResult>::Ok(
               SceneRuntimePoseApplicationResult{status, std::nullopt,
-                                                std::nullopt, std::nullopt,
-                                                std::nullopt});
+                                                std::nullopt, std::nullopt});
         };
     if (!observation.eligible ||
         observation.payload_quality != PoseSourceQuality::kGood || !acceptance.fresh) {
@@ -8903,8 +8674,7 @@ private:
             PoseObservationDisposition::kReplacedBuffered) {
       return no_application(SceneRuntimePoseApplicationStatus::kBuffered);
     }
-    if (policy != "continuous_unattached" && policy != "continuous" &&
-        policy != "continuous_relative_to_attached") {
+    if (policy != "continuous_unattached" && policy != "continuous") {
       link::ErrorDetailsScenePoseT details;
       details.policy_id = std::string(policy);
       return core::Result<SceneRuntimePoseApplicationResult>::Err(
@@ -8927,13 +8697,11 @@ private:
                           std::move(details)));
     }
 
-    auto application = scene_runtime_pose_projector_.Apply(
+    return scene_runtime_pose_projector_.Apply(
         bundle->value().capability_provider_bindings,
         bundle->retained_bundle_id(), bundle->value().cell_graph.graph_revision,
         observation, std::nullopt, policy,
         PoseDeadband(*bundle, observation.key));
-    RecordCarriedObjectLoss(application, observation.key.object_id);
-    return application;
   }
 
   void RecordCarriedObjectLoss(
@@ -8978,10 +8746,12 @@ private:
     const auto failure = [](core::ErrorDTO error) {
       return core::Result<BeforePlanningLatchResult>::Err(std::move(error));
     };
-    auto owner = scene_runtime_owner_.Snapshot();
-    if (owner.state != SceneInitializationState::kOpen ||
-        !owner.runtime_identity.has_value() ||
-        *owner.runtime_identity != runtime_identity) {
+    auto pose_sessions = scene_runtime_owner_.ReadPoseSessions();
+    const auto &owner = pose_sessions.owner;
+    if (!owner.runtime_identity.has_value() ||
+        *owner.runtime_identity != runtime_identity)
+      return failure(core::MakeError("scene_runtime_identity_changed"));
+    if (owner.state != SceneInitializationState::kOpen) {
       link::ErrorDetailsScenePoseT details;
       details.initialization_state = std::string(ToString(owner.state));
       return failure(core::MakeError("scene_runtime_pose_owner_not_open",
@@ -9030,7 +8800,6 @@ private:
       std::string apply_policy;
     };
     std::vector<LatchCandidate> candidates;
-    auto pose_sessions = scene_runtime_owner_.ReadPoseSessions();
     const auto &sessions = pose_sessions.sessions;
     auto &replays = pose_sessions.replays;
     const auto &provider_origins = pose_sessions.provider_origins;
@@ -9057,8 +8826,7 @@ private:
                                      binding.object_id, binding.policy_id};
         const auto policy = EffectivePosePolicy(*bundle, key);
         bool depends_on_source = policy == latch_policy;
-        if ((policy == "continuous_unattached" || policy == "continuous" ||
-             policy == "continuous_relative_to_attached") &&
+        if ((policy == "continuous_unattached" || policy == "continuous") &&
             object.provider_evidence) {
           const auto origin = provider_origins.find(key);
           depends_on_source =
@@ -9101,8 +8869,7 @@ private:
           return failure(core::MakeError(
               "scene_runtime_pose_observation_stale", std::move(details)));
         }
-        if (policy == "continuous_unattached" || policy == "continuous" ||
-            policy == "continuous_relative_to_attached") {
+        if (policy == "continuous_unattached" || policy == "continuous") {
           const auto replay = replays.find(key);
           // The current fresh sample whose application did not complete (for
           // example a carried-object loss that detached the object at this
@@ -9223,7 +8990,6 @@ private:
           bundle->value().cell_graph.graph_revision, candidate.observation,
           candidate.replay->application, candidate.apply_policy,
           PoseDeadband(*bundle, candidate.observation.key));
-      RecordCarriedObjectLoss(application, candidate.observation.key.object_id);
       if (!application.ok()) {
         try {
           publish_results();
@@ -9918,13 +9684,6 @@ private:
             command.kind == CommandKind::kSceneRuntimeLatchBetweenNodes;
         Require(command.expected_scene_runtime_identity.has_value(),
           "command.scene_runtime_latch", core::ProblemKind::incomplete);
-        const auto owner = scene_runtime_owner_.Snapshot();
-        if (!owner.runtime_identity.has_value() ||
-            *owner.runtime_identity !=
-                *command.expected_scene_runtime_identity) {
-          reply.Refuse(core::MakeError("scene_runtime_identity_changed"));
-          return false;
-        }
         const auto result = LatchBeforePlanningObservations(
             *command.expected_scene_runtime_identity,
             scene_owner_.CurrentProjectionRevision(),
@@ -10078,6 +9837,79 @@ private:
   // link held, a carried-object-lost Stop sent. Created in Run before the
   // lanes start.
   FileDescriptor scene_lane_wake_fd_;
+
+  struct LostGrip {
+    std::string bundle, component, target;
+    std::uint64_t command;
+    double opening, minimum, maximum;
+    bool overclosed{};
+    bool operator==(const LostGrip &) const = default;
+  };
+  std::mutex grip_mutex_;
+  std::vector<LostGrip> lost_grips_;
+  bool check_grips_{};
+  // Scene lane only. Keep at most one entry per matching current attachment.
+  using ReportedGrip = std::tuple<std::string, std::string, std::uint64_t>;
+  std::set<ReportedGrip> reported_grips_;
+
+  void UpdateLostGrips(const link::ExecutionEventState &state) {
+    std::vector<LostGrip> next;
+    if (const auto *rows = state.lost_grips()) {
+      for (const auto *row : *rows) {
+        Require(row->command_id() && std::isfinite(row->opening()) &&
+                    std::isfinite(row->minimum()) && std::isfinite(row->maximum()) &&
+                    row->minimum() < row->maximum() &&
+                    (row->opening() < row->minimum() || row->opening() > row->maximum()),
+                "lost_grips", core::ProblemKind::invalid_value);
+        next.push_back({row->retained_bundle_id()->str(), row->component()->str(),
+                        row->target()->str(), row->command_id(), row->opening(),
+                        row->minimum(), row->maximum(), row->overclosed()});
+      }
+    }
+    {
+      std::lock_guard lock(grip_mutex_);
+      if (next == lost_grips_) return;
+      lost_grips_.swap(next);
+      check_grips_ = true;
+    }
+    WakeSceneLane();
+  }
+
+  void CheckLostGrips() {
+    std::vector<LostGrip> current;
+    {
+      std::lock_guard lock(grip_mutex_);
+      if (!check_grips_) return;
+      check_grips_ = false;
+      current = lost_grips_;
+    }
+    if (current.empty()) {
+      reported_grips_.clear();
+      return;
+    }
+    const auto view = detail::LiveSceneOwnerView(scene_owner_);
+    if (!view) {
+      std::lock_guard lock(grip_mutex_);
+      check_grips_ = true;
+      return;
+    }
+    const auto &[projection, scene] = *view;
+    std::set<ReportedGrip> reported;
+    for (const auto &row : current) {
+      if (row.bundle != projection.retained_bundle_id.value()) continue;
+      for (const auto &attachment : scene->carried_object_attachments) {
+        if (attachment.controllable_component_id.value() != row.component ||
+            attachment.command_target_id.value() != row.target) continue;
+        const auto [key, inserted] = reported.emplace(
+            row.bundle, attachment.carried_object_attachment_id.value(), row.command);
+        if (!inserted || reported_grips_.contains(*key)) continue;
+        auto result = scene_runtime_pose_projector_.GripperOpeningLost(
+            attachment, projection, row.opening, row.minimum, row.maximum, row.overclosed);
+        RecordCarriedObjectLoss(result, attachment.scene_resource_id.value());
+      }
+    }
+    reported_grips_.swap(reported);
+  }
   // The command lane's wake (WakeCommandLane): a one-shot request handed
   // over, a run-start answer handed back.
   FileDescriptor command_lane_wake_fd_;

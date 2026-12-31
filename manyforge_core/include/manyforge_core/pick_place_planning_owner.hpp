@@ -52,6 +52,7 @@ struct PickCandidateSynthesisIntentDTO final {
   std::optional<double> min_tcp_z_m;
   std::size_t maximum_candidate_count{4096U};
   PickCandidateSearchStrategyDTO search_strategy{PickCandidateSearchStrategyDTO::kFirstFeasible};
+  std::optional<VerticalPlaneDTO> vertical_plane{};
 };
 
 /// Caller-owned pick-planning intent. All four operations remain ordinary
@@ -97,6 +98,10 @@ struct PickPlacePlanningResultDTO final {
   /// plan with its exact owner-private evidence.
   std::optional<PickPoseCandidateDTO> last_attempted_pick_candidate;
   std::optional<PickPlacePlanDTO> plan;
+  // The host selects the first blocking pair when writing the failed result.
+  // Only the two relevant objects leave the host.
+  std::shared_ptr<const LogicalSceneSnapshotDTO> failed_pick_scene{};
+  std::size_t candidate_count{};
 };
 
 /// Stateless addressed planning owner. It resolves the exact arm/tool

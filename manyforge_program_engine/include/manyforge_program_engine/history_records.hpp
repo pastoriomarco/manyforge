@@ -71,6 +71,7 @@
 // bytes are the Manager's canonical writer over that typed record.
 
 #include "manyforge_program_engine/clock.hpp"
+#include "manyforge_program_engine/operation_intent.hpp"
 #include "manyforge_program_engine/event_loop.hpp"
 #include "manyforge_program_engine/types.hpp"
 
@@ -135,6 +136,56 @@ struct TriggerAnswerFacts {
   TriggerAnswer answer;
 };
 
+/// Keep only the rejected configuration for the asynchronous writer. The
+/// planning result that carried it can be released with the request.
+struct SavedPickEvidence;
+[[nodiscard]] std::shared_ptr<const SavedPickEvidence> KeepPickEvidence(const link::PickEvidence &evidence);
+
+/// One immutable copy per run, shared with the asynchronous records writer.
+struct AppliedModelFacts {
+  std::string graph_revision;
+  std::string retained_bundle_id;
+};
+
+struct RejectedPoseFacts {
+  std::string component_id;
+  intent::JointGoal joints;
+  std::optional<std::uint64_t> candidate_index;
+  std::optional<link::PickCandidateStage> stage;
+  struct GripperPositions {
+    std::vector<std::string> joint_names;
+    std::vector<double> positions_si;
+  };
+  std::optional<GripperPositions> gripper_joints;
+};
+
+/// Only History carries the additional gripper sample. The live audit is
+/// sized from Program targets, which may omit a mounted gripper.
+template <class Arena>
+[[nodiscard]] const link::RejectedPoseIn *RejectedPoseView(
+    Arena &arena, const RejectedPoseFacts &pose, bool include_gripper) {
+  auto *view = arena.template Make<link::RejectedPoseIn>(1U);
+  const auto fill = [&](auto &out, const auto &names, auto &values, const auto &positions) {
+    auto *texts = arena.template Make<std::string_view>(names.size());
+    for (std::size_t i = 0; i < names.size(); ++i) texts[i] = names[i];
+    out.joint_names = {texts, names.size()};
+    values = {positions.data(), positions.size()};
+  };
+  view->component_id = pose.component_id;
+  auto *arm = arena.template Make<link::RejectedJointPositionsIn>(1U);
+  fill(*arm, pose.joints.joint_names, arm->positions_rad, pose.joints.positions_rad);
+  view->joints = arm;
+  if (include_gripper && pose.gripper_joints) {
+    auto *tool = arena.template Make<link::RejectedGripperPositionsIn>(1U);
+    fill(*tool, pose.gripper_joints->joint_names, tool->positions_si, pose.gripper_joints->positions_si);
+    view->gripper_joints = tool;
+  }
+  view->candidate_index = pose.candidate_index;
+  view->stage = pose.stage;
+  return view;
+}
+[[nodiscard]] std::shared_ptr<const RejectedPoseFacts> KeepRejectedPose(const link::RejectedPose &pose);
+
 /// One finished node attempt (the facts of models.py
 /// ProgramNodeAttemptFacts, plus v3's).
 struct AttemptRecordFacts {
@@ -159,6 +210,10 @@ struct AttemptRecordFacts {
   /// none did. Its batch entry carries it; the flight recorder does not (as
   /// `detail`).
   std::optional<std::string> blend_joined_into;
+  /// The batch owns this fact, outside the lean error and flight recorder.
+  std::shared_ptr<const RejectedPoseFacts> rejected_pose;
+  std::shared_ptr<const SavedPickEvidence> pick_evidence{};
+  std::shared_ptr<const AppliedModelFacts> applied_model{};
   /// OD-505 (71): the attempt's deciding F4 (an OperationAssessmentValue in
   /// its verified message), absent when it had none. Its batch entry carries
   /// it typed (p4.fbs `assessment`); the flight recorder does not keep it.
@@ -200,8 +255,8 @@ struct RunFinishedFacts {
 /// One runtime-control audit event (RunOwner::Audit, runtime_controls.py
 /// `_event`; p2.fbs P2AuditEvent): its revision and its typed facts, one
 /// alternative per P2AuditFacts arm in union order (`facts.index() + 1` is the
-/// arm). The run owner keeps it; P2's audit and P4's run event are filled
-/// from it (AuditFactsIn; OD-487 item 23).
+/// arm). The run owner keeps it. P2 and P4 share the facts (OD-487 item
+/// 23) except the P2-only move warning. History records the attempt.
 struct AuditEvent {
   struct RecoveryActionApplied {
     std::string offer_id;
@@ -251,11 +306,25 @@ struct AuditEvent {
     std::string node_instance_id;
     std::uint64_t retry_count{0U};
   };
+  struct MotionFailed {
+    std::string node_instance_id;
+    std::uint64_t node_attempt_id{0U};
+    std::optional<std::string> scene_resource_id;
+    TypedError error;
+    std::optional<std::uint64_t> retry_number;
+    std::optional<std::uint64_t> retry_limit;
+    std::shared_ptr<const RejectedPoseFacts> rejected_pose{};
+  };
   using Facts = std::variant<RecoveryActionApplied, HaltResumed, ManualResultStaged, OperatorChoiceAnswered,
-                             HeldFailureResolutionRefused, MockSimulation, RuntimeControlsReset, NodeRetry>;
+                             HeldFailureResolutionRefused, MockSimulation, RuntimeControlsReset, NodeRetry, MotionFailed>;
 
   std::uint64_t event_revision{0U};
   Facts facts;
+
+  [[nodiscard]] const link::LinkError *error() const noexcept {
+    const auto *failed = std::get_if<MotionFailed>(&facts);
+    return failed != nullptr ? &failed->error.error() : nullptr;
+  }
 
   /// Its P2AuditFacts arm.
   [[nodiscard]] link::P2AuditFacts kind() const noexcept {
@@ -265,8 +334,10 @@ struct AuditEvent {
 
 /// The audit event's P2 facts input (`P2Audit*In`, the arm of `event.kind()`),
 /// its views into `event`; `arena`: the frame's input storage (`Make<T>(n)`).
+/// `error` is the frame's copy of event.error(), null for other events.
 template <class Arena>
-[[nodiscard]] link::UnionIn<link::P2AuditFacts> AuditFactsIn(Arena &arena, const AuditEvent &event);
+[[nodiscard]] link::UnionIn<link::P2AuditFacts> AuditFactsIn(Arena &arena, const AuditEvent &event,
+                                                            const link::LinkErrorIn *error);
 
 /// A joined path's failing check (planning_failure details): where it failed,
 /// which check, and its measured and allowed values (m/s, m or rad).
@@ -826,10 +897,11 @@ template <class T>
 }  // namespace audit_detail
 
 template <class Arena>
-link::UnionIn<link::P2AuditFacts> AuditFactsIn(Arena &arena, const AuditEvent &event) {
+link::UnionIn<link::P2AuditFacts> AuditFactsIn(Arena &arena, const AuditEvent &event,
+                                                            const link::LinkErrorIn *error) {
   using E = AuditEvent;
   return std::visit(
-      [&arena](const auto &facts) -> link::UnionIn<link::P2AuditFacts> {
+      [&arena, error](const auto &facts) -> link::UnionIn<link::P2AuditFacts> {
         using F = std::decay_t<decltype(facts)>;
         if constexpr (std::is_same_v<F, E::RecoveryActionApplied>) {
           auto *in = arena.template Make<link::P2AuditRecoveryActionAppliedIn>(1U);
@@ -881,12 +953,22 @@ link::UnionIn<link::P2AuditFacts> AuditFactsIn(Arena &arena, const AuditEvent &e
           in->source_label = audit_detail::ViewOf(facts.source_label);
           in->action_id = facts.action_id;
           return {link::P2AuditFacts::program_runtime_controls_reset, in};
-        } else {
-          static_assert(std::is_same_v<F, E::NodeRetry>);
+        } else if constexpr (std::is_same_v<F, E::NodeRetry>) {
           auto *in = arena.template Make<link::P2AuditNodeRetryIn>(1U);
           in->node_instance_id = facts.node_instance_id;
           in->retry_count = facts.retry_count;
           return {link::P2AuditFacts::program_node_retry, in};
+        } else {
+          static_assert(std::is_same_v<F, E::MotionFailed>);
+          auto *in = arena.template Make<link::P2AuditMotionFailedIn>(1U);
+          in->node_instance_id = facts.node_instance_id;
+          in->node_attempt_id = facts.node_attempt_id;
+          in->scene_resource_id = audit_detail::ViewOf(facts.scene_resource_id);
+          in->error = error;
+          in->retry_number = facts.retry_number;
+          in->retry_limit = facts.retry_limit;
+          if (facts.rejected_pose) in->rejected_pose = RejectedPoseView(arena, *facts.rejected_pose, false);
+          return {link::P2AuditFacts::program_motion_failed, in};
         }
       },
       event.facts);

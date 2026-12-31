@@ -319,6 +319,8 @@ struct Arms {
       return {C::apply_operation_recovery, A::NONE, R::target_apply_operation_recovery};
     case L1Request::target_apply_operation_recovery_query:
       return {C::apply_operation_recovery, A::NONE, R::target_apply_operation_recovery_query};
+    case L1Request::target_close_operation:
+      return {C::close_operation, A::NONE, R::target_close_operation};
     case L1Request::target_gripper_command:
       return {C::NONE, A::target_gripper_command, R::target_gripper_command};
     case L1Request::target_query_target: return {C::query_target, A::NONE, R::target_query_target};
@@ -572,6 +574,10 @@ struct MotionSummary {
     grasp_error = Error("grasp_not_confirmed", core::ErrorReason::grasp_stall_window_not_reached);
   }
   const auto operation = typed_values::WriteOperationState(fbb, state);
+  const auto rejected = outcome == link::MotionOutcome::failed && !end.blend_committed &&
+                                !grasp_error && summary.terminal_error != nullptr
+                            ? typed_values::WriteRejectedPose(fbb, *summary.terminal_error)
+                            : Offset<link::RejectedPose>{};
   const auto terminal_error = summary.terminal_error != nullptr
                                   ? typed_values::WriteLinkError(fbb, *summary.terminal_error)
                                   : Offset<link::LinkError>{};
@@ -592,6 +598,7 @@ struct MotionSummary {
   result.add_resident(end.resident);
   result.add_state(StateNameOf(state.state));
   if (!terminal_error.IsNull()) result.add_terminal_error(terminal_error);
+  if (!rejected.IsNull()) result.add_rejected_pose(rejected);
   if (!stop_pose.IsNull()) result.add_stop_pose(stop_pose);
   if (finish.grasp_confirmed) result.add_grasp_confirmed(*finish.grasp_confirmed);
   if (!error.IsNull()) result.add_error(error);
@@ -1313,6 +1320,9 @@ void EngineElements::ServeToday(const RoutedRequest &request, Reply reply, const
     mock_simulation = std::get<Offset<link::StartMockIoNodeSimulationReply>>(started);
     mock = true;
   }
+  // The Scene has already been replaced, even if the TCP reset itself fails.
+  const auto *reset = frame.body_as_run_reset_active_tcp();
+  if (reset && reset->scene_reloaded().value_or(false)) host_.ClosePerceptionRun(true);
   auto outcome = host_.Run(type, body, request.row->lane, encoder.builder(), stop);
   if (const auto *refusal = std::get_if<ReplyRefusal>(&outcome)) {
     RefuseStarted(reply, mock_simulation, refusal->error);
@@ -1931,10 +1941,7 @@ bool EngineElements::FinishBlend(const std::uint64_t id) {
           if (const auto *missed = confirm ? confirm->MissedNode() : nullptr) node = missed->node_instance_id;
         }
         if (facts_.blend_status) {
-          link::P2BlendReasonT reason;
-          reason.code = code;
-          reason.node_instance_id = node;
-          facts_.blend_status(id, link::P2BlendStatus::will_stop_exactly, std::move(reason));
+          facts_.blend_status(id, link::P2BlendStatus::will_stop_exactly, engine_facts::BlendReason{code, node});
         }
         if (facts_.blend_not_possible)
           facts_.blend_not_possible(id, code, node, refusal);
@@ -2483,7 +2490,7 @@ void EngineElements::CloseRun(const RoutedRequest &request, Reply reply, const s
   host_.ReleaseRunRuleWatches(run);
   EndRunMocks(run);
   facts_.close_run(run);
-  host_.ClosePerceptionRun();
+  host_.ClosePerceptionRun(false);
   if (router_ != nullptr) router_->CloseRun(run);
   auto &encoder = AnswerEncoder();
   encoder.Begin();

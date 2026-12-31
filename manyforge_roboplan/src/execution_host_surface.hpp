@@ -125,8 +125,9 @@ private:
   std::condition_variable reads_done_;
   ExecutionCommandSurface *surface_{};
   std::size_t reads_{};
-  /// The state after the hand-off (its last read), packed on each read.
-  std::optional<link::ExecutionEventStateT> frozen_;
+  /// The state after the hand-off (its last read), a finished message; empty:
+  /// none.
+  flatbuffers::DetachedBuffer frozen_;
 };
 
 struct ManagedExecutionSurfaceControl final {
@@ -515,14 +516,10 @@ private:
   };
   static StopReader &ThreadStopReader();
 
-  /// `read_stop` (observation socket, OD-537): the Stop's status. A held
+  /// `read_stop` (component socket): the Stop's status. A held
   /// read (OD-499 (48): the command names the state the client knows) whose
   /// Stop is still in that state is not answered here: `hold` is set and the
   /// caller hands the connection to the held Stop reads (HoldStopRead).
-  // W2-STOP-1: OD-541 removes the held Stop reads with the Stop socket, but
-  // the Manager's planned-stop wait (manager_daemon.cpp
-  // RequestPlannedStopAndWait) has no other home for them; kept, served from
-  // the observation socket, until the maintainer decides.
   [[nodiscard]] ReplyOutcome
   ReadStop(const Command &command,
            core::ResourceAddressedExecutionKernel &addressed_kernel, flatbuffers::FlatBufferBuilder &fbb,
@@ -531,11 +528,11 @@ private:
   /// Held Stop reads (OD-499 (48), OD-214): a `read_stop` naming the state
   /// its client knows is answered once the Stop's state differs from it,
   /// woken by the Kernel's change signal, with no time limit; it ends when
-  /// its connection closes or the host stops. The observation lane hands the
+  /// its connection closes or the host stops. The component lane hands the
   /// connection over (memory only, under `mutex`) and is free at once; the
   /// held reads' own thread answers them. At most
-  /// kObservationLaneClientCapacity are held (C3, C16: one per connection
-  /// the observation lane holds); a read beyond is answered
+  /// kComponentLaneClientCapacity reads can be outstanding. Further
+  /// requests that would need to wait receive
   /// `execution_command_lane_busy`.
   struct HeldStopRead final {
     FileDescriptor client;
@@ -544,7 +541,7 @@ private:
   };
   struct HeldStopReads final {
     std::mutex mutex;
-    /// Handed over by the observation lane, not yet taken by the held reads' thread.
+    /// Handed over by the component lane, not yet taken by the held reads' thread.
     std::vector<HeldStopRead> handed;
     /// Handed and held; read by the change-signal waiter, which wakes the
     /// held reads' thread only while one is held.
@@ -552,8 +549,8 @@ private:
     /// The held reads' thread's wake: a hand-over, a change, the host's stop.
     FileDescriptor wake{::eventfd(0U, EFD_CLOEXEC | EFD_NONBLOCK)};
   };
-  /// The observation lane's hand-over; false when
-  /// kObservationLaneClientCapacity reads are already held (the client is
+  /// The component lane's hand-over; false when
+  /// kComponentLaneClientCapacity reads are already held (the client is
   /// then still the caller's).
   [[nodiscard]] bool HoldStopRead(FileDescriptor &client, core::StopEventId event_id, bool known_complete);
   void WakeHeldStopReads() noexcept;
@@ -734,13 +731,12 @@ private:
   ///   hand-off to the runtime-scale lane. They never take the composition
   ///   lock, so neither planning, an Apply nor a component request delays
   ///   them. Each request is a bounded in-memory step.
-  /// - Observation socket: observation sessions, the volatile trace, and
-  ///   (OD-537) Stop status and the read, cancel and release of one planning
-  ///   job, memory only from the stable Kernel and the job table.
-  /// - Component socket: component actions (plain and recover-enable), their
-  ///   recovery preflight, the component model and the operator-alarm
-  ///   attention heartbeat. Its own thread, one request at a time; it
-  ///   takes the composition only by try_lock, so an Apply never delays it.
+  /// - Observation socket: observation sessions and the volatile trace.
+  /// - Component socket: Stop status and planning-job control read the
+  ///   stable Kernel and job table directly. Unchanged Stop reads move
+  ///   to the held reads thread. Component actions, recovery preflight,
+  ///   the component model and operator-alarm attention share this lane.
+  ///   It takes the composition only by try_lock.
   /// - Ordinary socket: operation controls (Reset,
   ///   acknowledgement), events, reads, Program selection and capture, cell
   ///   admission and recovery. It never waits for planning, submission
@@ -749,7 +745,7 @@ private:
   /// - Submission-ordered lane: requests whose Kernel entry takes submission
   ///   ordering (IsSubmissionOrdered), pick/place planning jobs among them:
   ///   their client is answered at accept, the outcome is read from the job
-  ///   table (PlanningJobTable) on the observation socket. One worker,
+  ///   table (PlanningJobTable) on the component socket. One worker,
   ///   FIFO in accept order, one in flight, as the single ordinary lane
   ///   executed them before.
   /// - Scene-read lane: projections that first read the live Scene revision
@@ -757,11 +753,12 @@ private:
   /// - Output lane: `set_io_output`, manual and Program alike. One worker,
   ///   FIFO in accept order, one in flight; the Kernel admits each write
   ///   when it starts, and a started write completes.
+  /// - Motion-trace lane: ordinary requests copy the volatile ring under
+  ///   its lock, then encode and write the snapshot on a dedicated worker.
   ///
   /// Cross-lane fences: Reset and recovery name the exact operation
   /// revision, or Stop id and generation they act on, and their clients issue
-  /// them only after reading that state
-  /// on the observation or component socket. A stale name is refused (the Program
+  /// them only after reading that state. A stale name is refused (the Program
   /// owner also refuses a cycle Reset while its Stop is not terminal); a
   /// Kernel Reset of a participant still stopping hard-stops it first, so no
   /// ordering of the sockets lets Reset restart motion or release a newer Stop. Alarm
@@ -819,7 +816,7 @@ private:
 
   /// Pick/place planning jobs (OD-213 (1)). A job is accepted at once and
   /// planned on the submission-ordered lane; read, cancel and release are
-  /// served on the observation socket, memory only (on the ordinary socket a
+  /// served on the component socket, memory only (on the ordinary socket a
   /// value publication waiting for the submission lock can hold them for a
   /// whole plan). A Stop never reaches a job; a Program Reset claim, a reset-position
   /// move and an accepted Reset preempt every job (their own reasons, as for
@@ -862,6 +859,8 @@ private:
     FileDescriptor fd;
     /// Reader thread only: the producer's Hello arrived (C22).
     bool hello_seen{};
+    /// Reader thread only: closed in a planned stop, no longer read.
+    bool ended{};
   };
 
   /// Startup (C16, C17, OD-541 (2)): the link's measured socket buffers
@@ -937,6 +936,11 @@ private:
   HeldStopReads held_stop_reads_;
   /// OD-541: Manager, Headless, engine (UrgentProducer order).
   std::array<UrgentLink, 3> urgent_links_;
+  /// Reader thread only: the Stop event of the Manager's own Halt. It halts
+  /// only to stop the application; once that Stop is complete with everything
+  /// stopped, the Program engine exits before this host.
+  std::optional<core::StopEventId> planned_stop_;
+  [[nodiscard]] bool PlannedStopComplete() const;
   /// Only the urgent reader fills this reply. Each frame is encoded before
   /// it reads the next command, including an exact replay.
   core::UrgentProgramSelection urgent_acceptance_;
@@ -979,7 +983,7 @@ private:
   [[nodiscard]] engine_facts::RunScopeRead ReadRunScope() const;
   [[nodiscard]] std::optional<core::StopEventStatusDTO> EngineFactStop(std::uint64_t event_id) const;
   [[nodiscard]] std::vector<engine_facts::OperationRead>
-  EngineFactOperations(const std::vector<std::uint64_t> &operation_ids);
+  EngineFactOperations(const std::vector<std::uint64_t> &operation_ids) const;
   [[nodiscard]] std::vector<core::IoRuleStateFactDTO> EngineFactRuleStates() const;
   [[nodiscard]] std::optional<engine_facts::SystemValuesRead> EngineFactSystemValues() const;
   [[nodiscard]] std::vector<engine_facts::JobRead> EngineFactJobs() const;
@@ -988,15 +992,6 @@ private:
   /// released, under the gripper's own mutex.
   [[nodiscard]] std::optional<std::vector<engine_facts::GripperStatusRead>>
   EngineFactGripperStatuses() const;
-  /// F4's recovery part per operation, read again only when the operation's
-  /// revision or Stop changed or a participant published a newer
-  /// assessment (OD-396). Publisher thread only.
-  struct EngineFactRecovery {
-    std::uint64_t operation_revision{};
-    std::optional<std::uint64_t> stop_event_id;
-    core::OperationRecoveryProjectionDTO recovery;
-  };
-  std::map<std::uint64_t, EngineFactRecovery> engine_fact_recovery_;
 
   /// L1's facts publisher (S1.6): publishes the facts into the link's queue
   /// and sequences the router's results with them (R1, R3, R4). Declared
@@ -1120,7 +1115,7 @@ private:
     engine_elements::PerceptionAccess Perception(
         const std::string &component_id, bool at_once) noexcept override;
     engine_elements::PerceptionScene &PerceptionSceneOwner() noexcept override { return scene_owner_; }
-    void ClosePerceptionRun() noexcept override;
+    void ClosePerceptionRun(bool scene_reloaded) noexcept override;
 
    private:
     /// What `open_run` registered: the verified Binding (the pneumatic

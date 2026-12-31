@@ -156,3 +156,32 @@ def test_template_rejects_dynamic_collision_rules():
             result_key="trial.result",
             touch_bodies=[{"component_id": "tool", "collision_body_id": "fingers"}],
         )
+
+
+def test_vertical_plane_is_forwarded_only_to_the_pick_planner():
+    parameters = _parameters("pick")
+    plane = {"include_straight_down": True, "max_roll_deg": 10.0, "roll_step_deg": 2.0}
+    parameters["synthesis"] = {"vertical_plane": plane}
+    subtree = build_pick_place_subtree(
+        "pick", instance_id="pick", parameters=parameters, value_sources={},
+        result_key="trial.result", touch_bodies=[{"component_id": "tool", "collision_body_id": "fingers"}],
+        wrapper_fields={},
+    )
+    assert [child["node_id"] for child in subtree["children"]
+            if "synthesis" in child["parameters"]] == ["planning.plan_pick_sequence"]
+    assert subtree["children"][0]["parameters"]["synthesis"]["vertical_plane"] == plane
+
+
+def test_pick_range_reaches_planner_and_close_without_changing_drive_target():
+    parameters = _parameters("pick")
+    parameters["tool_position"] = {"kind": "angular_rad", "value_rad": 0.0}
+    held = {"min_position": 0.11, "max_position": 0.17, "expected_position": 0.117}
+    parameters["tool_part_held"] = held
+    tree = build_pick_place_subtree(
+        "pick", instance_id="pick", parameters=parameters, value_sources={},
+        result_key="trial.result", touch_bodies=[{"component_id": "tool", "collision_body_id": "pads"}],
+    )
+    plan, _, _, close, *_ = tree["children"]
+    assert plan["parameters"]["tool_position"] == parameters["tool_position"]
+    assert plan["parameters"]["tool_part_held"] == close["parameters"]["part_held"] == held
+    assert close["value_sources"]["position"]["field"] == "tool_position"

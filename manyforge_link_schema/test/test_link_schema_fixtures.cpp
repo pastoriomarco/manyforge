@@ -31,6 +31,8 @@ const std::map<std::string, std::pair<std::string, std::string>> kL1Rows{
     {"apply_operation_recovery_refused", {"L1Result", "target_apply_operation_recovery"}},
     {"cell_admission_acquire_claim", {"L1Result", "run_cell_admission_acquire"}},
     {"cell_admission_release", {"L1Result", "run_cell_admission_release"}},
+    {"close_operation_accepted", {"L1Result", "target_close_operation"}},
+    {"close_operation_refused", {"L1Result", "target_close_operation"}},
     {"motion_interrupted_resident", {"L1Result", "target_submit"}},
     {"motion_interrupted_retired", {"L1Result", "target_submit"}},
     {"motion_succeeded", {"L1Result", "target_submit"}},
@@ -99,7 +101,7 @@ TEST(LinkSchemaFixtures, L1RealProducerFramesRoundTrip) {
     EXPECT_EQ(back, canonical) << kind;
     ++converted;
   }
-  EXPECT_EQ(converted + defects, 75U);
+  EXPECT_EQ(converted + defects, 77U);
   EXPECT_EQ(defects, 0U);
 }
 

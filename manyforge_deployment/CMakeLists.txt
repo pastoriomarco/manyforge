@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.14)
-project(manyforge_deployment VERSION 0.5.0 LANGUAGES CXX)
+project(manyforge_deployment VERSION 0.5.1 LANGUAGES CXX)
 
 if(CMAKE_CONFIGURATION_TYPES)
   message(FATAL_ERROR
@@ -627,7 +627,7 @@ else()
     "${MANYFORGE_CORE_INCLUDE_DIR}"
     "${MANYFORGE_CONTENT_IDENTITY_SOURCE_DIR}/include")
   target_link_libraries(manyforge_deployment_runtime_contract_codec PUBLIC
-    manyforge::content_identity manyforge::link_schema_object_api
+    manyforge::content_identity manyforge::link_schema
     manyforge::link_schema_canonical)
   set(MANYFORGE_RUNTIME_CONTRACT_CODEC_TARGET
     manyforge_deployment_runtime_contract_codec)
@@ -939,7 +939,7 @@ target_link_libraries(
   manyforge_generate_canonical_empty_package PRIVATE
   manyforge_deployment_canonical_package_generator
   manyforge::deployment_admission
-  manyforge::link_schema_object_api)
+  manyforge::link_schema)
 
 option(BUILD_TESTING "Build unit tests" ON)
 if(BUILD_TESTING)
@@ -1041,7 +1041,7 @@ if(BUILD_TESTING)
       "${CMAKE_CURRENT_SOURCE_DIR}/include"
       "${MANYFORGE_CORE_INCLUDE_DIR}"
       "${MANYFORGE_CONTENT_IDENTITY_SOURCE_DIR}/include")
-    target_link_libraries(${target} PRIVATE manyforge::link_schema_object_api)
+    target_link_libraries(${target} PRIVATE manyforge::link_schema)
     set_target_properties(${target} PROPERTIES
       CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
   endfunction()

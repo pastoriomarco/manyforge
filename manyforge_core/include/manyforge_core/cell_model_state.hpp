@@ -1,6 +1,7 @@
 #pragma once
 
 #include <atomic>
+#include <manyforge_core/types/preview_tool_position.hpp>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
@@ -10,6 +11,7 @@
 #include <manyforge_core/types/strong_id.hpp>
 #include <manyforge_core/types/trajectory_dto.hpp>
 #include <memory>
+#include <optional>
 #include <span>
 #include <string>
 #include <string_view>
@@ -25,12 +27,20 @@ struct CellModelStateSource final {
   /// The component's stream-stale condition (the one that faults it). Empty:
   /// the component declares no stream, and its state is never stale.
   std::shared_ptr<const ComponentStreamStaleFlag> stream_stale{};
+  /// Only for a gripper selected by the retained flange binding.
+  std::optional<ControllableComponentId> gripper_of{};
 };
 
 /// Every component of the cell that publishes model coordinates (robots and
 /// model-backed grippers). One list serves every robot: a consumer binds it
 /// to its own coordinate vector and its own coordinates drop out.
 using CellModelStateSources = std::vector<CellModelStateSource>;
+
+/// Recover the complete mounted gripper from a rejected sample by name.
+/// Reads only the immutable publication layout, never a later observation.
+[[nodiscard]] std::vector<std::uint64_t> rejected_gripper_indices(
+    const CellModelStateSources& sources, const ControllableComponentId& robot,
+    std::span<const std::string> sample_names);
 
 /// A robot's reference to the cell's current source list. The list is
 /// immutable and replaced as a whole when the cell's components change.
@@ -59,6 +69,10 @@ struct BoundCellModelStateSource final {
   std::vector<std::size_t> target_indices;
   std::shared_ptr<const ComponentStreamStaleFlag> stream_stale{};
 };
+
+/// Only a bound peer drive can be substituted. Never write an arm coordinate.
+[[nodiscard]] std::optional<std::size_t> preview_tool_index(
+    std::span<const BoundCellModelStateSource> sources, const PreviewToolPosition& tool);
 
 /// Binds the sources to `coordinate_names`. A source that publishes any of
 /// `own_coordinate_names` is the caller's own and is left out, and so is a

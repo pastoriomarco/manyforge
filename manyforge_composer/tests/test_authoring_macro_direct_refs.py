@@ -45,6 +45,18 @@ def test_macro_preserves_direct_references_and_mounted_tcp():
     assert children[4]["parameters"]["touch_bodies"] == arguments["touch_bodies"]
 
 
+def test_pick_macro_passes_optional_range_to_plan_and_close():
+    catalog = NodeCatalog(_ROOT / "manyforge_behavior/resources/node_catalog.yaml")
+    session = object.__new__(ComposerDraftSession)
+    document, arguments = _document(), _arguments()
+    held = {"min_position": 0.01, "expected_position": 0.015, "max_position": 0.02}
+    arguments["tool_part_held"] = held
+    session._authoring_macro_expand(document, arguments, catalog)
+    children = document["forest"][0]["children"]
+    assert children[0]["parameters"]["tool_part_held"] == held
+    assert children[3]["parameters"]["part_held"] == held
+
+
 def test_pick_macro_puts_each_leg_rule_on_the_plan_and_on_its_move():
     catalog = NodeCatalog(_ROOT / "manyforge_behavior/resources/node_catalog.yaml")
     session = object.__new__(ComposerDraftSession)

@@ -105,7 +105,7 @@ TEST(E4OpensSomething, EndedAfterItWasSentItIsCancelledAndRecordedInterrupted) {
                                                         {"execution_id", Int(19)}})}}))
           .running());
   ASSERT_EQ(context.sent.size(), 3U);
-  EXPECT_EQ(context.Last().command, "apply_operation_recovery");
+  EXPECT_EQ(context.Last().command, "close_operation");
   const LeafStep result =
       JudgeAct(*action, context, CompleteResultOf(context, context.LastRef(), {{"result", Obj({{"accepted", Flag(true)}})}}));
   EXPECT_TRUE(result.interrupted());
@@ -280,7 +280,7 @@ TEST(E4Tree, AProgramStopEndsTheTreeOnlyOnceTheCancelledMotionIsRecorded) {
                                                      {"execution_id", Int(19)}})}}));
   tree.engine.Settle();
   ASSERT_EQ(tree.engine.host.sent.size(), 3U);
-  EXPECT_EQ(tree.engine.host.sent[2].command, "apply_operation_recovery");
+  EXPECT_EQ(tree.engine.host.sent[2].command, "close_operation");
   tree.Answer(tree.engine.host.sent[2].request_id, {{"result", Obj({{"accepted", Flag(true)}})}});
   tree.engine.Settle();
   ASSERT_TRUE(run.tree_end().has_value());

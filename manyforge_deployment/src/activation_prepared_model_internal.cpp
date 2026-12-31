@@ -451,32 +451,56 @@ default_collision_semantics(const CanonicalValue &semantics,
 CanonicalValue without_absent_optional_bodies(
     const CanonicalValue &semantics,
     const std::vector<std::string> &optional_collision_body_role_ids,
-    const UrdfDocumentIr *urdf) {
+    const UrdfDocumentIr *urdf, std::string_view grip_body) {
   if (optional_collision_body_role_ids.empty()) return semantics;
-  const auto present = [&](const CanonicalValue &row) {
-    if (urdf == nullptr) return false;
-    for (const auto &link :
-         array(member(row, "source_link_names", "collision body role binding"),
-               "collision body role binding links")) {
-      const auto &name = text(link, "collision body link");
-      if (std::any_of(urdf->links.begin(), urdf->links.end(),
-                      [&](const auto &value) { return value.name == name; }))
-        return true;
-    }
-    return false;
+  const auto role_of = [](const CanonicalValue &row) -> const std::string & {
+    return text(member(row, "collision_body_role_id", "collision body role binding"),
+                "collision body role");
   };
+  const auto links_of = [](const CanonicalValue &row) -> const CanonicalValue::Array & {
+    return array(member(row, "source_link_names", "collision body role binding"),
+                 "collision body role binding links");
+  };
+  const auto with_links = [](const CanonicalValue &row, CanonicalValue::Array links) {
+    auto binding = object(row, "collision body role binding");
+    for (auto &[key, value] : binding)
+      if (key == "source_link_names") value = CanonicalValue(std::move(links));
+    return CanonicalValue(std::move(binding));
+  };
+  std::set<std::string> pads;
   CanonicalValue::Array rows;
   for (const auto &row :
        array(member(semantics, "collision_body_role_bindings", "semantics"),
              "collision body role bindings")) {
-    const auto &role = text(
-        member(row, "collision_body_role_id", "collision body role binding"),
-        "collision body role");
+    const auto &role = role_of(row);
     if (std::find(optional_collision_body_role_ids.begin(),
                   optional_collision_body_role_ids.end(),
-                  role) == optional_collision_body_role_ids.end() ||
-        present(row))
+                  role) == optional_collision_body_role_ids.end()) {
       rows.push_back(row);
+      continue;
+    }
+    if (urdf == nullptr) continue;
+    CanonicalValue::Array present;
+    for (const auto &link : links_of(row)) {
+      const auto &name = text(link, "collision body link");
+      if (std::none_of(urdf->links.begin(), urdf->links.end(),
+                       [&](const auto &value) { return value.name == name; }))
+        continue;
+      present.push_back(link);
+      if (role == "gripper_pads") pads.insert(name);
+    }
+    if (!present.empty()) rows.push_back(with_links(row, std::move(present)));
+  }
+  // The grip body may precede the pads. Keep the aggregate sorted and
+  // unique, leaving the separate finger and pad selections unchanged.
+  if (!pads.empty() && !grip_body.empty() && grip_body != "gripper_pads") {
+    for (auto &row : rows) {
+      if (role_of(row) != grip_body) continue;
+      for (const auto &link : links_of(row))
+        pads.insert(text(link, "collision body link"));
+      row = with_links(row, CanonicalValue::Array(pads.begin(), pads.end()));
+      break;
+    }
   }
   auto result = object(semantics, "semantics");
   for (auto &[name, value] : result)
@@ -497,6 +521,12 @@ optional_collision_body_role_ids(const CanonicalValue &model_descriptor) {
   return result;
 }
 
+static std::string_view grip_body_role(const CanonicalValue &descriptor) {
+  const auto *gripper = descriptor.find_object_member("gripper");
+  const auto *body = gripper == nullptr ? nullptr : gripper->find_object_member("grip_body");
+  return body == nullptr ? std::string_view{} : text(*body, "gripper.grip_body");
+}
+
 ActivationPreparedModel qualify_activation_prepared_model(
     std::string_view model_asset_id, const CanonicalValue &semantics,
     std::string_view expected_package_uri_prefix,
@@ -504,10 +534,10 @@ ActivationPreparedModel qualify_activation_prepared_model(
     std::string_view original_urdf_bytes,
     std::optional<std::string_view> original_srdf_bytes,
     std::vector<PreparedModelSourceArtifact> artifacts,
-    const std::vector<std::string> &optional_collision_body_role_ids) {
+    const CanonicalValue &model_descriptor) {
+  const auto optional = optional_collision_body_role_ids(model_descriptor);
   // First without the optional bodies, to read the model's links.
-  const auto first = without_absent_optional_bodies(
-      semantics, optional_collision_body_role_ids, nullptr);
+  const auto first = without_absent_optional_bodies(semantics, optional, nullptr);
   auto model = qualify_model_once(
       model_asset_id, first, expected_package_uri_prefix,
       canonical_preparation_receipt, original_urdf_bytes, original_srdf_bytes,
@@ -515,7 +545,7 @@ ActivationPreparedModel qualify_activation_prepared_model(
   const auto &urdf = model.verified_asset.source_ir().urdf();
   // OD-352 A1: an optional body binds only when the model has its links.
   auto prepared = without_absent_optional_bodies(
-      semantics, optional_collision_body_role_ids, &urdf);
+      semantics, optional, &urdf, grip_body_role(model_descriptor));
   // OD-350: collision links no binding covers join `default_collision`.
   if (auto with_default = default_collision_semantics(prepared, urdf))
     prepared = std::move(*with_default);
@@ -630,12 +660,10 @@ std::vector<ActivationPreparedModel> qualify_activation_prepared_models(
                                 ? std::optional<std::string_view>(
                                       component.model_source->srdf->bytes)
                                 : std::nullopt;
-    const auto optional =
-        optional_collision_body_role_ids(profile.model_descriptor);
     auto model = qualify_activation_prepared_model(
         profile.model_asset_id, semantics, profile.accepted_package_uri_prefix,
         receipt, component.model_source->urdf.bytes, srdf_bytes,
-        std::move(artifacts), optional);
+        std::move(artifacts), profile.model_descriptor);
     // A passive tool's or a camera's payload is read
     // from its verified URDF, then sealed into its model asset like a family
     // payload.
@@ -650,7 +678,9 @@ std::vector<ActivationPreparedModel> qualify_activation_prepared_models(
     // Merged with the optional and default collision bindings: requalified
     // in one pass.
     const auto &urdf = model.verified_asset.source_ir().urdf();
-    const auto bodies = without_absent_optional_bodies(semantics, optional, &urdf);
+    const auto bodies = without_absent_optional_bodies(
+        semantics, optional_collision_body_role_ids(profile.model_descriptor),
+        &urdf, grip_body_role(profile.model_descriptor));
     auto with_payload = object(
         default_collision_semantics(bodies, urdf).value_or(bodies), "semantics");
     with_payload.emplace_back("payload", std::move(*payload));

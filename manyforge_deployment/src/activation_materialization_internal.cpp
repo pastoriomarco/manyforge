@@ -1162,8 +1162,7 @@ PreparedActivationMaterialization materialize_prepared_activation(
                                               catalog.capabilities);
   // Pose sources and AI models reuse the model-free derived-type pipeline.
   for (auto &prepared : prepare_activation_pose_source_types(
-           intent, component_profiles, prepared_models,
-           catalog.capabilities, catalog.component_types))
+           intent, component_profiles, catalog.capabilities))
     io_types.push_back(std::move(prepared));
   for (auto &prepared : prepare_activation_ai_model_types(
            intent, component_profiles, catalog.capabilities))

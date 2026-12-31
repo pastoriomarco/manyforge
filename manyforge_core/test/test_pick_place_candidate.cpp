@@ -159,8 +159,10 @@ class FakeMotionPreview final : public IAddressedMotionPreviewSession {
         motion_binding_(motion_binding),
         carrier_binding_(carrier_binding) {}
 
+  bool pneumatic_tool{};
   Result<RuntimeParticipantBindingDTO> resolve_binding(
-      const OperationIntentDTO& operation) const override {
+      const OperationIntentDTO& operation, bool* pneumatic) const override {
+    if (pneumatic) *pneumatic = pneumatic_tool;
     if (operation.participants.size() != 1U) {
       return Result<RuntimeParticipantBindingDTO>::Err(MakeError("invalid_request"));
     }
@@ -219,6 +221,8 @@ class FakeMotionPreview final : public IAddressedMotionPreviewSession {
         for (const auto& selection : *authored) {
           if (const auto* object = std::get_if<CollisionRuleSceneObjectSelection>(&selection)) {
             selections->push_back(*object);
+          } else if (std::holds_alternative<CollisionRuleSceneObjectsSelection>(selection)) {
+            selections->emplace_back(CollisionRuleSceneObjectsSelection{});
           } else {
             selections->push_back(
                 CollisionRuleResolvedBodiesSelection{{CollisionBodyId("body:tool")}});
@@ -269,6 +273,7 @@ class FakeMotionPreview final : public IAddressedMotionPreviewSession {
       return Result<MotionPreviewResultDTO>::Err(prepared.error());
     }
     auto request = std::move(prepared.value());
+    if (openings) openings->push_back(projection_inventory.preview_tool_position);
     requests.push_back(request);
     start_states.push_back(start_state);
     projection_bindings.push_back(projection_inventory.projection_binding);
@@ -297,6 +302,7 @@ class FakeMotionPreview final : public IAddressedMotionPreviewSession {
   }
 
   bool fail_first_with_start_collision{};
+  std::vector<std::optional<PreviewToolPosition>>* openings{};
   std::vector<ExecuteRequestDTO> requests;
   std::vector<RobotStateDTO> start_states;
   std::vector<ProjectionLeaseBindingDTO> projection_bindings;
@@ -314,12 +320,16 @@ class FakeMotionPreviewOwner final : public IAddressedMotionPreviewOwner {
   Result<std::unique_ptr<IAddressedMotionPreviewSession>> begin_motion_preview_session(
       const OperationIntentDTO&) override {
     ++begin_count;
-    std::unique_ptr<IAddressedMotionPreviewSession> session = std::make_unique<FakeMotionPreview>(
+    auto session = std::make_unique<FakeMotionPreview>(
         fail_first_with_start_collision, &reference_resolution_count,
         motion_binding ? &*motion_binding : nullptr, carrier_binding ? &*carrier_binding : nullptr);
+    session->openings = &openings;
+    session->pneumatic_tool = pneumatic_tool;
     return Result<std::unique_ptr<IAddressedMotionPreviewSession>>::Ok(std::move(session));
   }
 
+  bool pneumatic_tool{};
+  std::vector<std::optional<PreviewToolPosition>> openings;
   std::size_t begin_count{};
   bool fail_first_with_start_collision{};
   std::size_t reference_resolution_count{};
@@ -964,6 +974,64 @@ TEST(PickCandidateGrid, MissingGraspModelIsTheOneDefaultGraspOfTheBaseToolOrient
   EXPECT_NEAR(candidate.value().approach_pose.position_m.z_m -
                   candidate.value().pick_pose.position_m.z_m,
               0.08, 1e-12);
+}
+
+TEST(PickCandidateGrid, VerticalPlaneKeepsGraspStationAndTriesBothJawsAtEachAngle) {
+  auto value = config();
+  value.approach_offset_envelope.position_min_m = {0.0, 0.0, 0.08};
+  value.approach_offset_envelope.position_max_m = {0.0, 0.0, 0.08};
+  value.approach_offset_basis.use_grasp_approach_frame = true;
+  value.vertical_plane = VerticalPlaneDTO{true, 5.0, 5.0};
+  auto model = marker_model();
+  model.grasps.front().tcp_pose_in_part.position_m = {0.02, 0.0, 0.008};
+  auto reverse = model.grasps.front();
+  reverse.tcp_pose_in_part.orientation = {0.0, 1.0, 0.0, 0.0};
+  model.grasps.push_back(reverse);
+  const double slope = kPi / 6.0;
+  const auto orientation = multiply(axis_rotation({0.0, 1.0, 0.0}, slope),
+                                    axis_rotation({1.0, 0.0, 0.0}, 0.83));
+  const Pose3DTO pose{{0.25, 0.0, 0.1}, orientation};
+  auto grid = PickCandidateGrid::Create(box_object(), pose, value, {}, {}, &model);
+  ASSERT_TRUE(grid.ok());
+  ASSERT_EQ(grid.value().size(), 8U);
+  for (std::size_t i = 0; i < 8U; ++i) {
+    const auto candidate = grid.value().candidate(i);
+    ASSERT_TRUE(candidate.ok());
+    const auto& pick = candidate.value().pick_pose;
+    const auto& back = candidate.value().approach_pose.position_m;
+    const auto pitch = i / 2U == 1U ? 0.0 : slope;
+    const auto roll = (i < 4U ? 0.0 : (i < 6U ? -5.0 : 5.0)) * kPi / 180.0;
+    const std::array<double, 3U> down{-std::sin(pitch) * std::cos(roll), std::sin(roll),
+                                      -std::cos(pitch) * std::cos(roll)};
+    expect_direction(rotate(pick.orientation, {0.0, 0.0, 1.0}), down);
+    EXPECT_NEAR(rotate(pick.orientation, {1.0, 0.0, 0.0})[0],
+                (i % 2U ? -1.0 : 1.0) * std::cos(pitch), 1e-9);
+    EXPECT_NEAR(back.x_m, 0.25 + 0.02 * std::cos(slope) - 0.088 * down[0], 1e-9);
+    EXPECT_NEAR(back.y_m, -0.088 * down[1], 1e-9);
+    EXPECT_NEAR(back.z_m, 0.1 - 0.02 * std::sin(slope) - 0.088 * down[2], 1e-9);
+  }
+}
+
+TEST(PickCandidateGrid, VerticalPlaneBoundsAndUndefinedHeading) {
+  auto model = marker_model();
+  auto value = config();
+  value.approach_offset_envelope.position_max_m = value.approach_offset_envelope.position_min_m;
+  const auto make = [&](double limit, double step, double pitch = 0.0) {
+    value.vertical_plane = VerticalPlaneDTO{true, limit, step};
+    return PickCandidateGrid::Create(box_object(), {{}, axis_rotation({0.0, 1.0, 0.0}, pitch)},
+                                     value, {}, {}, &model);
+  };
+  EXPECT_EQ(make(0, 5).value().size(), 1U);
+  EXPECT_EQ(make(0, 5, 0.2).value().size(), 2U);
+  EXPECT_EQ(make(10, 2).value().size(), 11U);
+  EXPECT_EQ(make(10, 3).value().size(), 7U);
+  EXPECT_EQ(make(180, 90).value().size(), 4U);
+  EXPECT_TRUE(HasReason(make(10, 0).error(), ErrorReason::pick_candidate_grid_axis_invalid));
+  EXPECT_TRUE(HasReason(make(181, 1).error(), ErrorReason::pick_candidate_grid_axis_invalid));
+  EXPECT_TRUE(HasReason(make(10, 1e-12).error(), ErrorReason::pick_candidate_count_exceeded));
+  EXPECT_TRUE(HasReason(make(5, 5, kPi / 2).error(), ErrorReason::pick_vertical_plane_axis_undefined));
+  model.continuous_axes.clear();
+  EXPECT_TRUE(HasReason(make(0, 5).error(), ErrorReason::pick_vertical_plane_axis_undefined));
 }
 
 TEST(PickCandidateGrid, ContinuousSymmetryStartsAtTheStraightDownGraspAndStepsTheRoll) {
@@ -1768,6 +1836,56 @@ TEST(AddressedPickPlacePlanningOwner, NamesAnUnresolvedCarrierFrameWithTheToolTa
   }
 }
 
+TEST(AddressedPickPlacePlanningOwner, HeldRetreatUsesOnlyTheTcpPadsNamedBySceneContact) {
+  for (const bool contact : {false, true}) {
+    SCOPED_TRACE(contact);
+    auto predecessor = predecessor_projection();
+    FakeMotionPreviewOwner motion;
+    motion.motion_binding = arm_runtime_binding();
+    auto& arm = *motion.motion_binding;
+    arm.motion_endpoint->contact_body_bindings = arm.collision_rule_bodies;
+    const CollisionBodyRoleId pad("collision-body-role:tool");
+    arm.motion_endpoint->contact_body_role_ids = {pad};
+    motion.carrier_binding = carrier_runtime_binding();
+    auto& carrier = *motion.carrier_binding;
+    carrier.resources = {
+        {ResourceRoleId("drive"), ResourceId("drive"), "drive", "tool_drive", CoordinateKind::kLinear}};
+    // The carrier also owns a rigid jaw. The TCP does not name it.
+    auto jaw = carrier.collision_body_bindings.front();
+    jaw.reference.collision_body_id = CollisionBodyRoleId("collision-body-role:jaw");
+    carrier.collision_body_bindings.insert(carrier.collision_body_bindings.begin(), jaw);
+    auto close = tool_operation("held.tool", 0.0);
+    std::get<CapabilityCommandIntentDTO>(close.participants.front().payload)
+        .command_value.part_held = PartHeldRangeDTO{0.011, 0.017, 0.012};
+    std::vector<CollisionRuleDTO> rules;
+    if (contact) {
+      rules = pick_contact_rules(CollisionRuleActiveTcpContactBodiesSelection{});
+      rules.front().b = {CollisionRuleSceneObjectsSelection{}};
+    }
+    FakeSceneCandidatePreview scene(predecessor);
+    FakeSceneCandidateProjection projection(predecessor);
+    AddressedPickPlacePlanningOwner owner(motion, scene, scene, projection);
+    const auto result = owner.PlanPick(PickSequencePlanningIntentDTO{
+        "held", SceneResourceId("workpiece"), RuntimeObjectId(""),
+        ProgramFrameReferenceDTO{ControllableComponentId("component:test"),
+                                 FrameRoleId("frame-role:tcp")},
+        PickCandidateSynthesisIntentDTO{},
+        motion_operation("held.approach", "approach", PoseGoalDTO{Pose3DTO{}}),
+        motion_operation("held.descend", "descend", CartesianPathDTO{}, std::move(rules)),
+        std::move(close), motion_operation("held.retreat", "retreat", CartesianPathDTO{})});
+    ASSERT_TRUE(result.ok()) << result.error().code;
+    ASSERT_TRUE(scene.last_request);
+    const auto& attach = std::get<AttachCarriedObjectRequestDTO>(scene.last_request->request.operation);
+    EXPECT_EQ(attach.scene_resource_id, SceneResourceId("workpiece"));
+    std::vector<CollisionBodyRoleId> allowed;
+    if (contact) allowed.push_back(pad);
+    EXPECT_EQ(attach.touch_body_roles, allowed);
+    ASSERT_EQ(motion.openings.size(), 3U);
+    ASSERT_TRUE(motion.openings.back());
+    EXPECT_DOUBLE_EQ(motion.openings.back()->position_si, 0.012);
+  }
+}
+
 TEST(AddressedPickPlacePlanningOwner, TakesTouchBodiesOnlyFromDescendContactRules) {
   struct Planned {
     Result<PickPlacePlanningResultDTO> result;
@@ -1938,9 +2056,18 @@ TEST(AddressedPickPlacePlanningOwner, ResolvesThePublicInversePlaceWithoutCommit
       "public-place-1", SceneResourceId("workpiece"), ProgramFrameReferenceDTO{ControllableComponentId("component:test"), FrameRoleId("frame-role:tcp")},
       std::move(approach), std::move(descend), tool_operation("public.place.tool", 0.04),
       std::move(retreat)};
+  motion.carrier_binding = carrier_runtime_binding();
+  motion.carrier_binding->resources = {
+      {ResourceRoleId("drive"), ResourceId("drive"), "drive", "tool_drive", CoordinateKind::kLinear}};
   auto result = owner.PlanPlace(request);
 
   ASSERT_TRUE(result.ok()) << result.error().code;
+  ASSERT_EQ(motion.openings.size(), 3U);
+  EXPECT_FALSE(motion.openings[0]);
+  EXPECT_FALSE(motion.openings[1]);
+  ASSERT_TRUE(motion.openings[2]);
+  EXPECT_EQ(motion.openings[2]->compiled_joint_name, "tool_drive");
+  EXPECT_DOUBLE_EQ(motion.openings[2]->position_si, 0.04);
   EXPECT_EQ(result.value().status, PickPlacePlanningStatusDTO::kPlanned);
   ASSERT_TRUE(result.value().plan.has_value());
   EXPECT_EQ(scene.commit_count, 0U);
@@ -1951,6 +2078,20 @@ TEST(AddressedPickPlacePlanningOwner, ResolvesThePublicInversePlaceWithoutCommit
   EXPECT_TRUE(std::holds_alternative<PoseGoalDTO>(result.value().plan->approach_motion));
   EXPECT_TRUE(std::holds_alternative<CartesianPathDTO>(result.value().plan->descend_motion));
   EXPECT_TRUE(std::holds_alternative<CartesianPathDTO>(result.value().plan->retreat_motion));
+
+  // Same model-backed finger, but a pneumatic command supplies no position.
+  motion.pneumatic_tool = true;
+  for (const bool joint : {true, false}) {
+    if (!joint) motion.carrier_binding->resources.front().source_joint_name.reset();
+    motion.openings.clear();
+    auto release = request;
+    release.sequence_id = joint ? "pneumatic-joint" : "pneumatic-valve";
+    const auto placed = owner.PlanPlace(release);
+    ASSERT_TRUE(placed.ok()) << placed.error().code;
+    ASSERT_TRUE(placed.value().plan.has_value());
+    ASSERT_EQ(motion.openings.size(), 3U);
+    for (const auto& opening : motion.openings) EXPECT_FALSE(opening);
+  }
 
   auto missing = request;
   missing.sequence_id = "public-place-missing";
@@ -2007,6 +2148,27 @@ TEST(AddressedPickPlacePlanningOwner, AcceptsNewerSameLineageProjectionBeyondCap
   EXPECT_EQ(scene.commit_count, 0U);
   EXPECT_EQ(projection.retain_call_count, 1U);
   EXPECT_EQ(projection.release_call_count, 1U);
+}
+
+TEST(VerticalReference, KeepsOriginAndSlopeOrLevelsBeforeSignedRoll) {
+  using A = VerticalAlignmentDTO;
+  const Pose3DTO pose{{0.1, -0.2, 0.3}, {0., std::sin(0.3), 0., std::cos(0.3)}};
+  const auto slope = align_vertical_reference(pose, {A::Axis::kX, A::Mode::kSlopeMatched});
+  ASSERT_TRUE(slope.ok());
+  EXPECT_NEAR(slope.value().orientation.y, std::sin(0.3), 1e-12);
+  for (const double roll : {-5., 0., 5.}) {
+    const auto level = align_vertical_reference(pose, {A::Axis::kX, A::Mode::kStraightDown, roll});
+    ASSERT_TRUE(level.ok());
+    EXPECT_EQ(level.value().position_m, pose.position_m);
+    EXPECT_NEAR(level.value().orientation.x, std::sin(roll * kPi / 360.), 1e-12);
+    EXPECT_NEAR(level.value().orientation.y, 0., 1e-12);
+    EXPECT_NEAR(level.value().orientation.z, 0., 1e-12);
+    EXPECT_NEAR(level.value().orientation.w, std::cos(roll * kPi / 360.), 1e-12);
+  }
+  const Pose3DTO upright{{}, {std::sqrt(0.5), 0., 0., std::sqrt(0.5)}};
+  const auto refused = align_vertical_reference(upright, {A::Axis::kY, A::Mode::kSlopeMatched});
+  ASSERT_FALSE(refused.ok());
+  EXPECT_TRUE(HasReason(refused.error(), ErrorReason::motion_reference_axis_upright));
 }
 
 }  // namespace

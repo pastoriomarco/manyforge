@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef } from 'react';
+import { useEffect, useMemo } from 'react';
 import { useFrame, useThree } from '@react-three/fiber';
 import * as THREE from 'three';
 import { EffectComposer } from 'three/examples/jsm/postprocessing/EffectComposer.js';
@@ -62,7 +62,10 @@ function insideOf(object: THREE.Object3D, ancestor: THREE.Object3D): boolean {
 }
 
 /** Draws each outlined component in one flat ID colour (0 = background). */
-class ComponentIdPass extends Pass {
+export class ComponentIdPass extends Pass {
+  /** When set, render only the named, authoritative resources. Everything
+   * else, including the occupancy map, must leave this depth buffer empty. */
+  targetObjectIds?: ReadonlySet<string>;
   readonly target: THREE.WebGLRenderTarget;
   private readonly scene: THREE.Scene;
   camera: THREE.Camera;
@@ -105,7 +108,12 @@ class ComponentIdPass extends Pass {
   }
 
   render(renderer: THREE.WebGLRenderer) {
+    const targets = this.targetObjectIds;
     const content = this.scene.getObjectByName(OUTLINED_CONTENT_NAME);
+    const owner = targets ? content?.children.find(node => node.name === 'owner-logical-scene') : undefined;
+    // IDs need only be unique within this frame. Perception replaces the
+    // observed resources on every observation, so do not retain their names.
+    if (targets) this.ids.clear();
     const swapped: Array<[THREE.Mesh, THREE.Material | THREE.Material[]]> = [];
     const hidden: THREE.Object3D[] = [];
     this.scene.traverseVisible((object) => {
@@ -114,16 +122,29 @@ class ComponentIdPass extends Pass {
         || (object as THREE.Line).isLine
         || (object as THREE.Sprite).isSprite;
       if (!drawable) return;
-      // Only solid surfaces occlude or get an ID, as in the normal render.
-      if (!outlineable(object)) {
-        hidden.push(object);
-        return;
-      }
       const mesh = object as THREE.Mesh;
-      // Opaque things outside the content still occlude, as background.
+      let key: string | undefined;
+      if (targets) {
+        // Only direct Scene resource groups own an ID. Mesh assets may
+        // contain arbitrarily named descendants. Exclude axes and gizmos.
+        let group = object.parent;
+        while (group && group.parent !== owner) group = group.parent;
+        if (!mesh.isMesh || !group?.name.startsWith('scene:') || !targets.has(group.name.slice(6))) {
+          hidden.push(object);
+          return;
+        }
+        key = group.name;
+      } else {
+        if (!outlineable(object)) {
+          hidden.push(object);
+          return;
+        }
+        // Opaque things outside the content still occlude, as background.
+        if (content !== undefined && insideOf(mesh, content))
+          key = componentKey(mesh, content, this.componentByLink);
+      }
       let id = 0;
-      if (content !== undefined && insideOf(mesh, content)) {
-        const key = componentKey(mesh, content, this.componentByLink);
+      if (key !== undefined) {
         id = this.ids.get(key) ?? this.ids.size + 1;
         this.ids.set(key, id);
       }
@@ -164,6 +185,7 @@ const EDGE_SHADER = {
     tId: { value: null as THREE.Texture | null },
     texel: { value: new THREE.Vector2(1, 1) },
     color: { value: new THREE.Color(VIEWPORT_COLORS.outline) },
+    targetOnly: { value: false },
     strength: { value: OUTLINE_STRENGTH },
     glow: { value: OUTLINE_GLOW },
   },
@@ -178,6 +200,7 @@ const EDGE_SHADER = {
     uniform sampler2D tId;
     uniform vec2 texel;
     uniform vec3 color;
+    uniform bool targetOnly;
     uniform float strength;
     uniform float glow;
     varying vec2 vUv;
@@ -192,12 +215,17 @@ const EDGE_SHADER = {
       vec4 base = texture2D(tDiffuse, vUv);
       vec3 id = texture2D(tId, vUv).rgb;
       bool component = any(greaterThan(id, vec3(0.5 / 255.0)));
-      // Core: 1px, drawn on the component pixel next to a boundary.
-      float core = 0.0;
-      if (component && (differs(id, vec2(1.0, 0.0)) || differs(id, vec2(-1.0, 0.0))
-          || differs(id, vec2(0.0, 1.0)) || differs(id, vec2(0.0, -1.0)))) {
-        core = 1.0;
+      bool boundary = (component || targetOnly)
+          && (differs(id, vec2(1.0, 0.0)) || differs(id, vec2(-1.0, 0.0))
+              || differs(id, vec2(0.0, 1.0)) || differs(id, vec2(0.0, -1.0)));
+      // A pink inner line and a dark outer keyline remain legible on
+      // bright map voxels, selected objects and dark backgrounds alike.
+      if (targetOnly) {
+        vec3 line = component ? color : base.rgb * 0.18;
+        gl_FragColor = boundary ? vec4(line, base.a) : base;
+        return;
       }
+      float core = boundary ? 1.0 : 0.0;
       // Glow: distance to the nearest boundary within RADIUS, both sides.
       float nearest = RADIUS + 1.0;
       for (float r = 1.0; r <= RADIUS; r += 1.0) {
@@ -215,28 +243,25 @@ const EDGE_SHADER = {
     }`,
 };
 
-/**
- * Per-component outline: every robot, gripper and Scene object gets its own
- * edge, against the background and against each other. Takes over
- * rendering while mounted; unmount it to return to the plain render.
- */
+/** One composer owns the frame. The optional visible surfaces and the
+ * independently visible Program targets each need their own depth mask. */
 export function SceneOutline({
   multisample,
   componentByLink,
+  outlineVisible,
+  targetObjectIds,
 }: {
   multisample: boolean;
   componentByLink: ReadonlyMap<string, string>;
+  outlineVisible: boolean;
+  targetObjectIds?: ReadonlySet<string>;
 }) {
   const gl = useThree((state) => state.gl);
   const scene = useThree((state) => state.scene);
   const camera = useThree((state) => state.camera);
   const size = useThree((state) => state.size);
   const invalidate = useThree((state) => state.invalidate);
-  const componentsRef = useRef(componentByLink);
-  useEffect(() => {
-    componentsRef.current = componentByLink;
-    invalidate();
-  }, [componentByLink, invalidate]);
+  const hasTargets = !!targetObjectIds?.size;
 
   const pipeline = useMemo(() => {
     const target = new THREE.WebGLRenderTarget(1, 1, {
@@ -245,34 +270,52 @@ export function SceneOutline({
     });
     const composer = new EffectComposer(gl, target);
     const render = new RenderPass(scene, camera);
-    const ids = new ComponentIdPass(scene, camera);
-    const edges = new ShaderPass(EDGE_SHADER);
-    edges.uniforms.tId.value = ids.target.texture;
     composer.addPass(render);
-    composer.addPass(ids);
-    composer.addPass(edges);
-    composer.addPass(new OutputPass());
-    return { composer, render, ids, edges };
-    // The camera is refreshed per frame; a new renderer or scene rebuilds.
+    const layers: Array<{ ids: ComponentIdPass; edges: ShaderPass; targetOnly: boolean }> = [];
+    function addLayer(targetOnly: boolean) {
+      const ids = new ComponentIdPass(scene, camera);
+      const edges = new ShaderPass(EDGE_SHADER);
+      edges.uniforms.tId.value = ids.target.texture;
+      if (targetOnly) {
+        edges.uniforms.targetOnly.value = true;
+        edges.uniforms.color.value.set(VIEWPORT_COLORS.objectTarget);
+      }
+      composer.addPass(ids);
+      composer.addPass(edges);
+      layers.push({ ids, edges, targetOnly });
+    }
+    if (outlineVisible) addLayer(false);
+    if (hasTargets) addLayer(true);
+    const output = new OutputPass();
+    composer.addPass(output);
+    return { composer, render, layers, output };
+    // The camera is refreshed per frame; changing target IDs reuses the mask.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [gl, scene, multisample]);
+  }, [gl, scene, multisample, outlineVisible, hasTargets]);
 
   useEffect(() => {
     const ratio = gl.getPixelRatio();
     pipeline.composer.setPixelRatio(ratio);
     pipeline.composer.setSize(size.width, size.height);
-    pipeline.edges.uniforms.texel.value.set(
-      1 / Math.max(1, Math.round(size.width * ratio)),
-      1 / Math.max(1, Math.round(size.height * ratio)),
-    );
+    for (const { edges } of pipeline.layers) {
+      edges.uniforms.texel.value.set(
+        1 / Math.max(1, Math.round(size.width * ratio)),
+        1 / Math.max(1, Math.round(size.height * ratio)),
+      );
+    }
     invalidate();
   }, [gl, invalidate, pipeline, size.height, size.width]);
+
+  useEffect(() => { invalidate(); }, [componentByLink, targetObjectIds, invalidate]);
 
   useEffect(() => {
     invalidate();
     return () => {
-      pipeline.ids.dispose();
-      pipeline.edges.dispose();
+      for (const { ids, edges } of pipeline.layers) {
+        ids.dispose();
+        edges.dispose();
+      }
+      pipeline.output.dispose();
       pipeline.composer.dispose();
       invalidate();
     };
@@ -280,8 +323,11 @@ export function SceneOutline({
 
   useFrame(() => {
     pipeline.render.camera = camera;
-    pipeline.ids.camera = camera;
-    pipeline.ids.componentByLink = componentsRef.current;
+    for (const { ids, targetOnly } of pipeline.layers) {
+      ids.camera = camera;
+      ids.componentByLink = componentByLink;
+      ids.targetObjectIds = targetOnly ? targetObjectIds : undefined;
+    }
     pipeline.composer.render();
   }, 1);
 

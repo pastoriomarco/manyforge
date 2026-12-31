@@ -1620,8 +1620,11 @@ void ExecutionKernel::prepare_event(KernelEvent& event) const {
 }
 
 void ExecutionKernel::dispatch_prepared_event(KernelEvent& event_to_emit) {
-  event_to_emit.sequence = event_sequence_.fetch_add(1, std::memory_order_relaxed) + 1;
-  flight_recorder_.record(event_to_emit);
+  // An extended observation deadline is no step of the execution's record.
+  if (event_to_emit.type != KernelEventType::kRecoveryObservationExtended) {
+    event_to_emit.sequence = event_sequence_.fetch_add(1, std::memory_order_relaxed) + 1;
+    flight_recorder_.record(event_to_emit);
+  }
   const auto subscriber_exceptions = event_publisher_.dispatch(event_to_emit);
   if (subscriber_exceptions > 0) {
     std::lock_guard<std::mutex> lock(metrics_mutex_);
@@ -4322,7 +4325,7 @@ Result<ExecutionKernel::ValidatedMotionPlan> ExecutionKernel::compute_validated_
       planning_finished_ns, planned.ok() && planned.value().result.trajectory
           ? planned.value().result.trajectory->waypoints.size() : 0U);
   if (planning_timeout_ns && planning_elapsed_ns >= *planning_timeout_ns) {
-    link::ErrorDetailsCartesianPathT timeout_details;
+    link::ErrorDetailsPlanningJobT timeout_details;
     timeout_details.planning_elapsed_ns = std::max<std::int64_t>(0, planning_elapsed_ns);
     timeout_details.planning_budget_ns = *planning_timeout_ns;
     auto error = MakeError(kErrorPlanningTimeout, ErrorReason::motion_preview_planning_timeout,
@@ -4346,7 +4349,8 @@ Result<ExecutionKernel::ValidatedMotionPlan> ExecutionKernel::compute_validated_
     if (pose != nullptr && pose->linear) pose = nullptr;
     if (path_preview != nullptr && replacement == nullptr && remaining > 0 && pose != nullptr &&
         original_error.code == kErrorIkFailed &&
-        HasReason(original_error, ErrorReason::native_ik_no_solution)) {
+        (HasReason(original_error, ErrorReason::native_ik_no_solution) ||
+         HasReason(original_error, ErrorReason::native_ik_collision))) {
       const auto& source = failed_planning->request;
       IkRequestDTO ik{source.controllable_component_id, source.command_target_id,
                       source.model_bindings, source.resources, pose->goal,
@@ -4371,7 +4375,7 @@ Result<ExecutionKernel::ValidatedMotionPlan> ExecutionKernel::compute_validated_
       state.resources = solved.resources;
       state.joint_names = solved.joint_names;
       state.waypoints.push_back({0.0, solved.positions_rad, {}, {}});
-      auto expanded = expand_for_collision_in_cell(state, start_state);
+      auto expanded = expand_for_collision_in_cell(state, start_state, projection_inventory.preview_tool_position);
       const auto& world_policy = projection_inventory.bundle;
       if (!expanded.ok() || !world_policy.world || !world_policy.policy || clock_.now() >= deadline)
         return phase_failure(original_error);
@@ -8614,15 +8618,24 @@ KernelRecoveryAssessmentDTO ExecutionKernel::publish_recovery_assessment_locked(
     // expiry schedule current without changing the operator-visible
     // assessment revision; readers must not see an elapsed deadline while
     // the observation is still fresh.
+    bool extended = false;
     if (next.observed_state_valid_until_ns != previous.observed_state_valid_until_ns) {
       std::lock_guard<std::mutex> lock(recovery_assessment_mutex_);
       if (recovery_assessment_.assessment_revision == previous.assessment_revision) {
         recovery_assessment_.observed_state_valid_until_ns = next.observed_state_valid_until_ns;
         previous.observed_state_valid_until_ns = next.observed_state_valid_until_ns;
+        extended = true;
       }
     }
     schedule_recovery_freshness_deadline_locked(next);
     schedule_recovery_observation_poll_locked(next);
+    if (extended) {
+      KernelEvent event;
+      event.type = KernelEventType::kRecoveryObservationExtended;
+      event.execution_id = next.execution_id;
+      event.timestamp_ns = clock_.now();
+      emit_event(std::move(event));
+    }
     return previous;
   }
   {
@@ -8780,6 +8793,107 @@ KernelRecoveryActionResultDTO ExecutionKernel::apply_recovery_action(
   return apply_recovery_action_impl(request);
 }
 
+void ExecutionKernel::emit_recovery_rejected(const RequestKey& request_key,
+                                             const std::string& principal_id,
+                                             const KernelRecoveryAssessmentDTO& assessment,
+                                             const ErrorDTO& error) {
+  KernelEvent event;
+  event.type = KernelEventType::kRecoveryActionRejected;
+  event.execution_id = assessment.execution_id;
+  event.timestamp_ns = clock_.now();
+  event.error = error;
+  event.details = {{"request_key", RequestKeyText(request_key)}, {"principal_id", principal_id}};
+  emit_event(std::move(event));
+}
+
+void ExecutionKernel::emit_recovery_accepted(const RequestKey& request_key, const char* action,
+                                             const std::string& principal_id,
+                                             const KernelRecoveryAssessmentDTO& assessment,
+                                             const ExecutionState from_state) {
+  KernelEvent event;
+  event.type = KernelEventType::kRecoveryActionAccepted;
+  event.execution_id = assessment.execution_id;
+  event.timestamp_ns = clock_.now();
+  event.from_state = from_state;
+  event.to_state = ExecutionState::kIdle;
+  event.details = {
+      {"request_key", RequestKeyText(request_key)},
+      {"action", action},
+      {"principal_id", principal_id},
+      {"assessment_revision", std::to_string(assessment.assessment_revision)},
+      {"stop_event_id", std::to_string(assessment.stop_event_id)},
+      {"backend_reset_performed", "false"},
+      {"reason_code", std::string(event_codes::kRecoveryActionAccepted.token)},
+  };
+  emit_event(std::move(event));
+}
+
+void ExecutionKernel::retire_execution_locked(const RecoveryAuthorityCapture& capture,
+                                              const char* reason) {
+  // Motion-free local retirement ONLY: no backend reset or motion command.
+  sm_.retire();
+  addressed_motion_stop_recovery_evidence_.reset();
+  addressed_participant_stop_settlement_.reset();
+  addressed_stop_containment_.reset();
+  addressed_stop_fence_execution_id_.store(0U, std::memory_order_release);
+  sm_.set_execution_id(0);
+  active_correlation_.clear_move_id();
+  auto snapshot = sm_.latest_snapshot();
+  snapshot.timestamp_ns = clock_.now();
+  snapshot.execution_id = 0;
+  snapshot.move_id.clear();
+  snapshot.state = ExecutionState::kIdle;
+  snapshot.progress = 0.0;
+  snapshot.error.reset();
+  publish_execution_snapshot(std::move(snapshot));
+  emit_event({KernelEventType::kStateTransition,
+              capture.execution_id,
+              clock_.now(),
+              capture.execution_state,
+              ExecutionState::kIdle,
+              std::nullopt,
+              {{"reason", reason}}});
+  active_correlation_.clear_program_run_and_action_span();
+}
+
+KernelCloseResultDTO ExecutionKernel::close_execution(const KernelCloseRequestDTO& request) {
+  if (scheduler_detach_started_.load(std::memory_order_seq_cst))
+    return {request.request_key, false, get_recovery_assessment(),
+            MakeError(kErrorExecutionRejected, ErrorReason::scheduler_not_ready)};
+  EventDeferralScope event_scope(*this);
+  const LifecyclePreemption preemption(*this);
+  std::unique_lock<std::mutex> lifecycle_lock(lifecycle_mutex_);
+  auto capture = capture_recovery_authority_locked();
+  auto assessment = publish_recovery_assessment_locked(capture, "close_operation_admission");
+  const auto reject = [&](const std::string_view reason) {
+    lifecycle_lock.unlock();
+    auto error = close_rejection_error(request, assessment, reason);
+    emit_recovery_rejected(request.request_key, request.principal_id, assessment, error);
+    return KernelCloseResultDTO{request.request_key, false, assessment, std::move(error)};
+  };
+  if (const auto decision = evaluate_close_admission(request, assessment); !decision.admitted)
+    return reject(decision.rejection_reason);
+  if (!retire_execute_worker(lifecycle_lock, /*containment_already_certified=*/true))
+    return reject(reason_codes::kTerminalPublicationInProgress);
+  // The join released the lifecycle lock: decide again if the facts changed.
+  // The revision alone can be newer, when a refresh published the join itself.
+  const auto admitted = std::move(assessment);
+  capture = capture_recovery_authority_locked();
+  assessment = publish_recovery_assessment_locked(capture, "close_operation_recheck");
+  if (recovery_assessment_semantically_differs(admitted, assessment)) {
+    if (const auto decision = evaluate_close_admission(request, assessment); !decision.admitted)
+      return reject(decision.rejection_reason);
+  }
+  if (!retire_prepared_motion_membership().ok()) return reject("operation_close_cleanup_failed");
+  retire_execution_locked(capture, "operation_closed");
+  auto resulting =
+      refresh_recovery_assessment_locked(event_codes::kRecoveryActionAccepted.token.data());
+  lifecycle_lock.unlock();
+  emit_recovery_accepted(request.request_key, "close_operation", request.principal_id, assessment,
+                         capture.execution_state);
+  return KernelCloseResultDTO{request.request_key, true, std::move(resulting), std::nullopt};
+}
+
 KernelRecoveryActionResultDTO ExecutionKernel::apply_recovery_action_impl(
     KernelRecoveryActionRequestDTO request) {
   EventDeferralScope event_scope(*this);
@@ -8797,14 +8911,7 @@ KernelRecoveryActionResultDTO ExecutionKernel::apply_recovery_action_impl(
       lifecycle_lock.unlock();
     }
     auto error = recovery_action_rejection_error(request, rejected_assessment, reason);
-    KernelEvent event;
-    event.type = KernelEventType::kRecoveryActionRejected;
-    event.execution_id = rejected_assessment.execution_id;
-    event.timestamp_ns = clock_.now();
-    event.error = error;
-    event.details = {{"request_key", RequestKeyText(request.request_key)},
-                     {"principal_id", request.principal_id}};
-    emit_event(std::move(event));
+    emit_recovery_rejected(request.request_key, request.principal_id, rejected_assessment, error);
     return KernelRecoveryActionResultDTO{request.request_key, request.action, false,
                                          rejected_assessment, std::move(error)};
   };
@@ -8824,48 +8931,10 @@ KernelRecoveryActionResultDTO ExecutionKernel::apply_recovery_action_impl(
       // The participant keeps no local fault latch any more; this action is
       // never offered by its assessment.
       return reject(reason_codes::kRecoveryActionNotAllowed);
-    case RecoveryAction::kCloseOperation:
-    case RecoveryAction::kReplanFromStoppedState: {
-      if (request.action == RecoveryAction::kCloseOperation) {
-        if (!retire_execute_worker(lifecycle_lock, /*containment_already_certified=*/true))
-          return reject(reason_codes::kTerminalPublicationInProgress);
-        capture = capture_recovery_authority_locked();
-        assessment = publish_recovery_assessment_locked(capture, "close_operation_recheck");
-        const auto close_decision = evaluate_recovery_admission(request, capture, assessment);
-        if (!close_decision.admitted) return reject(close_decision.rejection_reason);
-        const auto retired = retire_prepared_motion_membership();
-        if (!retired.ok()) return reject("operation_close_cleanup_failed");
-      }
-      // Motion-free local retirement ONLY: the participant returns to Idle;
-      // no backend reset or motion command is issued on any accepted action.
-      sm_.retire();
-      addressed_motion_stop_recovery_evidence_.reset();
-      addressed_participant_stop_settlement_.reset();
-      addressed_stop_containment_.reset();
-      addressed_stop_fence_execution_id_.store(0U, std::memory_order_release);
-      const auto prev_execution_id = capture.execution_id;
-      sm_.set_execution_id(0);
-      active_correlation_.clear_move_id();
-      auto snapshot = sm_.latest_snapshot();
-      snapshot.timestamp_ns = clock_.now();
-      snapshot.execution_id = 0;
-      snapshot.move_id.clear();
-      snapshot.state = ExecutionState::kIdle;
-      snapshot.progress = 0.0;
-      snapshot.error.reset();
-      publish_execution_snapshot(std::move(snapshot));
-      emit_event({KernelEventType::kStateTransition,
-                  prev_execution_id,
-                  clock_.now(),
-                  capture.execution_state,
-                  ExecutionState::kIdle,
-                  std::nullopt,
-                  {{"reason", request.action == RecoveryAction::kCloseOperation
-                                  ? "operation_closed" : "stopped_replan_acknowledged"}}});
+    case RecoveryAction::kReplanFromStoppedState:
+      retire_execution_locked(capture, "stopped_replan_acknowledged");
       accepted_from_state = capture.execution_state;
-      active_correlation_.clear_program_run_and_action_span();
       break;
-    }
     case RecoveryAction::kAcknowledgeAndContinue: {
       auto result = apply_acknowledge_and_continue_locked(request.principal_id, request.reason);
       if (!result.ok()) {
@@ -8891,22 +8960,9 @@ KernelRecoveryActionResultDTO ExecutionKernel::apply_recovery_action_impl(
   }
   auto final_assessment = refresh_recovery_assessment_locked(event_codes::kRecoveryActionAccepted.token.data());
   lifecycle_lock.unlock();
-  KernelEvent accepted_event;
-  accepted_event.type = KernelEventType::kRecoveryActionAccepted;
-  accepted_event.execution_id = assessment.execution_id;
-  accepted_event.timestamp_ns = clock_.now();
-  accepted_event.from_state = accepted_from_state.value_or(assessment.execution_state);
-  accepted_event.to_state = ExecutionState::kIdle;
-  accepted_event.details = {
-      {"request_key", RequestKeyText(request.request_key)},
-      {"action", recovery_action_name(request.action)},
-      {"principal_id", request.principal_id},
-      {"assessment_revision", std::to_string(assessment.assessment_revision)},
-      {"stop_event_id", std::to_string(assessment.stop_event_id)},
-      {"backend_reset_performed", "false"},
-      {"reason_code", std::string(event_codes::kRecoveryActionAccepted.token)},
-  };
-  emit_event(std::move(accepted_event));
+  emit_recovery_accepted(request.request_key, recovery_action_name(request.action),
+                         request.principal_id, assessment,
+                         accepted_from_state.value_or(assessment.execution_state));
   return KernelRecoveryActionResultDTO{request.request_key, request.action, true, final_assessment,
                                        std::nullopt};
 }
@@ -9810,6 +9866,7 @@ Result<PlanRequestDTO> ExecutionKernel::make_plan_request(
           : nullptr,
       replacement ? std::optional<MovingReplacementInputDTO>{*replacement} : std::nullopt};
   plan_request.retained_clearance_margins = projection_inventory.bundle.clearance_margins;
+  plan_request.preview_tool_position = projection_inventory.preview_tool_position;
   return Result<PlanRequestDTO>::Ok(std::move(plan_request));
 }
 
@@ -9904,12 +9961,16 @@ std::shared_ptr<const CellModelStateSources> ExecutionKernel::cell_model_state_s
 }
 
 Result<TrajectoryDTO> ExecutionKernel::expand_for_collision_in_cell(
-    const TrajectoryDTO& trajectory, const RobotStateDTO& start_state) {
+    const TrajectoryDTO& trajectory, const RobotStateDTO& start_state,
+    const std::optional<PreviewToolPosition>& tool,
+    std::shared_ptr<const CellModelStateSources>* checked_sources) {
   auto expanded = collision_projector_.expand_for_collision(trajectory, start_state);
   if (!expanded.ok()) {
     return expanded;
   }
-  const auto sources = cell_model_state_sources();
+  auto sources = cell_model_state_sources();
+  if (tool && (!sources || sources->empty()))
+    return Result<TrajectoryDTO>::Err(MakeError("kinematic_coordinate_missing"));
   if (!sources || sources->empty()) {
     return expanded;
   }
@@ -9919,6 +9980,16 @@ Result<TrajectoryDTO> ExecutionKernel::expand_for_collision_in_cell(
     return Result<TrajectoryDTO>::Err(
         peer_state_unavailable_error<ValidationCollisionDetails>(unavailable, kErrorValidationCollision));
   }
+  if (tool) {
+    const auto index = preview_tool_index(bound, *tool);
+    if (!index) return Result<TrajectoryDTO>::Err(MakeError("kinematic_coordinate_missing"));
+    for (auto& waypoint : expanded.value().waypoints) {
+      if (*index >= waypoint.positions_rad.size())
+        return Result<TrajectoryDTO>::Err(MakeError("kinematic_coordinate_missing"));
+      waypoint.positions_rad[*index] = tool->position_si;
+    }
+  }
+  if (checked_sources) *checked_sources = std::move(sources);
   return expanded;
 }
 
@@ -10060,7 +10131,8 @@ Result<ExecutionKernel::CollisionValidationSuccess> ExecutionKernel::validate_tr
       (planned_policy ? !planned_policy->contact_rules.empty()
                       : snapshot && !snapshot->contact_rules.empty());
   if (collision_checked_by_planning && !contact_rules_active) {
-    auto collision_curve = expand_for_collision_in_cell(trajectory, current_state);
+    auto collision_curve = expand_for_collision_in_cell(
+        trajectory, current_state, scene_snapshot_lease_inventory.preview_tool_position);
     if (!collision_curve.ok()) {
       return Result<CollisionValidationSuccess>::Err(std::move(collision_curve.error()));
     }
@@ -10118,8 +10190,10 @@ Result<ExecutionKernel::CollisionValidationSuccess> ExecutionKernel::validate_tr
     spring_samples = std::move(dense.value());
     checked_trajectory = &spring_samples;
   }
+  std::shared_ptr<const CellModelStateSources> checked_sources;
   auto collision_trajectory_result =
-      expand_for_collision_in_cell(*checked_trajectory, current_state);
+      expand_for_collision_in_cell(*checked_trajectory, current_state,
+                                   scene_snapshot_lease_inventory.preview_tool_position, &checked_sources);
   if (!collision_trajectory_result.ok()) {
     return Result<CollisionValidationSuccess>::Err(std::move(collision_trajectory_result.error()));
   }
@@ -10327,6 +10401,26 @@ Result<ExecutionKernel::CollisionValidationSuccess> ExecutionKernel::validate_tr
                            std::move(details));
     if (bundle.cause) SetCause(error, *bundle.cause);
     return Result<CollisionValidationSuccess>::Err(std::move(error));
+  }
+  // The checked sample may include peers, or belong to a densified or
+  // trimmed path. Keep the original sample, plus its commanded group order.
+  if (!diagnostic_preview && bundle.decision.action == CollisionDecisionAction::kReject &&
+      details.collision_result && details.first_failing_waypoint &&
+      details.collision_result->waypoint_index == details.first_failing_waypoint &&
+      details.first_failure_joint_names.size() == details.first_failure_positions_rad.size()) {
+    std::unordered_map<std::string_view, std::size_t> indices;
+    for (std::size_t i = 0; i < details.first_failure_joint_names.size(); ++i)
+      indices.emplace(details.first_failure_joint_names[i], i);
+    const auto& group = request.binding.model_group_binding.compiled_joint_names;
+    if (indices.size() == details.first_failure_joint_names.size() && !group.empty() &&
+        std::all_of(group.begin(), group.end(), [&](const auto& name) { return indices.contains(name); })) {
+      details.component_id = request.binding.controllable_component_id.value();
+      for (const auto& name : group)
+        details.collision_result->rejected_joint_indices.push_back(indices.at(name));
+      if (checked_sources)
+        details.collision_result->rejected_gripper_joint_indices = rejected_gripper_indices(
+            *checked_sources, request.binding.controllable_component_id, details.first_failure_joint_names);
+    }
   }
   auto error = MakeError(rejection_error_code, std::move(details));
   if (bundle.cause) SetCause(error, *bundle.cause);

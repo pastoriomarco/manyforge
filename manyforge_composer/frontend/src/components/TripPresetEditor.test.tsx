@@ -108,7 +108,7 @@ describe('trip presets: offered choices', () => {
     expect(attach).not.toContain(TRIP_PRESET_LABELS.stop_and_succeed);
     expect(attach).not.toContain(TRIP_PRESET_LABELS.stop_and_fail);
     expect(attach).not.toContain(TRIP_PRESET_LABELS.stop_and_ask_operator);
-    // Out of the box the default alarm + Stop + detach is its own preset, not Custom.
+    // Out of the box the default alarm + Stop is its own preset, not Custom.
     expect(attach).toContain(
       `<option value="stop_and_raise_alarm" selected="">${TRIP_PRESET_LABELS.stop_and_raise_alarm}</option>`,
     );
@@ -161,28 +161,28 @@ describe('trip presets: reading the current fields', () => {
       'stop_and_fail'],
     ['attach, omitted policy (the default)', attach(undefined), 'stop_and_raise_alarm'],
     ['attach, the explicit default', attach({
-      raise_alarm: true, stop_motion: true, set_key: null, detach: true,
+      raise_alarm: true, stop_motion: true, set_key: null,
     }), 'stop_and_raise_alarm'],
-    ['attach, the default without detach', attach({ detach: false }), 'custom'],
+    ['attach, the default with over-close detach', attach({ detach_on_overclose: true }), 'stop_and_raise_alarm'],
     ['attach, Stop without the alarm', attach({ raise_alarm: false }), 'custom'],
     ['attach, the default plus a key', attach({ set_key: 'part_lost' }), 'custom'],
     ['attach, keep moving with a key', attach({
-      raise_alarm: false, stop_motion: false, set_key: 'part_lost', detach: true,
+      raise_alarm: false, stop_motion: false, set_key: 'part_lost',
     }), 'keep_moving_set_key'],
-    ['attach, keep moving without detach', attach({
-      raise_alarm: false, stop_motion: false, set_key: 'part_lost', detach: false,
+    ['attach, keep moving with over-close detach', attach({
+      raise_alarm: false, stop_motion: false, set_key: 'part_lost', detach_on_overclose: true,
     }), 'keep_moving_set_key'],
     ['attach, partial policy naming a key', attach({
       raise_alarm: false, stop_motion: false, set_key: 'part_lost',
     }), 'keep_moving_set_key'],
     ['attach, keep moving with no key', attach({
-      raise_alarm: false, stop_motion: false, set_key: null, detach: true,
+      raise_alarm: false, stop_motion: false, set_key: null,
     }), 'custom'],
     ['attach, Stop and set a key', attach({
-      raise_alarm: false, stop_motion: true, set_key: 'part_lost', detach: true,
+      raise_alarm: false, stop_motion: true, set_key: 'part_lost',
     }), 'custom'],
     ['attach, a sourced key', attach({
-      raise_alarm: false, stop_motion: false, set_key: 'part_lost', detach: true,
+      raise_alarm: false, stop_motion: false, set_key: 'part_lost',
     }, { value_sources: { 'on_grasp_lost.set_key': { kind: 'program_parameter', reference: 'k' } } }), 'custom'],
     ['a node without trip settings', { ...moveNode, node_id: 'timer' }, 'custom'],
   ] as Array<[string, ProgramTreeNode, string]>)('%s', (_label, node, expected) => {
@@ -255,12 +255,12 @@ describe('trip presets: the fields each one writes', () => {
     expect(tripRetryLimitNode(tripRetryLimitNode(held, 4), 0)).toEqual(held);
   });
 
-  it('Stop and raise the alarm writes the default on_grasp_lost', () => {
+  it('Stop and raise the alarm preserves the over-close option', () => {
     const keepMoving: ProgramTreeNode = {
       ...attachNode,
       parameters: {
         ...attachNode.parameters,
-        on_grasp_lost: { raise_alarm: false, stop_motion: false, set_key: 'part_lost', detach: false },
+        on_grasp_lost: { raise_alarm: false, stop_motion: false, set_key: 'part_lost', detach_on_overclose: true },
       },
       value_sources: { 'on_grasp_lost.set_key': { kind: 'program_parameter', reference: 'k' } },
     };
@@ -268,33 +268,33 @@ describe('trip presets: the fields each one writes', () => {
       ...attachNode,
       parameters: {
         ...attachNode.parameters,
-        on_grasp_lost: { raise_alarm: true, stop_motion: true, set_key: null, detach: true },
+        on_grasp_lost: { raise_alarm: true, stop_motion: true, set_key: null, detach_on_overclose: true },
       },
     });
   });
 
-  it('Keep moving writes no Stop, no alarm and the key, keeping detach', () => {
+  it('Keep moving writes no Stop, no alarm and the key, preserving the over-close option', () => {
     expect(tripPresetNode(attachNode, 'keep_moving_set_key', 'part_lost')).toEqual({
       ...attachNode,
       parameters: {
         ...attachNode.parameters,
-        on_grasp_lost: { raise_alarm: false, stop_motion: false, set_key: 'part_lost', detach: true },
+        on_grasp_lost: { raise_alarm: false, stop_motion: false, set_key: 'part_lost' },
       },
     });
-    const noDetach: ProgramTreeNode = {
+    const withOverclose: ProgramTreeNode = {
       ...attachNode,
-      parameters: { ...attachNode.parameters, on_grasp_lost: { detach: false, set_key: 'part_lost' } },
+      parameters: { ...attachNode.parameters, on_grasp_lost: { detach_on_overclose: true, set_key: 'part_lost' } },
       value_sources: {
         'on_grasp_lost.raise_alarm': { kind: 'program_parameter', reference: 'alarm' },
         speed: { kind: 'program_parameter', reference: 'speed' },
       },
     };
     // The current key is kept when none is given; sources inside on_grasp_lost are dropped.
-    expect(tripPresetNode(noDetach, 'keep_moving_set_key')).toEqual({
+    expect(tripPresetNode(withOverclose, 'keep_moving_set_key')).toEqual({
       ...attachNode,
       parameters: {
         ...attachNode.parameters,
-        on_grasp_lost: { raise_alarm: false, stop_motion: false, set_key: 'part_lost', detach: false },
+        on_grasp_lost: { raise_alarm: false, stop_motion: false, set_key: 'part_lost', detach_on_overclose: true },
       },
       value_sources: { speed: { kind: 'program_parameter', reference: 'speed' } },
     });
@@ -390,7 +390,7 @@ describe('TripPresetEditor key creation', () => {
     const onCreateReference = vi.fn();
     const node: ProgramTreeNode = {
       ...attachNode,
-      parameters: { ...attachNode.parameters, on_grasp_lost: { detach: false } },
+      parameters: { ...attachNode.parameters, on_grasp_lost: { detach_on_overclose: true } },
     };
     const { host, find } = reactPropsHost();
     const { createRoot } = await import('react-dom/client');
@@ -407,7 +407,7 @@ describe('TripPresetEditor key creation', () => {
       const source = onCreateReference.mock.calls[0]?.[3] as ProgramReferenceSource;
       expect(source).toMatchObject({ nodeId: 'attach_part', parameterId: 'on_grasp_lost' });
       expect(createdReferenceValue(source, node.parameters.on_grasp_lost, 'part_dropped')).toEqual({
-        raise_alarm: false, stop_motion: false, set_key: 'part_dropped', detach: false,
+        raise_alarm: false, stop_motion: false, set_key: 'part_dropped', detach_on_overclose: true,
       });
     } finally {
       await act(() => root.unmount());

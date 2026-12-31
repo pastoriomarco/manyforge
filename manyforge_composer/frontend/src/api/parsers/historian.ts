@@ -53,6 +53,10 @@ export function parseHistorianEvent(value: unknown, path: string): HistorianEven
   };
 }
 
+const NODE_ATTEMPT_OUTCOMES = [
+  'succeeded', 'failed', 'interrupted', 'stopped', 'preempted', 'stopped_by_earlier_failure', 'not_started',
+] as const;
+
 function parseHistorianEventSummary(
   value: unknown,
   path: string,
@@ -73,7 +77,7 @@ function parseHistorianEventSummary(
     'occurred_at_utc_ns',
     'clock_owner',
     'wall_clock_regressed',
-  ], ['code', 'reason'], path);
+  ], ['code', 'reason', 'subject', 'outcome'], path);
   const schemaVersion = stringAt(record.schema_version, `${path}.schema_version`);
   if (schemaVersion !== 'manyforge.historian_event_summary.v4') {
     return fail(`${path}.schema_version`, 'manyforge.historian_event_summary.v4');
@@ -101,6 +105,8 @@ function parseHistorianEventSummary(
     wallClockRegressed: booleanAt(record.wall_clock_regressed, `${path}.wall_clock_regressed`),
     ...(record.code === undefined ? {} : { code: nonEmptyStringAt(record.code, `${path}.code`) }),
     ...(record.reason === undefined ? {} : { reason: nonEmptyStringAt(record.reason, `${path}.reason`) }),
+    ...(record.subject === undefined ? {} : { subject: nonEmptyStringAt(record.subject, `${path}.subject`) }),
+    ...(record.outcome === undefined ? {} : { outcome: oneOf(record.outcome, NODE_ATTEMPT_OUTCOMES, `${path}.outcome`) }),
   };
 }
 

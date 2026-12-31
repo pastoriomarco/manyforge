@@ -130,3 +130,39 @@ def test_owned_nodes_disable_external_library_log_files() -> None:
             keyword.value for keyword in node.keywords if keyword.arg == "ros_arguments"
         )
         assert ast.literal_eval(arguments) == ["--disable-external-lib-logs"]
+
+
+def _configured_bridges():
+    import yaml
+
+    models = _PACKAGE_ROOT.parent / "manyforge_example_models" / "models"
+    for card in sorted(models.glob("*/component.yaml")):
+        lane = yaml.safe_load(card.read_text()).get("lanes", {}).get("isaac", {})
+        if lane and "gripper_bridge" in lane:
+            yield pytest.param(lane, id=card.parent.name)
+
+
+@pytest.mark.parametrize("lane", list(_configured_bridges()))
+def test_namespaced_bridge_receives_shipped_linkage(tmp_path: Path, lane: dict) -> None:
+    import yaml
+
+    values = _bridge_values()
+    values.update(
+        gripper_bridge_parameters=str(_BRIDGE_FILE.parent / lane["gripper_bridge"]),
+        gripper_action_name=lane["controller"] + "/gripper_cmd",
+        gripper_command_topic=lane["command_topic"],
+        gripper_state_topic=lane["state_topic"],
+    )
+    module = _load_launch_module()
+    context = _context(module, tmp_path, **values)
+    bridge = module._launch_setup(context)[1]
+    path, overrides = evaluate_parameters(context, bridge._Node__parameters)
+    expected = yaml.safe_load(Path(str(path)).read_text())[
+        "/**/manyforge_isaac_gripper_action_bridge"
+    ]["ros__parameters"]
+    assert Path(str(path)) == Path(values["gripper_bridge_parameters"])
+    assert overrides["action_name"] == _NAMESPACE + "/" + values["gripper_action_name"]
+    assert overrides["command_topic"] == lane["command_topic"]
+    assert overrides["state_topic"] == lane["state_topic"]
+    assert expected["commanded_joint"] in expected["completion_joint_names"]
+    assert "completion_joint_names" not in overrides

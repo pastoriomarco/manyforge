@@ -13,9 +13,11 @@ before anything is sent).
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 from pathlib import Path
+import select
 import socket
-from typing import Any
+from typing import Any, Iterator
 
 import manyforge_headless_py as core  # type: ignore[import-not-found]
 
@@ -23,6 +25,8 @@ from manyforge_headless_api.cell_admission import (
     EXECUTION_RESPONSE_VERSION as CELL_ADMISSION_RESPONSE_VERSION,
 )
 from manyforge_headless_api.execution import (
+    EXECUTION_COMMAND_VERSION,
+    EXECUTION_OBSERVATION_SOCKET_FILE,
     EXECUTION_RESPONSE_VERSION,
     ExecutionCommandClient,
     _events_page,
@@ -87,6 +91,31 @@ class HostProbe(ExecutionCommandClient):
 
     def read_stop(self, event_id: int) -> dict[str, Any]:
         return self._host("read_stop", {"event_id": event_id})
+
+    @contextmanager
+    def waiting_view(self, application_start_id: str) -> Iterator[None]:
+        """Keep a cursor request outstanding on a stationary Mock cell."""
+        frame = self.observation()["observation"]
+        packet = core.encode_execution_command({
+            "api_version": EXECUTION_COMMAND_VERSION,
+            "command": "observation",
+            "after_application_start_id": application_start_id,
+            "after_source_epoch": frame["source_epoch"],
+            "after_source_sequence": frame["source_sequence"],
+        })
+        with self._probe_root.socket_address(EXECUTION_OBSERVATION_SOCKET_FILE) as address:
+            with socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET) as view:
+                # One padded FlatBuffer occupies half the Linux send buffer.
+                # A Unix seqpacket socket becomes writable again below a
+                # quarter, so writability proves the host took this packet.
+                view.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 1)
+                size = view.getsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF)
+                view.connect(address)
+                view.sendall(packet.ljust(size // 2, b"\0"))
+                readable, writable, _ = select.select([view], [view], [])
+                assert writable and not readable
+                yield
+                assert not select.select([view], [], [], 0)[0]
 
     def _exchange(self, command: dict[str, Any]) -> dict[str, Any]:
         return self._exchange_on(command, self._socket_path)

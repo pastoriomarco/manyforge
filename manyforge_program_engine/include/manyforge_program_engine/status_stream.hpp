@@ -64,6 +64,7 @@ struct StatusStreamCounts {
   /// One typed error copied whole (catalog::kLinkErrorMaxWireBytes, a
   /// constant, OD-547).
   std::size_t error_bytes{0U};
+  std::size_t target_joints{0U};
 };
 
 /// The stream's reservation (bytes): the encoder's buffer (one message;

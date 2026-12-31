@@ -1662,24 +1662,17 @@ class UpdateSceneObjectPoseRequest(StrictRequest):
         )
 
 
-class CarriedObjectGraspLostBound(StrictRequest):
-    """Attach-node bound around the attach-time carried offset."""
-
-    translation_m: Annotated[float, Field(gt=0, allow_inf_nan=False)]
-    rotation_rad: Annotated[float, Field(gt=0, allow_inf_nan=False)]
-
-
 class CarriedObjectGraspLostResponse(StrictRequest):
     """Attach-node loss response (grasp-lost contract section 6).
 
-    Sent only when it differs from the defaults; all four keys are present.
+    Sent only when it differs from the defaults.
     The scene owner refuses a default-equal member and an alarm without Stop.
     """
 
     raise_alarm: bool
     stop_motion: bool
     set_key: str | None
-    detach: bool
+    detach_on_overclose: bool = False
 
 
 class AttachCarriedObjectRequest(StrictRequest):
@@ -1694,7 +1687,6 @@ class AttachCarriedObjectRequest(StrictRequest):
         list[Annotated[str, Field(pattern=SHA256_PATTERN)]],
         Field(max_length=4096),
     ]
-    grasp_lost_bound: CarriedObjectGraspLostBound | None = None
     on_grasp_lost: CarriedObjectGraspLostResponse | None = None
     # OD-372: the component mounted on the target's robot that owns the
     # carrier frame and touch bodies; absent means the target's own.
@@ -2482,6 +2474,37 @@ class CapabilityCommandParticipantRequest(StrictRequest):
         return self
 
 
+class VerticalAlignmentRequest(StrictRequest):
+    axis: Literal["x", "y"]
+    mode: Literal["slope_matched", "straight_down"]
+    roll_deg: float = Field(default=0.0, allow_inf_nan=False)
+
+    @model_serializer(mode="wrap")
+    def serialize_alignment(self, handler) -> dict[str, Any]:
+        result = handler(self)
+        if "roll_deg" not in self.model_fields_set:
+            result.pop("roll_deg", None)
+        return result
+
+
+class MotionBasisRequest(StrictRequest):
+    vertical_alignment: VerticalAlignmentRequest | None = None
+
+    @field_validator("vertical_alignment", mode="before")
+    @classmethod
+    def require_alignment_object(cls, value: Any) -> Any:
+        if value is None:
+            raise ValueError("omit vertical_alignment to use the original basis")
+        return value
+
+    @model_serializer(mode="wrap")
+    def serialize_basis(self, handler) -> dict[str, Any]:
+        result = handler(self)
+        if self.vertical_alignment is None:
+            result.pop("vertical_alignment", None)
+        return result
+
+
 class ComponentFrameReferenceRequest(StrictRequest):
     type: Literal["component_frame"]
     frame: ProgramFrameReferenceRequest
@@ -2491,7 +2514,7 @@ class CellFrameReferenceRequest(StrictRequest):
     type: Literal["cell_frame"]
 
 
-class ComponentBodyReferenceRequest(StrictRequest):
+class ComponentBodyReferenceRequest(MotionBasisRequest):
     type: Literal["component_body"]
     body: ProgramCollisionBodyReferenceRequest
 
@@ -2510,7 +2533,7 @@ class SceneResourceReferenceRequest(StrictRequest):
         )
 
 
-class RuntimeObjectReferenceRequest(StrictRequest):
+class RuntimeObjectReferenceRequest(MotionBasisRequest):
     type: Literal["runtime_object"]
     runtime_object_id: str
 
@@ -2524,16 +2547,28 @@ class RuntimeObjectReferenceRequest(StrictRequest):
         )
 
 
-class InlinePoseReferenceRequest(StrictRequest):
+class InlinePoseReferenceRequest(MotionBasisRequest):
     type: Literal["pose"]
     pose: Pose3Request
 
 
+class MotionCellFrameReferenceRequest(CellFrameReferenceRequest, MotionBasisRequest):
+    pass
+
+
+class MotionComponentFrameReferenceRequest(ComponentFrameReferenceRequest, MotionBasisRequest):
+    pass
+
+
+class MotionSceneResourceReferenceRequest(SceneResourceReferenceRequest, MotionBasisRequest):
+    pass
+
+
 MotionReferenceRequest = Annotated[
-    CellFrameReferenceRequest
-    | ComponentFrameReferenceRequest
+    MotionCellFrameReferenceRequest
+    | MotionComponentFrameReferenceRequest
     | ComponentBodyReferenceRequest
-    | SceneResourceReferenceRequest
+    | MotionSceneResourceReferenceRequest
     | RuntimeObjectReferenceRequest
     | InlinePoseReferenceRequest,
     Field(discriminator="type"),
@@ -3171,15 +3206,21 @@ class PickOffsetEnvelopeRequest(StrictRequest):
         return self
 
 
-PickComponentFrameReferenceRequest = ComponentFrameReferenceRequest
+PickComponentFrameReferenceRequest = MotionComponentFrameReferenceRequest
 PickComponentBodyReferenceRequest = ComponentBodyReferenceRequest
-PickSceneResourceReferenceRequest = SceneResourceReferenceRequest
+PickSceneResourceReferenceRequest = MotionSceneResourceReferenceRequest
 PickRuntimeObjectReferenceRequest = RuntimeObjectReferenceRequest
 PickInlinePoseReferenceRequest = InlinePoseReferenceRequest
 # Pick and approach offsets accept every motion-reference form, including the
 # cell frame and another robot's frame; the native owner verifies a robot
 # qualifier against the Program Binding exactly like a motion reference.
 PickOffsetReferenceRequest = MotionReferenceRequest
+
+
+class VerticalPlaneRequest(StrictRequest):
+    include_straight_down: bool
+    max_roll_deg: Annotated[float, Field(ge=0, le=180, allow_inf_nan=False)]
+    roll_step_deg: Annotated[float, Field(gt=0, allow_inf_nan=False)]
 
 
 class PickCandidateSynthesisRequest(StrictRequest):
@@ -3208,6 +3249,7 @@ class PickCandidateSynthesisRequest(StrictRequest):
     translation_step_m: Annotated[float, Field(gt=0, allow_inf_nan=False)] = 0.01
     rotation_step_deg: Annotated[float, Field(gt=0, allow_inf_nan=False)] = 15.0
     force_vertical_pick: bool = False
+    vertical_plane: VerticalPlaneRequest | None = None
     min_tcp_z_m: Annotated[float | None, Field(ge=0, allow_inf_nan=False)] = None
     maximum_candidate_count: Annotated[int, Field(ge=1, le=4096)] = 4096
     search_strategy: Literal["first_feasible", "best_cost"] = "first_feasible"
@@ -3417,7 +3459,6 @@ class OperationRecoveryActionRequest(StrictRequest):
         "retry_after_scene_repair",
         "replan_from_stopped_state",
         "reset_cycle",
-        "close_operation",
     ]
     principal_id: str = ""
     expected_assessment_revision: Annotated[int, Field(ge=1, le=9_007_199_254_740_991)]

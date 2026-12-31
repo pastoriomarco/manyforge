@@ -1,3 +1,4 @@
+import { VerticalAlignmentFields } from './common/VerticalAlignmentFields';
 import { createContext, useCallback, useContext, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
 
 import { useRobotControl } from '../hooks/useRobotControl';
@@ -32,6 +33,7 @@ import { tcpEntryIdentityKey } from '../types/robotControl';
 import { displayId } from '../api/applicationIdentity';
 import type { LogicalSceneObject, LogicalSceneProjection, ProgramTreeNode, SourceModelProjection } from '../types/api';
 import { previewBodyIdentity } from '../state/runtimeScenePresentation';
+import { previewBodyLabel } from '../state/collisionBodyLabels';
 import { onOpenSettingsRequest } from '../state/settingsNavigation';
 import {
   DEFAULT_MOVE_TO_OPTIONS,
@@ -322,22 +324,6 @@ function ManualMotionSettingsControls({ controller, disabled }: {
       </details>
     </section>
   );
-}
-
-/** Use the retained viewer join for identity, but show its source name to people. */
-function previewBodyLabel(
-  identity: string,
-  resolved: ReturnType<typeof previewBodyIdentity>,
-  sourceModel: SourceModelProjection | null,
-): string {
-  if (resolved === null) return identity;
-  if (resolved.kind === 'object') return resolved.name;
-  const parts = identity.split('/');
-  const occurrences = sourceModel?.occurrences.filter((occurrence) => occurrence.component_id === parts[1]
-    && occurrence.model_instance_id === parts[3]) ?? [];
-  const links = occurrences.length === 1
-    ? occurrences[0].links.filter((link) => link.viewer_link_name === resolved.name) : [];
-  return links.length === 1 ? `${parts[1]} · ${links[0].source_link_name}` : identity;
 }
 
 export function RobotControlPanelView({
@@ -1221,6 +1207,11 @@ export function RobotControlPanelView({
                       )}
                       {selectedMoveSource?.kind === 'pose' && (
                         <>
+                          {(selectedMoveSource.group === 'frame' || selectedMoveSource.group === 'object') && (
+                            <VerticalAlignmentFields disabled={authoringBlocked || !moveSourceId}
+                              source={selectedMoveSource.pose} value={moveOptions.verticalAlignment}
+                              onChange={(verticalAlignment) => controller.editMoveToOptions({ verticalAlignment })} />
+                          )}
                           <label>
                             <span>Orientation</span>
                             <select

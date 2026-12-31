@@ -1210,6 +1210,44 @@ TEST_F(ExecutionKernelTest, MotionPreviewIkFallbackPlansPathToExactSolvedPose) {
   EXPECT_EQ(cache.size(), 0U);
 }
 
+TEST_F(ExecutionKernelTest, BlockedManualPoseKeepsDiagnosticGhostAndPathWithoutAuthority) {
+  collision_engine->result_for_query = [](const CollisionQuery& query) -> std::optional<CollisionResult> {
+    if (query.query_id.starts_with("motion_preview_geometry_") ||
+        (query.waypoint_index && *query.waypoint_index == 1))
+      return make_authoritative_collision_result();
+    return std::nullopt;
+  };
+  PlanResultDTO failed;
+  failed.error = MakeError(kErrorIkFailed, ErrorReason::native_ik_collision);
+  PlanResultDTO fallback;
+  fallback.trajectory = make_test_trajectory_from({0.0, 0.0}, {0.4, 0.5});
+  planner.result_sequence = {failed, fallback};
+  planner.next_ik_result = IkResultDTO{true, {ResourceId("joint.1"), ResourceId("joint.2")},
+                                     {"j1", "j2"}, {0.4, 0.5}, std::nullopt};
+  auto inventory = collision_world_publisher.current_scene_snapshot_lease_inventory();
+  ASSERT_TRUE(inventory);
+  auto request = make_test_request("blocked_manual_pose");
+  request.motion = PoseGoalDTO{make_pose(0.3, 0.1, 0.2)};
+  std::optional<MotionPathPreview> path;
+  const auto result = kernel.preview_motion(request, std::move(*inventory),
+      RobotStateDTO{{"j1", "j2"}, {0.0, 0.0}, {}}, 0U, {}, &path);
+  ASSERT_FALSE(result.ok());
+  EXPECT_EQ(result.error().code, kErrorIkFailed);
+  EXPECT_TRUE(HasReason(result.error(), ErrorReason::native_ik_collision));
+  ASSERT_TRUE(planner.last_ik_request);
+  EXPECT_EQ(planner.last_ik_request->collision_mode, PlannerCollisionMode::kDiagnosticDisabled);
+  EXPECT_EQ(planner.last_request.collision_mode, PlannerCollisionMode::kDiagnosticDisabled);
+  ASSERT_TRUE(path);
+  EXPECT_EQ(path->diagnostic_kind, "collision_disabled_ik_path");
+  ASSERT_GE(path->samples.size(), 2U);
+  const auto& ghost = path->samples.back();
+  EXPECT_EQ(ghost.positions_rad, (std::vector<double>{0.4, 0.5}));
+  ASSERT_EQ(ghost.contacts.size(), 1U);
+  EXPECT_EQ(ghost.contacts.front().disposition, MotionPreviewContactDisposition::kRefused);
+  EXPECT_EQ(execution.execute_count, 0);
+  EXPECT_EQ(cache.size(), 0U);
+}
+
 TEST_F(ExecutionKernelTest, MotionPreviewIkPathFailureKeepsAlreadyCheckedPose) {
   for (int mode = 0; mode < 3; ++mode) {
     planner.plan_count = 0;
@@ -1324,7 +1362,7 @@ TEST_F(ExecutionKernelTest, MotionPreviewTimeoutRetainsUnderlyingFailureDiagnost
     // CHANGED-BY: error-text slice (OD-516/518): the message, the failure_stage
     // detail and the flattened deepest underlying_error_* (a cause has no cause of
     // its own, OD-511 (d)) are gone; the cause is the planner's error itself.
-    const auto* budget = DetailsOf<link::ErrorDetailsCartesianPathT>(error);
+    const auto* budget = DetailsOf<link::ErrorDetailsPlanningJobT>(error);
     ASSERT_NE(budget, nullptr);
     EXPECT_EQ(budget->planning_elapsed_ns, 200000000);
     EXPECT_EQ(budget->planning_budget_ns, 100000000);
@@ -1759,7 +1797,7 @@ TEST_F(ExecutionKernelTest, MotionPreviewTimeoutAfterSuccessDoesNotInventFailure
   EXPECT_EQ(result.error().code, kErrorPlanningTimeout);
   EXPECT_TRUE(HasReason(result.error(), ErrorReason::motion_preview_planning_timeout));
   const auto* budget =
-      DetailsOf<link::ErrorDetailsCartesianPathT>(result.error());
+      DetailsOf<link::ErrorDetailsPlanningJobT>(result.error());
   ASSERT_NE(budget, nullptr);
   EXPECT_EQ(budget->planning_elapsed_ns, 200000000);
   EXPECT_EQ(budget->planning_budget_ns, 100000000);
@@ -1858,7 +1896,7 @@ class HeldTerminalCleanup final {
           struct ExitSignal {
             HeldTerminalCleanup* owner{};
             ~ExitSignal() {
-              if (owner != nullptr) owner->set(owner->exited_);
+              if (owner != nullptr) owner->exit();
             }
           };
           thread_local ExitSignal exit_signal;
@@ -1870,14 +1908,31 @@ class HeldTerminalCleanup final {
         })) {}
   ~HeldTerminalCleanup() {
     Release();
+    ReleaseExit();
     WaitWorkerExited();
     kernel_.unsubscribe_events(handle_);
   }
   bool WaitHeld() { return wait(held_); }
   void Release() { set(released_); }
   bool WaitWorkerExited() { return wait(exited_); }
+  /// Before `Release`: the worker ends its cleanup but its thread, and so a
+  /// join of it, is held until `ReleaseExit`.
+  void HoldExit() {
+    std::lock_guard lock(mutex_);
+    exit_released_ = false;
+  }
+  bool WaitExitHeld() { return wait(exiting_); }
+  void ReleaseExit() { set(exit_released_); }
 
  private:
+  void exit() {
+    std::unique_lock lock(mutex_);
+    exiting_ = true;
+    changed_.notify_all();
+    changed_.wait(lock, [this] { return exit_released_; });
+    exited_ = true;
+    changed_.notify_all();
+  }
   void set(bool& flag) {
     std::lock_guard lock(mutex_);
     flag = true;
@@ -1894,6 +1949,8 @@ class HeldTerminalCleanup final {
   std::condition_variable changed_;
   bool held_{};
   bool released_{};
+  bool exiting_{};
+  bool exit_released_{true};
   bool exited_{};
   SubscriptionHandle handle_;
 };
@@ -1933,6 +1990,64 @@ TEST_F(ExecutionKernelTest, FailedExecutionWaitsForTerminalCleanupThenIsRetryRea
   EXPECT_EQ(decided.reason_code, reason_codes::kRecoveryFailedValidationRetryable);
   EXPECT_TRUE(decided.retry_admissible);
   EXPECT_TRUE(decided.eligible_close);
+}
+
+// A close names the assessment it was decided on. While it joins the ended
+// worker, the observation poll publishes the join's own transient state.
+class ExecutionKernelCloseJoinTest : public ExecutionKernelTest {
+ protected:
+  void CloseAcrossAPoll(const bool robot_moves) {
+    fail_preparation_retryably(planner);
+    std::future<KernelCloseResultDTO> closing;  // Ends after `cleanup` let the worker go.
+    HeldTerminalCleanup cleanup(kernel);
+    cleanup.HoldExit();
+    ASSERT_TRUE(kernel.PrepareMotion(prepared_motion_request(make_test_request("ik"))).ok());
+    ASSERT_TRUE(cleanup.WaitHeld());
+    cleanup.Release();
+    ASSERT_TRUE(cleanup.WaitExitHeld());
+    scheduler.advance_to(clock.now());
+    install_at_rest_recovery_observation();
+    const auto decided = kernel.get_recovery_assessment();
+    ASSERT_TRUE(decided.eligible_close);
+    ASSERT_TRUE(decided.observed_state_at_rest);
+
+    auto request = close_request(decided);
+    request.expected_assessment_revision = decided.assessment_revision;
+    closing = std::async(std::launch::async, [this, request] {
+      return kernel.close_execution(request);
+    });
+    // A poll before the join publishes nothing new and schedules the next.
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    while (!kernel.get_recovery_assessment().stronger_authority_active &&
+           std::chrono::steady_clock::now() < deadline) {
+      scheduler.advance_to(clock.now() +
+                           ExecutionKernelConfig{}.recovery_observation_poll_period_ns);
+      std::this_thread::yield();
+    }
+    const auto joining = kernel.get_recovery_assessment();
+    ASSERT_TRUE(joining.stronger_authority_active);
+    ASSERT_GT(joining.assessment_revision, decided.assessment_revision);
+    if (robot_moves) execution.publish_observed_state(clock.now(), {1.0, 1.0}, {1.0, 0.0});
+    cleanup.ReleaseExit();
+    result = closing.get();
+  }
+
+  std::optional<KernelCloseResultDTO> result;
+};
+
+TEST_F(ExecutionKernelCloseJoinTest, UnchangedFactsKeepTheRevisionTheCloseNames) {
+  ASSERT_NO_FATAL_FAILURE(CloseAcrossAPoll(/*robot_moves=*/false));
+  EXPECT_TRUE(result->accepted) << (result->error ? ErrorJson(*result->error) : std::string());
+  EXPECT_EQ(kernel.get_status().state, ExecutionState::kIdle);
+}
+
+TEST_F(ExecutionKernelCloseJoinTest, ChangedFactsRefuseTheClose) {
+  ASSERT_NO_FATAL_FAILURE(CloseAcrossAPoll(/*robot_moves=*/true));
+  EXPECT_FALSE(result->accepted);
+  ASSERT_TRUE(result->error);
+  EXPECT_EQ(reason_of(*result->error), reason_codes::kRecoveryStaleAssessment);
+  EXPECT_FALSE(result->resulting_assessment.observed_state_at_rest);
+  EXPECT_EQ(ended_as(kernel), "failed");
 }
 
 TEST_F(ExecutionKernelTest, ResetRetainsRetryableValidationBeforeReleasingThePreparedSession) {
@@ -2377,6 +2492,18 @@ TEST_F(ExecutionKernelTest, NeverDispatchedPreparedFailureRetryDeadlineFollowsMe
   ASSERT_TRUE(fresh.observed_state_fresh);
   ASSERT_GT(fresh.observed_state_valid_until_ns, clock.now());
 
+  // Each extension is announced, outside the numbered event sequence; no
+  // changed assessment is.
+  int extensions = 0;
+  int changes = 0;
+  const auto subscription = kernel.subscribe_events([&](const KernelEvent& event) {
+    if (event.type == KernelEventType::kRecoveryAssessmentChanged) ++changes;
+    if (event.type != KernelEventType::kRecoveryObservationExtended) return;
+    ++extensions;
+    EXPECT_EQ(event.execution_id, prepared.value());
+    EXPECT_EQ(event.sequence, 0U);
+  });
+  auto valid_until_ns = fresh.observed_state_valid_until_ns;
   // Fresh samples keep the published deadline ahead of the clock across
   // several of their own freshness budgets, at one stable revision.
   const auto budget_ns = fresh.observed_state_valid_until_ns - (clock.now() - kStepNs);
@@ -2388,7 +2515,15 @@ TEST_F(ExecutionKernelTest, NeverDispatchedPreparedFailureRetryDeadlineFollowsMe
     EXPECT_EQ(current.assessment_revision, fresh.assessment_revision);
     EXPECT_EQ(current.status, RecoveryAssessmentStatus::kRetryReady);
     EXPECT_GT(current.observed_state_valid_until_ns, clock.now() - kStepNs);
+    if (current.observed_state_valid_until_ns != valid_until_ns) {
+      valid_until_ns = current.observed_state_valid_until_ns;
+      EXPECT_GT(std::exchange(extensions, 0), 0);
+    }
+    EXPECT_EQ(extensions, 0);
   }
+  EXPECT_GT(valid_until_ns, fresh.observed_state_valid_until_ns);
+  EXPECT_EQ(changes, 0);
+  kernel.unsubscribe_events(subscription);
   execution.publish_observed_state(clock.now(), {1.0, 1.0}, {0.0, 0.0});
   scheduler.advance_to(clock.now());
   const auto extended = kernel.get_recovery_assessment();
@@ -3572,7 +3707,7 @@ TEST_F(ExecutionKernelTest, Execute_CacheHitValidationFailure_BlocksExecution) {
 }
 
 TEST_F(ExecutionKernelTest,
-       ApplyRecoveryAction_GeneralCloseRetiresFailedAttemptWithoutResetOrMotion) {
+       CloseRetiresFailedAttemptWithoutResetOrMotion) {
   store_cache("close_failed", make_test_trajectory());
   context.next_validation = ValidationResultDTO{
       false, MakeError(kErrorValidationCollision)};
@@ -3592,8 +3727,14 @@ TEST_F(ExecutionKernelTest,
   EXPECT_EQ(after_reset.fact, before_reset.fact);
   EXPECT_EQ(execution.reset_count, resets);
   EXPECT_EQ(execution.execute_count, dispatches);
-  const auto result = apply_recovery_action_after_projection(
-      kernel, RecoveryAction::kCloseOperation, "program_runner", "failure propagated");
+  auto exact = close_request(kernel.get_recovery_assessment());
+  exact.expected_assessment_revision =
+      kernel.get_recovery_assessment().assessment_revision + 1U;
+  const auto stale = kernel.close_execution(exact);
+  EXPECT_FALSE(stale.accepted);
+  ASSERT_TRUE(stale.error);
+  EXPECT_EQ(reason_of(*stale.error), reason_codes::kRecoveryStaleAssessment);
+  const auto result = kernel.close_execution(close_request(kernel.get_recovery_assessment()));
   ASSERT_TRUE(result.accepted) << (result.error ? ErrorJson(*result.error) : std::string(""));
   EXPECT_EQ(kernel.get_status().state, ExecutionState::kIdle);
   EXPECT_EQ(execution.reset_count, resets);
@@ -4599,6 +4740,48 @@ TEST_F(ExecutionKernelTest, Execute_BoundedPenetrationLaterFirstContactEmitsNati
   EXPECT_EQ(raised_collision->contact_rule->within_penetration_bound, false);
 }
 
+TEST_F(ExecutionKernelTest, RejectedPathIdentifiesTheGripperInTheActualCheckedSample) {
+  const auto request = make_test_request("checked_gripper");
+  const std::vector<std::string> names{"finger"};
+  const std::vector<double> positions{0.008};
+  const auto gripper = std::make_shared<ObservedRobotStatePublication>(
+      names, std::vector<ObservedRobotStateSourceConfig>{ObservedRobotStateSourceConfig{
+                 ObservedRobotStateSourceKind::kCommandedState, "tool",
+                 ObservedRobotStateAuthorityProfile::kCommandedSimulation, 0}});
+  ASSERT_TRUE(gripper->publish(ObservedRobotStateSourceKind::kCommandedState, names, positions, {},
+                               clock.now(), clock.now()).published);
+  const auto cell = std::make_shared<CellModelStateHandle>();
+  cell->Replace(std::make_shared<const CellModelStateSources>(CellModelStateSources{
+      {ControllableComponentId("tool"), gripper, {}, request.binding.controllable_component_id}}));
+  auto ports = test_execution_kernel_ports(context_owner);
+  ports.cell_model_state = cell;
+  const auto target = std::make_unique<ExecutionKernel>(
+      planner_owner, ports, execution_owner, clock_owner, scheduler, cache_owner);
+  configure_authoritative_collision_validation(*target, collision_world_publisher_owner, collision_engine);
+  collision_world_publisher.current_policy = make_contact_rule_test_policy();
+  target->set_collision_validation_policy_snapshot(make_contact_rule_test_policy());
+  collision_engine->default_result = make_authoritative_collision_result();
+  auto expanded = make_test_trajectory();
+  expanded.joint_names.push_back("finger");
+  for (auto &point : expanded.waypoints) point.positions_rad.push_back(0.0);
+  context.next_expand_result = Result<TrajectoryDTO>::Ok(expanded);
+  std::optional<ErrorDTO> error;
+  const auto subscription = target->subscribe_events([&](const KernelEvent& event) {
+    if (event.type == KernelEventType::kErrorRaised) error = event.error;
+  });
+  const auto prepared = target->PrepareMotion(prepared_motion_request(request));
+  ASSERT_TRUE(prepared.ok()) << ErrorJson(prepared.error());
+  ASSERT_TRUE(target->wait_for_completion(2'000'000'000));
+  scheduler.advance_to(clock.now());
+  target->unsubscribe_events(subscription);
+  const auto* details = collision_of(error);
+  ASSERT_NE(details, nullptr);
+  ASSERT_TRUE(details->collision_result);
+  EXPECT_EQ(details->collision_result->rejected_gripper_joint_indices, (std::vector<std::uint64_t>{2}));
+  ASSERT_EQ(details->first_failure_positions_rad.size(), 3U);
+  EXPECT_DOUBLE_EQ(details->first_failure_positions_rad[2], positions[0]);
+}
+
 TEST_F(ExecutionKernelTest, Execute_AuthoritativeCollisionDiagnosticsReportClassifiedFailurePair) {
   // This test is about the cached trajectory: the replan stands on the
   // planner's check (`collision_check_fresh_plans` off).
@@ -4609,6 +4792,8 @@ TEST_F(ExecutionKernelTest, Execute_AuthoritativeCollisionDiagnosticsReportClass
   CollisionResult result;
   result.in_collision = true;
   result.normalized_pairs = {allowed_pair, blocking_pair};
+  result.pair_clearances = {CollisionPairClearance{allowed_pair, -0.01},
+                            CollisionPairClearance{blocking_pair, -0.000278}};
   result.engine_status = CollisionEngineStatus::kOk;
   result.decision = CollisionDecisionResult::kFail;
   collision_engine->default_result = result;
@@ -4645,6 +4830,8 @@ TEST_F(ExecutionKernelTest, Execute_AuthoritativeCollisionDiagnosticsReportClass
   EXPECT_EQ(details->collision_result->first_failure_pair, failure_pair);
   EXPECT_EQ(details->collision_result->first_failure_classification,
             PairClassification::blocking_collision);
+  EXPECT_EQ(details->collision_result->penetration_depth_m, 0.000278);
+  EXPECT_EQ(details->collision_result->rejected_joint_indices, (std::vector<std::uint64_t>{0, 1}));
   EXPECT_EQ(details->first_failure_joint_names, (std::vector<std::string>{"j1", "j2"}));
   EXPECT_EQ(details->first_failure_positions_rad, (std::vector<double>{0.0, 0.0}));
   EXPECT_EQ(details->first_failure_time_from_start_s, 0.0);
@@ -15883,6 +16070,18 @@ INSTANTIATE_TEST_SUITE_P(Blend, JoinedExecutionTest,
                                            JoinedEnding::SceneBeforeJoin, JoinedEnding::GoalMovedRechecked,
                                            JoinedEnding::SceneRechecked, JoinedEnding::GoalMovedUnchecked));
 
+// A cancelled preparation is retired only after its thread has ended; until
+// then the Kernel answers false and its owner asks again.
+bool retire_cancelled_preparation(ExecutionKernel& kernel, std::uint64_t candidate) {
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+  for (;;) {
+    const auto retired = kernel.RetireCancelledPreparedMotion(candidate);
+    if (!retired.ok() || retired.value()) return retired.ok();
+    if (std::chrono::steady_clock::now() > deadline) return false;
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  }
+}
+
 TEST_P(JoinedExecutionTest, ControllerAcceptanceCommitsJoinedPathWithoutTakeoverProofOrReplan) {
   class ScheduledExecution final : public KernelReplacementCommitExecution {
    public:
@@ -16078,8 +16277,7 @@ TEST_P(JoinedExecutionTest, ControllerAcceptanceCommitsJoinedPathWithoutTakeover
     ASSERT_TRUE(observed.ok());
     ASSERT_EQ(observed.value().state, ResolvedPreparedMotionExecutionStateDTO::kPreparationFailed);
     ASSERT_TRUE(robot.CancelPreparedMotion(refused.value()).ok());
-    const auto retired = robot.RetireCancelledPreparedMotion(refused.value());
-    ASSERT_TRUE(retired.ok() && retired.value());
+    ASSERT_TRUE(retire_cancelled_preparation(robot, refused.value()));
     EXPECT_EQ(stale->state(), ExecutionDispatchToken::State::kFenced);
     EXPECT_EQ(backend->replacements, 0);
     EXPECT_TRUE(robot.JoinedPathStatus(81U).status == PreparedJoin::kReady);
@@ -16164,8 +16362,7 @@ TEST_P(JoinedExecutionTest, ControllerAcceptanceCommitsJoinedPathWithoutTakeover
     EXPECT_EQ(robot.get_status().execution_id, first.value());
     EXPECT_EQ(robot.get_status().state, ExecutionState::kExecuting);
     ASSERT_TRUE(robot.CancelPreparedMotion(candidate.value()).ok());
-    const auto released = robot.RetireCancelledPreparedMotion(candidate.value());
-    ASSERT_TRUE(released.ok() && released.value());
+    ASSERT_TRUE(retire_cancelled_preparation(robot, candidate.value()));
     backend->complete();
     ASSERT_TRUE(robot.wait_for_completion(2'000'000'000));
     robot.unsubscribe_events(listener);
@@ -16227,8 +16424,7 @@ TEST_P(JoinedExecutionTest, ControllerAcceptanceCommitsJoinedPathWithoutTakeover
       EXPECT_EQ(rejected.value().replacement->phase, PreparedMotionReplacementPhaseDTO::kNoEffect);
       EXPECT_TRUE(HasReason(*rejected.value().error, ErrorReason::controller_result_failed));
       ASSERT_TRUE(robot.CancelPreparedMotion(second.value()).ok());
-      const auto released = robot.RetireCancelledPreparedMotion(second.value());
-      ASSERT_TRUE(released.ok() && released.value());
+      ASSERT_TRUE(retire_cancelled_preparation(robot, second.value()));
       EXPECT_EQ(robot.get_status().state, ExecutionState::kExecuting);
     }
     backend->complete();
@@ -16262,8 +16458,7 @@ TEST_P(JoinedExecutionTest, ControllerAcceptanceCommitsJoinedPathWithoutTakeover
     EXPECT_EQ(ended.execution_id, first.value());
     ASSERT_TRUE(ended.fact && ended.fact->error);
     EXPECT_EQ(ended.fact->error->code, kErrorExecutionTimeout);
-    const auto released = robot.RetireCancelledPreparedMotion(second.value());
-    EXPECT_TRUE(released.ok() && released.value());
+    EXPECT_TRUE(retire_cancelled_preparation(robot, second.value()));
   }
 }
 
@@ -16375,8 +16570,7 @@ TEST_F(ExecutionKernelTest, BlendedCartesianPathKeepsItsPointTimesForResume) {
             2U);
 
   ASSERT_TRUE(robot.CancelPreparedMotion(candidate.value()).ok());
-  const auto released = robot.RetireCancelledPreparedMotion(candidate.value());
-  EXPECT_TRUE(released.ok() && released.value());
+  EXPECT_TRUE(retire_cancelled_preparation(robot, candidate.value()));
   planner.on_plan = {};
   context.on_validate = {};
   context.next_validation = ValidationResultDTO{true, {}};
@@ -17340,8 +17534,6 @@ TEST_F(ExecutionKernelTest,
   EXPECT_TRUE(assessment.eligible_close);
   EXPECT_TRUE(assessment.backend_stop_confirmed);
   EXPECT_EQ(assessment.stop_event_id, reference.value());
-  EXPECT_TRUE(std::find(assessment.allowed_actions.begin(), assessment.allowed_actions.end(),
-                        RecoveryAction::kCloseOperation) != assessment.allowed_actions.end());
   EXPECT_EQ(owner.get_status().state, failed.state);
   EXPECT_EQ(owner.get_status().fact, std::optional(original_fact));
 
@@ -17357,13 +17549,9 @@ TEST_F(ExecutionKernelTest,
   ASSERT_FALSE(conflict.ok());
   EXPECT_TRUE(HasReason(conflict.error(), ErrorReason::addressed_motion_stop_identity_conflict));
 
-  const KernelRecoveryActionRequestDTO close{
-      TestRequestKey("ack.settled-failure.close"), RecoveryAction::kCloseOperation, "operator",
-      assessment.assessment_revision, assessment.control_command_epoch, assessment.execution_id,
-      "acknowledge contained failure", false};
   const auto resets = execution.reset_count;
   const auto stops = execution.stop_count;
-  const auto retired = owner.apply_recovery_action(close);
+  const auto retired = owner.close_execution(close_request(assessment));
   ASSERT_TRUE(retired.accepted) << (retired.error ? ErrorJson(*retired.error) : std::string("closure refused"));
   EXPECT_EQ(owner.get_status().state, ExecutionState::kIdle);
   EXPECT_EQ(execution.execute_count, 1);

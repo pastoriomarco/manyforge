@@ -93,12 +93,23 @@ template <class In, class T>
 
 [[nodiscard]] link::UnionIn<link::MotionReference> UnionOf(Build &b, const intent::MotionReference &reference) {
   using U = link::MotionReference;
+  const auto aligned = [&](auto *in) {
+    const auto choice = std::visit([](const auto &arm) { return arm.vertical_alignment; }, reference);
+    if (choice) {
+      auto *a = b.arena.Make<link::VerticalAlignmentIn>(1U);
+      a->axis = choice->axis;
+      a->mode = choice->mode;
+      a->roll_deg = choice->roll_deg;
+      in->vertical_alignment = a;
+    }
+    return in;
+  };
   if (std::holds_alternative<intent::CellFrameReference>(reference))
-    return {U::cell_frame, b.arena.Make<link::CellFrameReferenceIn>(1U)};
+    return {U::cell_frame, aligned(b.arena.Make<link::MotionCellFrameReferenceIn>(1U))};
   if (const auto *frame = std::get_if<intent::ComponentFrameReference>(&reference)) {
-    auto *in = b.arena.Make<link::ComponentFrameReferenceIn>(1U);
+    auto *in = b.arena.Make<link::MotionComponentFrameReferenceIn>(1U);
     in->frame = One<link::FrameReferenceIn>(b, frame->frame);
-    return {U::component_frame, in};
+    return {U::component_frame, aligned(in)};
   }
   if (const auto *body = std::get_if<intent::ComponentBodyReference>(&reference)) {
     auto *ref = b.arena.Make<link::ComponentBodyRefIn>(1U);
@@ -106,21 +117,21 @@ template <class In, class T>
     ref->collision_body_id = body->body.collision_body_id;
     auto *in = b.arena.Make<link::ComponentBodyReferenceIn>(1U);
     in->body = ref;
-    return {U::component_body, in};
+    return {U::component_body, aligned(in)};
   }
   if (const auto *resource = std::get_if<intent::SceneResourceReference>(&reference)) {
-    auto *in = b.arena.Make<link::SceneResourceReferenceIn>(1U);
+    auto *in = b.arena.Make<link::MotionSceneResourceReferenceIn>(1U);
     in->scene_resource_id = resource->scene_resource_id;
-    return {U::scene_resource, in};
+    return {U::scene_resource, aligned(in)};
   }
   if (const auto *object = std::get_if<intent::RuntimeObjectReference>(&reference)) {
     auto *in = b.arena.Make<link::RuntimeObjectReferenceIn>(1U);
     in->runtime_object_id = object->runtime_object_id;
-    return {U::runtime_object, in};
+    return {U::runtime_object, aligned(in)};
   }
   auto *in = b.arena.Make<link::PoseReferenceIn>(1U);
   in->pose = One<link::PoseIn>(b, std::get<intent::PoseReference>(reference).pose);
-  return {U::pose, in};
+  return {U::pose, aligned(in)};
 }
 /// A nullable or omittable MotionReference (none: no value).
 [[nodiscard]] link::UnionIn<link::MotionReference> MaybeUnion(Build &b,
@@ -226,6 +237,13 @@ template <class In, class T>
     auto *at = b.arena.Make<link::LinearPositionIn>(1U);
     at->value_m = std::get<intent::LinearPosition>(gripper.position).value_m;
     in->position = {link::CoordinatePosition::linear_m, at};
+  }
+  if (const auto &range = gripper.part_held) {
+    auto *at = b.arena.Make<link::PartHeldRangeIn>(1U);
+    at->min_position = range->min_position;
+    at->max_position = range->max_position;
+    at->expected_position = range->expected_position;
+    in->part_held = at;
   }
   if (gripper.max_effort.has_value()) {
     if (const auto *angular = std::get_if<intent::AngularEffort>(&*gripper.max_effort)) {

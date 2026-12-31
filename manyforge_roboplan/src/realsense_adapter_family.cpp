@@ -37,7 +37,7 @@ manyforge::roboplan_backend::ComponentAdapters make_realsense_adapter(
   std::shared_ptr<RosCameraStreamLink> link;
   HandEyeLauncher start_handeye;
   if (settings.lane != "mock") {
-    link = std::make_shared<RosCameraStreamLink>(context.node, settings.topics, context.clock,
+    link = std::make_shared<RosCameraStreamLink>(context.node, settings, context.clock,
                                                  context.ros_entity_owner);
     start_handeye = [request = handeye_container_request(context.component_id.value(),
                                                         settings.topics)] {

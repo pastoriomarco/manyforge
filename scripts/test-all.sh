@@ -1006,6 +1006,19 @@ run_ros_tests() {
     else
         FAIL=$((FAIL + 1))
     fi
+    # The bringup package's launch files and nodes, with the overlay the build
+    # used; in a sharded run, the first shard only.
+    if [[ "$mode" == ros ]] && (( ${TEST_SHARD_INDEX:-1} == 1 )); then
+        if ( source_ros_integration_environment "$build_root" || exit 1
+             cd "$WORKSPACE" || exit 1
+             PYTHONPATH="$WORKSPACE/manyforge_ros_bringup:${PYTHONPATH:-}" \
+                 pytest manyforge_ros_bringup/tests/ -p no:cacheprovider \
+                     -p no:launch_testing -p no:launch_ros -v ); then
+            PASS=$((PASS + 1))
+        else
+            FAIL=$((FAIL + 1))
+        fi
+    fi
 }
 
 # Process tests whose cell is the ros2_control mock lane. They need the

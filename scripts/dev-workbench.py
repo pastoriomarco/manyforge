@@ -511,7 +511,6 @@ def _capture_ros_bootstrap_project(
     the folders Composer and Headless read below."""
 
     from manyforge_behavior.model_source_capture import (
-        PERCEPTION_RUNTIME_KIND,
         ModelSourceCaptureError,
         SceneMeshPathError,
         capture_deployment_model_sources,
@@ -523,10 +522,6 @@ def _capture_ros_bootstrap_project(
         AuthoringForestError,
         derive_candidate,
         validate_invariants,
-    )
-    from manyforge_composer.backend.deployment_intent import (
-        MODEL_FREE_RUNTIME_KINDS,
-        SIMULATOR_RUNTIME_KIND,
     )
     from manyforge_composer.backend.scenario_artifacts import (
         ScenarioArtifactError,
@@ -547,24 +542,15 @@ def _capture_ros_bootstrap_project(
             read_roots=[str(root) for root in readable],
         )
         deployment = scenario["deployment_draft"]
-        runtime_kinds = {
-            component.get("configuration", {}).get("runtime_kind")
+        # This launcher needs a controller. The activation preparer owns
+        # component support and validates the whole deployment before startup.
+        if not any(
+            component.get("configuration", {}).get("runtime_kind") == "ros2_control"
             for component in (deployment or {}).get("components", [])
-            if "runtime_kind" in component.get("configuration", {})
-        }
-        # Model-free components (I/O providers, pose sources, AI models), a
-        # simulator (OD-427) and perception components (OD-460) run inside
-        # the same ROS execution host. The
-        # activation preparer remains the real gate; this only refuses what
-        # ROS startup cannot run.
-        if "ros2_control" not in runtime_kinds or not runtime_kinds <= (
-            {"ros2_control", SIMULATOR_RUNTIME_KIND, PERCEPTION_RUNTIME_KIND}
-            | MODEL_FREE_RUNTIME_KINDS
         ):
             raise WorkbenchError(
                 "ROS startup requires an intended first Scenario with a "
-                "ros2_control execution component and otherwise only I/O "
-                "provider, pose source, AI model, simulator or perception components"
+                "ros2_control execution component"
             )
         catalog = build_node_environment().catalog
         authoring = scenario["program_draft"]
@@ -632,6 +618,13 @@ def _ensure_ros_bootstrap_package(
         )
         preparer.prepare(captured_input_digest=captured_digest, **captured)
     except HeadlessApiError as error:
+        cause = error.cause
+        details = cause.get("details") if isinstance(cause, dict) else None
+        problem = details.get("problem") if isinstance(details, dict) else None
+        if isinstance(problem, dict):
+            path, reason = problem.get("path"), problem.get("problem")
+            if isinstance(path, str) and path and isinstance(reason, str) and reason:
+                raise WorkbenchError(f"{error}: {path} is {reason}") from error
         raise WorkbenchError(str(error)) from error
     _regular_file(package_root / BOOTSTRAP_ADMISSION, "ROS canonical-empty admission")
     return package_root

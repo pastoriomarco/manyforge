@@ -99,11 +99,19 @@ struct Pose {
 };
 
 // --- MotionReference ---------------------------------------------------------
+struct VerticalAlignment {
+  link::ReferenceAxis axis;
+  link::AlignmentMode mode;
+  std::optional<double> roll_deg;
+  bool operator==(const VerticalAlignment &) const = default;
+};
 struct CellFrameReference {
+  std::optional<VerticalAlignment> vertical_alignment{};
   bool operator==(const CellFrameReference &) const = default;
 };
 struct ComponentFrameReference {
   FrameReference frame;
+  std::optional<VerticalAlignment> vertical_alignment{};
   bool operator==(const ComponentFrameReference &) const = default;
 };
 struct ComponentBodyRef {
@@ -113,18 +121,22 @@ struct ComponentBodyRef {
 };
 struct ComponentBodyReference {
   ComponentBodyRef body;
+  std::optional<VerticalAlignment> vertical_alignment{};
   bool operator==(const ComponentBodyReference &) const = default;
 };
 struct SceneResourceReference {
   std::string scene_resource_id;
+  std::optional<VerticalAlignment> vertical_alignment{};
   bool operator==(const SceneResourceReference &) const = default;
 };
 struct RuntimeObjectReference {
   std::string runtime_object_id;
+  std::optional<VerticalAlignment> vertical_alignment{};
   bool operator==(const RuntimeObjectReference &) const = default;
 };
 struct PoseReference {
   Pose pose;
+  std::optional<VerticalAlignment> vertical_alignment{};
   bool operator==(const PoseReference &) const = default;
 };
 using MotionReference = std::variant<CellFrameReference, ComponentFrameReference, ComponentBodyReference,
@@ -324,9 +336,16 @@ struct LinearEffort {
   bool operator==(const LinearEffort &) const = default;
 };
 using CoordinateEffort = std::variant<AngularEffort, LinearEffort>;
+struct PartHeldRange {
+  double min_position;
+  double max_position;
+  double expected_position;
+  bool operator==(const PartHeldRange &) const = default;
+};
 struct GripperPositionCommandValue {
   CoordinatePosition position;
   std::optional<CoordinateEffort> max_effort;
+  std::optional<PartHeldRange> part_held{};
   bool operator==(const GripperPositionCommandValue &) const = default;
 };
 using CapabilityCommandValue = std::variant<GripperPositionCommandValue>;

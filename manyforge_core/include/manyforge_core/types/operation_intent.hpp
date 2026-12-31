@@ -32,6 +32,7 @@ inline constexpr std::size_t kMaxOperationRuntimeObjectBindings = 4096U;
 struct GripperPositionCommandValueDTO final {
   CoordinatePositionDTO position;
   std::optional<CoordinateEffortDTO> max_effort;
+  std::optional<PartHeldRangeDTO> part_held{};
   friend bool operator==(const GripperPositionCommandValueDTO&,
                          const GripperPositionCommandValueDTO&) = default;
 };

@@ -3,6 +3,7 @@
 // transport (engine_link.hpp), the Manager's allowlists (manager_daemon.cpp
 // kRunStartReads and the scene commands) and the request/reply pairing.
 
+#include "manyforge_link_schema/error_details_generated.h"
 #include "manyforge_link_schema/link_catalog.generated.hpp"
 
 #include <manyforge_link_schema/schema_json.hpp>
@@ -28,7 +29,8 @@ TEST(LinkSchemaCatalog, L1RowsAreTheHostsServedRows) {
   // The target catalog includes the two preparation and two arm requests.
   // OD-651: no follow or unfollow row (the arm carries each confirm item's
   // source and condition; the host reads them when it sends B).
-  EXPECT_EQ(rows.size(), 59U);
+  EXPECT_EQ(rows.size(), 60U);
+  EXPECT_EQ(rows.count({"target", "close_operation"}), 1U);
   EXPECT_EQ(rows.count({"target", "prepare"}), 1U);
   EXPECT_EQ(rows.count({"target", "discard_preparation"}), 1U);
   EXPECT_EQ(rows.count({"target", "arm"}), 1U);
@@ -44,7 +46,7 @@ TEST(LinkSchemaCatalog, L1RowsAreTheHostsServedRows) {
     EXPECT_EQ(rows.count({element, "unfollow"}), 0U) << element;
   }
   // Only the target recovery request has two member forms.
-  EXPECT_EQ(cat::kL1Rows.size(), 60U);
+  EXPECT_EQ(cat::kL1Rows.size(), 61U);
   for (const auto &row : cat::kL1Rows) {
     EXPECT_EQ(cat::FindL1Row(row.element, row.command)->e4, row.e4);
     EXPECT_EQ(cat::FindL1Row(row.element, row.command)->lane, row.lane);
@@ -184,6 +186,21 @@ TEST(LinkSchemaCatalog, ConfirmItemsCarryTheirSourceAndNoFollowRowOrFactIsLeft) 
   EXPECT_EQ(fields("ConfirmationEvidence").count("follow_request_id"), 0U);
   // OD-651: a reading is a scalar compared exactly: no tolerance fields.
   EXPECT_EQ(fields("ArmConfirmReading"), (std::set<std::string>{"value"}));
+}
+
+// A joint at rest can read -0.0. Its error must still have a JSON form: the
+// Program engine writes a failed node's error through it.
+TEST(LinkSchemaCatalog, NegativeZeroIsWrittenAsZero) {
+  namespace link = manyforge::link;
+  link::ErrorDetailsPlanningFailureT details;
+  details.join_measured = -0.0;
+  details.rejected_positions_rad = {-0.0, -0.5};
+  flatbuffers::FlatBufferBuilder builder;
+  builder.Finish(link::ErrorDetailsPlanningFailure::Pack(builder, &details));
+  const auto *table = flatbuffers::GetRoot<flatbuffers::Table>(builder.GetBufferPointer());
+  const auto json = link::schema_json::CanonicalJsonOf(table, "ErrorDetailsPlanningFailure");
+  EXPECT_NE(json.find(R"("join_measured":0)"), std::string::npos) << json;
+  EXPECT_NE(json.find(R"("rejected_positions_rad":[0,-0.5])"), std::string::npos) << json;
 }
 
 TEST(LinkSchemaCatalog, RootBoundsAreTheTransportBounds) {

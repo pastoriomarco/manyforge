@@ -9,6 +9,7 @@
 #include <manyforge_core/types/capability_command_receipt.hpp>
 #include <manyforge_core/types/addressed_command_identity.hpp>
 #include <manyforge_core/types/strong_id.hpp>
+#include <manyforge_core/types/tolerances.hpp>
 #include <optional>
 #include <string>
 #include <vector>
@@ -84,6 +85,7 @@ struct GripperCommandRequestDTO {
   /// elapsed since the command started (else on the controller's report).
   bool wait_for_duration = false;
   std::optional<double> max_effort;
+  std::optional<PartHeldRangeDTO> part_held{};
 
   std::string commanded_state;
   std::string actuation_kind;
@@ -158,6 +160,14 @@ struct GripperGraspEvidenceDTO final {
          now_ns < evidence.expires_at_ns;
 }
 
+/// Terminal evidence for one successful range step. The current opening
+/// must still be read from the matching measured source before carrying.
+struct AcceptedGripDTO {
+  PartHeldRangeDTO range;
+  TimePoint received_at_ns;
+  friend bool operator==(const AcceptedGripDTO&, const AcceptedGripDTO&) = default;
+};
+
 /// Immutable observer snapshot published by the owning gripper adapter.
 /// Reading this DTO must never advance a deadline, mutate command state, or
 /// project a joint into a planner scene.
@@ -193,6 +203,8 @@ struct GripperCommandStatusDTO {
   /// A Stop/Reset cancel was sent and the controller has not yet reported
   /// that goal's terminal (the Stop does not wait for it).
   bool cancellation_pending{};
+  std::optional<AcceptedGripDTO> accepted_grip{};
+
 };
 
 }  // namespace manyforge::core

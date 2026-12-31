@@ -44,7 +44,7 @@ namespace codes = core::error_codes;
   };
   return O({{"api_version", Text("manyforge.program.v5")},
             {"program_revision", Text("p1")},
-            {"catalog", O({{"api_version", Text("manyforge.node_catalog.v4")}, {"content_version", Text("5.2.0")}})},
+            {"catalog", O({{"api_version", Text("manyforge.node_catalog.v4")}, {"content_version", Text("5.3.0")}})},
             {"tree", node("root", "sequence", {node("mark", "logic.set_value", {})})}});
 }
 

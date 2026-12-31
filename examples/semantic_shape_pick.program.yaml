@@ -1,9 +1,9 @@
 api_version: manyforge.program.v5
-program_revision: sha256:de1e6fe88f589063b0218b3bb50bb799840de79747c85102c9ccb25d4bc55c1c
+program_revision: sha256:f3b5178d15763d5030833acb450d71c1870d5fb40cd52a29d1732e0df1bff555
 program_profile: manyforge-cell-v1
 catalog:
   api_version: manyforge.node_catalog.v4
-  content_version: 5.2.0
+  content_version: 5.3.0
 scene:
 - scene_resource_id: cube_part
   shape:

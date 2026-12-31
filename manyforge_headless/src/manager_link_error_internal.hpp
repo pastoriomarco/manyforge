@@ -4,8 +4,7 @@
 // decision 8, OD-520): the FlatBuffers object API type, so an error the
 // Manager holds (a lost link, a refusal it answers later) or relays keeps its
 // code, reason, details arm, producer, cause and external text whole. Cold
-// path only (refusals, error frames, a link's end). Needs
-// manyforge::link_schema_object_api (its readers first).
+// path only (refusals, error frames, a link's end).
 
 #include <manyforge_core/types/error_code.hpp>
 #include <manyforge_core/types/typed_error.hpp>

@@ -134,7 +134,7 @@ core::ComponentState AssistantComponentAdapter::State(const std::int64_t now_ns)
     stop_failure = stop_failure_;
     serving = serving_;
   }
-  auto exit_reason = process && !stop_failure ? process->exited() : std::nullopt;
+  auto exit_reason = process && !stop_failure ? process->unexpected_exit() : std::nullopt;
   if (!stop_failure) {
     // An exit is reported only for the current process: one that Prepare or
     // Recover replaced (and stopped) meanwhile reads as the current slot.

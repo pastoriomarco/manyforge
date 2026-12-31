@@ -313,6 +313,10 @@ table ManagerHistoryEventSummary {
   code:string (omittable);
   /// That error's reason, when it has one; never on an event.
   reason:ErrorReason = null (omittable);
+  /// Node type and result from a Program node attempt. Earlier summaries
+  /// have neither, even when the detailed record carries both.
+  subject:string (omittable);
+  outcome:P4AttemptOutcome = null (omittable);
 }
 
 /// One summary row (event_historian.cpp:546-550).

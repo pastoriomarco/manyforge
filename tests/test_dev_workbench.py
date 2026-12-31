@@ -590,19 +590,45 @@ def test_invalid_ros_selection_is_refused_before_builds_or_runtime_start(
     (["pose_source", "ros2_control"], True),
     (["io_provider", "io_provider", "ros2_control"], True),
     (["ai_model", "pose_source", "ros2_control"], True),
+    (["sensor", "ros2_control"], True),
+    (["sensor"], False),
+    (["assistant", "ros2_control"], True),
+    (["assistant"], False),
     (["io_provider"], False),
     (["pose_source", "ai_model"], False),
     (["native"], False),
-    (["native", "ros2_control"], False),
-    (["unknown_kind", "ros2_control"], False),
+    (["data_exchange", "ros2_control"], True),
+    (["data_exchange"], False),
+    # Capture passes these on to the native preparer for rejection.
+    (["native", "ros2_control"], True),
+    (["unknown_kind", "ros2_control"], True),
 ])
-def test_ros_start_guard_admits_model_free_components_beside_ros2_control(
+def test_ros_start_guard_requires_a_controller(
     monkeypatch: Any, kinds: list[str], admitted: bool
+) -> None:
+    deployment = {"components": [
+        {"configuration": {"runtime_kind": kind}} for kind in kinds]}
+    _assert_ros_start_guard(monkeypatch, deployment, admitted)
+
+
+@pytest.mark.parametrize(
+    "project", sorted((REPOSITORY_ROOT / "examples").glob("*.scenario")), ids=lambda p: p.name
+)
+def test_ros_start_guard_shipped_scenarios(monkeypatch: Any, project: Path) -> None:
+    from manyforge_behavior import node_environment
+
+    # This check stops before Program compilation. Avoid building a full node
+    # catalog for every example. The bootstrap tests below capture both parts.
+    monkeypatch.setattr(node_environment, "build_node_environment", lambda: SimpleNamespace(catalog=None))
+    deployment = json.loads((project / "deployment.yaml").read_text())
+    _assert_ros_start_guard(monkeypatch, deployment, True)
+
+
+def _assert_ros_start_guard(
+    monkeypatch: Any, deployment: dict[str, Any], admitted: bool
 ) -> None:
     from manyforge_composer.backend import scenario_artifacts
 
-    deployment = {"components": [
-        {"configuration": {"runtime_kind": kind}} for kind in kinds]}
     # An incomplete fixture: past the guard, capture stops at the Program check.
     monkeypatch.setattr(scenario_artifacts, "capture_scenario_artifact",
         lambda *args, **kwargs: ({"deployment_draft": deployment,
@@ -612,6 +638,47 @@ def test_ros_start_guard_admits_model_free_components_beside_ros2_control(
     with pytest.raises(dev_workbench.WorkbenchError, match=error):
         dev_workbench._capture_ros_bootstrap_project(
             "/fixture", allowed_roots=[REPOSITORY_ROOT / "examples"])
+
+
+@pytest.mark.parametrize("name", [
+    "mock_lite6_realsense_occupancy",
+    "real_lite6_realsense_occupancy",
+])
+def test_ros_bootstrap_captures_occupancy_scenarios(monkeypatch: Any, name: str) -> None:
+    monkeypatch.setattr(dev_workbench, "WORKSPACE", REPOSITORY_ROOT)
+    project = REPOSITORY_ROOT / "examples" / f"{name}.scenario"
+    captured, _ = dev_workbench._capture_ros_bootstrap_project(
+        str(project), allowed_roots=[project.parent]
+    )
+    assert any(
+        component["component_profile_id"] == "manyforge.occupancy_map"
+        and component["configuration"]["runtime_kind"] == "sensor"
+        for component in captured["deployment"]["components"]
+    )
+
+
+@pytest.mark.parametrize("path,reason", [
+    ("components[tool].configuration.runtime_kind", "unsupported"),
+    ("components[tool].configuration", "missing"),
+])
+def test_ros_bootstrap_identifies_problem(
+    monkeypatch: Any, tmp_path: Path, path: str, reason: str
+) -> None:
+    from manyforge_headless_api import activation_preparer
+    from manyforge_headless_api.native import HeadlessApiError
+
+    def refuse(*args: Any, **kwargs: Any) -> None:
+        raise HeadlessApiError(
+            "activation_preparation_failed", "Activation preparation failed",
+            cause={"code": "invalid_request", "details": {
+                "problem": {"path": path, "problem": reason}}},
+        )
+
+    monkeypatch.setattr(activation_preparer, "ActivationPreparer", refuse)
+    monkeypatch.setattr(dev_workbench, "BOOTSTRAP_ROOT", tmp_path)
+    with pytest.raises(dev_workbench.WorkbenchError) as failure:
+        dev_workbench._ensure_ros_bootstrap_package({}, activation_preparer=Path(__file__))
+    assert str(failure.value) == f"Activation preparation failed: {path} is {reason}"
 
 
 def test_ros_bootstrap_captures_io_provider_scenario(monkeypatch: Any) -> None:
@@ -649,7 +716,7 @@ def test_ros_bootstrap_captures_the_perception_workpiece_mesh(monkeypatch: Any) 
     assert any(row["component_id"] == "bin_camera"
                for row in captured["model_source_closure"]["components"])
     uris = [row["resource_uri"] for row in captured["scene_mesh_closure"]["meshes"]]
-    assert ("../../manyforge_example_models/models/giotto_marker/giotto_marker_capped.obj"
+    assert ("../../manyforge_example_models/models/markers/marker_capped.obj"
             in uris)
     assert uris == sorted(set(uris))
 

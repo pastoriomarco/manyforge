@@ -82,7 +82,8 @@ struct Ros2GripperActionConfig {
   /// The host's signal recorder (OD-550 (4)): each matched feedback sample
   /// that changed is a gripper row of its ring.
   std::shared_ptr<SignalRecorder> signal_recorder{};
-  double feedback_rate_hz{};
+  /// Nominal feedback rate; sizes that ring. Without it the gripper is not recorded.
+  std::optional<double> feedback_rate_hz{};
   double wait_for_action_server_timeout_s = 2.0;
   core::GripperActuationKind actuation_kind{
       core::GripperActuationKind::kPositionCommanded};
@@ -102,6 +103,12 @@ struct Ros2GripperActionConfig {
   /// goal finish instead of cancelling it (the stock parallel gripper action
   /// controller never answers a cancel that races its own success). 0 always cancels.
   double stop_finish_tolerance{};
+  /// Isaac only. The tool's robot_state_publisher derives mimic transforms
+  /// from its measured drive joint. Empty leaves the existing producer alone.
+  std::string local_joint_states_topic{};
+  /// Mock substitutes the planned opening for physical contact.
+  bool simulate_part_held{false};
+  bool has_opening_source{false};
 };
 
 struct Ros2GripperLifecycleResult {
@@ -137,6 +144,49 @@ struct Ros2GripperTransportReadinessSnapshot {
              const Ros2GripperTransportReadinessSnapshot &) = default;
 };
 
+/// The command owner is the only writer. A receiver can only observe a
+/// command ID, never change the command. Zero means no accepted range.
+/// A settled grip survives arm Stop, which retires the motion generation.
+class GripperOpeningBand final {
+public:
+  void Clear() noexcept { generation_.store(0); }
+  void Accept(std::uint64_t generation, const core::AcceptedGripDTO &grip) noexcept {
+    Clear();
+    minimum_.store(grip.range.min_position);
+    maximum_.store(grip.range.max_position);
+    since_.store(grip.received_at_ns);
+    generation_.store(generation);
+  }
+  [[nodiscard]] std::uint64_t generation() const noexcept { return generation_.load(); }
+  [[nodiscard]] std::uint64_t ForSample(core::TimePoint received) const noexcept {
+    const auto id = generation();
+    return received >= since_.load() ? id : 0;
+  }
+  [[nodiscard]] std::optional<std::pair<double, double>>
+  Bounds(std::uint64_t command) const noexcept {
+    if (!command || generation() != command) return std::nullopt;
+    const auto bounds = std::pair{minimum_.load(), maximum_.load()};
+    if (generation() != command) return std::nullopt;
+    return bounds;
+  }
+  [[nodiscard]] bool Outside(std::uint64_t generation, double value,
+                             core::TimePoint received) const noexcept {
+    // A generation is never reused. If either bound could belong to a
+    // different command, the second read cannot equal the first.
+    return generation && received >= since_.load() &&
+           (value < minimum_.load() || value > maximum_.load()) &&
+           generation_.load() == generation;
+  }
+
+private:
+  static_assert(std::atomic<double>::is_always_lock_free);
+  static_assert(std::atomic<core::TimePoint>::is_always_lock_free);
+  static_assert(std::atomic<std::uint64_t>::is_always_lock_free);
+  std::atomic<double> minimum_{}, maximum_{};
+  std::atomic<core::TimePoint> since_{};
+  std::atomic<std::uint64_t> generation_{};
+};
+
 /// ROS gripper transport and autonomous command progression.
 /// The retained host owns ROS resources and quiesces callbacks before
 /// destruction. Stop policy and realization are outside this command adapter.
@@ -148,6 +198,12 @@ public:
       core::IClock &clock, core::IScheduler &scheduler, bool commanded_sim);
   ~Ros2GripperCommandBackend() override;
   void complete_ros_configuration();
+  [[nodiscard]] std::shared_ptr<const GripperOpeningBand>
+  opening_band(const std::string &gripper_id) const;
+  // No status strings, journal or callbacks on the reconciliation lane.
+  // Empty = unavailable, zero = no confirmed grip, else its command ID.
+  [[nodiscard]] std::optional<std::uint64_t>
+  held_command(const std::string &gripper_id) const;
   void set_retirement_wake(std::function<void()> wake);
 
   /// OD-422 (1): one status change of a gripper, recorded where it happens
@@ -387,6 +443,12 @@ private:
     std::uint64_t feedback_messages_received = 0;
     std::uint64_t feedback_samples_matched = 0;
     std::optional<double> max_effort;
+    std::optional<core::PartHeldRangeDTO> part_held;
+    // A settled non-grasp remains false across arm Stop. Losing ownership
+    // invalidates both levels, even when the last action result is retained.
+    bool opening_known{false};
+    std::optional<core::AcceptedGripDTO> accepted_grip;
+    std::shared_ptr<GripperOpeningBand> band{std::make_shared<GripperOpeningBand>()};
     double target_position = 0.0;
     double duration_s = 0.0;
     bool wait_for_duration = false;

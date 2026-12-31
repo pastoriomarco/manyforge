@@ -302,6 +302,56 @@ TEST(ActivationPreparedModel, OptionalBodiesComeFromTheDescriptorRoles) {
             std::vector<std::string>{"tip"});
 }
 
+TEST(ActivationPreparedModel, OptionalBodyBindsOnlyTheLinksPresentInTheModel) {
+  const auto semantics = CollisionSemantics(
+      {{"body_collision", {"body"}}, {"tips", {"absent", "finger_a"}}});
+  const auto urdf = CollisionUrdf();
+  EXPECT_EQ(detail::without_absent_optional_bodies(semantics, {"tips"}, nullptr),
+            CollisionSemantics({{"body_collision", {"body"}}}));
+  EXPECT_EQ(detail::without_absent_optional_bodies(semantics, {"tips"}, &urdf),
+            CollisionSemantics({{"body_collision", {"body"}}, {"tips", {"finger_a"}}}));
+  EXPECT_EQ(detail::without_absent_optional_bodies(semantics, {}, &urdf), semantics);
+}
+
+TEST(ActivationPreparedModel, OnlyPresentPadsJoinTheGripAndPadBodies) {
+  const auto semantics = CollisionSemantics({
+      {"assembly", {"body", "finger_a", "finger_b"}},
+      {"gripper_fingers", {"finger_a", "finger_b"}},
+      {"gripper_pads", {"pad_a", "pad_b"}},
+  });
+  const auto bind = [&](const d::UrdfDocumentIr *urdf) {
+    return detail::without_absent_optional_bodies(
+        semantics, {"gripper_pads"}, urdf, "assembly");
+  };
+  const auto stock = CollisionSemantics({
+      {"assembly", {"body", "finger_a", "finger_b"}},
+      {"gripper_fingers", {"finger_a", "finger_b"}},
+  });
+  auto urdf = CollisionUrdf();
+  EXPECT_EQ(bind(nullptr), stock);
+  EXPECT_EQ(bind(&urdf), stock);
+  // A finger-only replacement changes geometry on the existing link.
+  urdf.links.back().collisions.emplace_back();
+  EXPECT_EQ(bind(&urdf), stock);
+  urdf.links.push_back({"pad_b", std::nullopt, {}, {}});
+  urdf.links.back().collisions.emplace_back();
+  EXPECT_EQ(bind(&urdf), CollisionSemantics({
+      {"assembly", {"body", "finger_a", "finger_b", "pad_b"}},
+      {"gripper_fingers", {"finger_a", "finger_b"}},
+      {"gripper_pads", {"pad_b"}},
+  }));
+  urdf.links.push_back({"pad_a", std::nullopt, {}, {}});
+  urdf.links.back().collisions.emplace_back();
+  const auto both = bind(&urdf);
+  EXPECT_EQ(both, CollisionSemantics({
+      {"assembly", {"body", "finger_a", "finger_b", "pad_a", "pad_b"}},
+      {"gripper_fingers", {"finger_a", "finger_b"}},
+      {"gripper_pads", {"pad_a", "pad_b"}},
+  }));
+  EXPECT_EQ(detail::without_absent_optional_bodies(
+                both, {"gripper_pads"}, &urdf, "assembly"), both);
+}
+
 // OD-352, OD-357: what a tool's parameters declare (two jaw pairs, the
 // outer one with pads), as capture carries it.
 Value GeneratedComponent() {

@@ -243,17 +243,12 @@ core::SceneOperationRequestDTO Operation(const link::SceneTransactionRequest &re
   }
   case link::SceneOperation::attach_carried_object: {
     const auto &operation = Required(request.operation_as_attach_carried_object(), "operation");
-    std::optional<core::CarriedObjectGraspLostBoundDTO> bound;
-    if (const auto *value = operation.grasp_lost_bound(); value != nullptr)
-      // Positivity is the scene owner's attach rule.
-      bound = core::CarriedObjectGraspLostBoundDTO{
-          Number(value->translation_m(), "grasp-lost translation_m"),
-          Number(value->rotation_rad(), "grasp-lost rotation_rad")};
     std::optional<core::GraspLostResponseDTO> response;
     if (const auto *value = operation.on_grasp_lost(); value != nullptr) {
       response = core::GraspLostResponseDTO{
           value->raise_alarm(), value->stop_motion(),
-          OptionalText(value->set_key(), "on_grasp_lost.set_key"), value->detach()};
+          OptionalText(value->set_key(), "on_grasp_lost.set_key"),
+          value->detach_on_overclose().value_or(false)};
       codec::CheckGraspLostResponse(*response);
     }
     return core::AttachCarriedObjectRequestDTO{
@@ -268,7 +263,6 @@ core::SceneOperationRequestDTO Operation(const link::SceneTransactionRequest &re
         StrongArray<core::ComponentAttachmentRevision>(
             operation.expected_component_attachment_revisions(),
             "expected_component_attachment_revisions"),
-        std::move(bound),
         std::move(response),
         operation.carrier_component_id() == nullptr
             ? std::nullopt

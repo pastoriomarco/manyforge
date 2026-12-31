@@ -45,6 +45,8 @@ Scenario. It lives in the site settings file, a JSON document:
   card accepts only those. Scenarios name the key, never the address.
 - `project_folders` (optional) lists host folders shown in Composer's file
   pickers (see [Project folders](DEVELOPMENT_WORKBENCH.md#project-folders)).
+- `model_folders` (optional, v4) lists the absolute host directories that
+  [perception containers can read](DEVELOPMENT_WORKBENCH.md#model-folders).
 - Keep the file anywhere on the host and set its **absolute** path before
   starting the workbench:
 

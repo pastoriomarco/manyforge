@@ -22,6 +22,7 @@
 #include <manyforge_deployment/io_signal_catalog.hpp>
 #include <manyforge_roboplan/host_error_report.hpp>
 #include <manyforge_ros2_control_execution/signal_recorder.hpp>
+#include <chrono>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -31,7 +32,18 @@
 #include <type_traits>
 #include <variant>
 
+namespace manyforge::roboplan_backend { class RetainedGripperRuntime; }
+
 namespace manyforge::roboplan_backend::host_detail {
+
+enum class ClosingDirection { unknown, increasing, decreasing };
+[[nodiscard]] ClosingDirection GripperClosingDirection(
+    const content_identity::CanonicalValue &descriptor);
+[[nodiscard]] inline bool Overclosed(ClosingDirection direction, double position,
+                                      double minimum, double maximum) noexcept {
+  return (direction == ClosingDirection::increasing && position > maximum) ||
+         (direction == ClosingDirection::decreasing && position < minimum);
+}
 
 // Actual component DriverRecords own leaves and lifecycle. This publication
 // owns its catalog, bounded ingress and timers; the Kernel retains the same
@@ -236,8 +248,12 @@ public:
     if (system_source) {
       MockBooleanInputSource source{*system_source, *system_incarnation, {}};
       for (const auto &row : system_rows) {
-        source.inputs.push_back({row.descriptor, false});
-        result->system_signals_.push_back(row.descriptor.signal_id);
+        const bool grasp = row.resource_role_id.value() == deployment::kWorkpieceGraspedResourceRole;
+        source.inputs.push_back({row.descriptor, grasp ? std::nullopt : std::optional<bool>{false}});
+        // Only loss is latched across Apply. Never seed or clear a live
+        // gripper level from the carried-object loss journal.
+        auto &ids = grasp ? result->grasp_signals_ : result->system_signals_;
+        ids.push_back(row.descriptor.signal_id);
       }
       auto provider =
           MockBooleanInputProvider::Create(wake, *result->clock_, std::move(source));
@@ -1060,6 +1076,21 @@ public:
     return signals_->WasProgramBlackboardScopeRetired(scope);
   }
 
+  struct LostGrip {
+    std::string bundle, component, target;
+    std::uint64_t command;
+    double opening, minimum, maximum;
+    bool overclosed{};
+  };
+  [[nodiscard]] std::vector<LostGrip> LostGrips() const {
+    std::lock_guard lock(lost_grips_mutex_);
+    return lost_grips_;
+  }
+  void BindGripSignals(const std::shared_ptr<RetainedGripperRuntime> &owner,
+                       const std::string &bundle, const content_identity::CanonicalValue &descriptor);
+  std::optional<core::ErrorDTO> RefreshGripSignals(
+      std::optional<std::chrono::steady_clock::time_point> &next_change);
+
   void Start() {
     {
       std::lock_guard lock(mutex_);
@@ -1132,15 +1163,17 @@ public:
   /// One level of a compiled system signal of this runtime. The ingress wake
   /// drains it and runs rule evidence on the host scheduler.
   std::optional<core::ErrorDTO> PublishSystemSignal(const core::IoSignalId &signal,
-                                                    bool value) {
+                                                    std::optional<bool> value) {
     {
       std::lock_guard lock(mutex_);
       if (!active_)
         return core::MakeError("io_signal_service_unavailable");
     }
     if (!system_provider_ ||
-        std::find(system_signals_.begin(), system_signals_.end(), signal) ==
-            system_signals_.end()) {
+        (std::find(system_signals_.begin(), system_signals_.end(), signal) ==
+             system_signals_.end() &&
+         std::find(grasp_signals_.begin(), grasp_signals_.end(), signal) ==
+             grasp_signals_.end())) {
       link::ErrorDetailsIoSignalT arm;
       arm.signal_name = signal.name;
       return core::MakeError("io_signal_unbound", std::move(arm));
@@ -1820,6 +1853,20 @@ private:
   std::vector<std::shared_ptr<IoProviderDriverRecord>> drivers_;
   std::map<core::IoSignalId, MockInput> mock_inputs_;
   std::vector<core::IoSignalId> system_signals_;
+  std::vector<core::IoSignalId> grasp_signals_;
+  // Installed before Start. Only the reconciliation lane changes the cache.
+  struct GripInput {
+    core::IoSignalId signal;
+    std::string target;
+    std::weak_ptr<RetainedGripperRuntime> owner;
+    std::optional<bool> published;
+    std::uint64_t reported{};
+    ClosingDirection direction{ClosingDirection::unknown};
+  };
+  std::vector<GripInput> grip_inputs_;
+  std::string grip_bundle_;
+  mutable std::mutex lost_grips_mutex_;
+  std::vector<LostGrip> lost_grips_;
   std::unique_ptr<MockBooleanInputProvider> system_provider_;
   struct AdapterSource final {
     core::InterruptSourceId source_id;

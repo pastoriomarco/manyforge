@@ -1995,6 +1995,8 @@ TEST(RetainedRos2ControlRuntimeHandle,
   ASSERT_TRUE(stream("gripper_feedback").has_value());
   EXPECT_EQ(stream("measured_joints")->budget_ns, 250'000'000);
   EXPECT_FALSE(stream("gripper_feedback")->age_ns.has_value());
+  const auto opening = [&] { return staged.value()->ReadOpening(0); };
+  EXPECT_FALSE(opening().position);
   auto samples = manager.node()->create_publisher<sensor_msgs::msg::JointState>(
       prefix + "/joint_states", rclcpp::QoS(1));
   handle->StartBackend();
@@ -2011,6 +2013,20 @@ TEST(RetainedRos2ControlRuntimeHandle,
   }));
   EXPECT_TRUE(stream("measured_joints")->age_ns.has_value());
   EXPECT_TRUE(stream("gripper_feedback")->age_ns.has_value());
+  EXPECT_EQ(opening().position, 0.02);
+  EXPECT_EQ(opening().until_expiry, std::chrono::nanoseconds(250'000'001));
+  message.name.clear();
+  message.position.clear();
+  ASSERT_TRUE(fake::WaitUntil([&] {
+    samples->publish(message);
+    return !opening().position;
+  }));
+  message.name = {"source_gripper_joint"};
+  message.position = {0.015};
+  ASSERT_TRUE(fake::WaitUntil([&] {
+    samples->publish(message);
+    return opening().position == 0.015;
+  }));
 }
 
 TEST(RetainedRos2ControlRuntimeHandle,

@@ -136,8 +136,7 @@ DecodeScenePoseSources(const CanonicalValue &value) {
         binding.apply_policy != "before_planning" &&
         binding.apply_policy != "between_nodes" &&
         binding.apply_policy != "continuous" &&
-        binding.apply_policy != "continuous_unattached" &&
-        binding.apply_policy != "continuous_relative_to_attached")
+        binding.apply_policy != "continuous_unattached")
       throw ProblemError(at + ".apply_policy", ProblemKind::unsupported);
     result.push_back(std::move(binding));
   }

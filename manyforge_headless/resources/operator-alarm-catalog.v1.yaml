@@ -1,6 +1,6 @@
 schema_version: manyforge.operator_alarm_catalog.v1
 catalog_version: 2.15.0
-descriptor_digest: sha256:97295e79593e308c4859640db1639c47b92d812971406cd346c6b418c8202c49
+descriptor_digest: sha256:493c8a9fc5e0e3a35a8bf0c85742f34f9a39f3f3cf413767f89d4e9eba49f027
 definitions:
   - definition_id: manyforge.runtime.data_exchange_low
     version: 1
@@ -693,14 +693,14 @@ definitions:
     alarm_class: scene
     priority: high
     priority_rationale: >-
-      A carried object left its grasp; the motion was stopped and the object
-      detached, and the operator should check the cell.
+      The grasp was lost during handling. Check the cell before recovery.
     consequence: >-
-      The Program node that was moving fails with carried_object_lost; the
-      object is an ordinary world object at its observed pose.
+      A loss detected from finger opening keeps the part attached in the Scene.
+      Pose tracking can detach it at its measured pose.
     operator_response: >-
-      Read the detail text, check the object and the gripper, acknowledge, then
-      continue or reset the Program.
+      Locate and secure the part. For a loss detected from finger opening,
+      open the gripper, then detach the part in the Scene. Check the Scene
+      and gripper before acknowledging and continuing.
     scope_fields: [subject_kind, subject_id, resource_ids]
     set_authority: manyforge.runtime.scene_pose_condition
     clear_authority: manyforge.runtime.scene_pose_condition

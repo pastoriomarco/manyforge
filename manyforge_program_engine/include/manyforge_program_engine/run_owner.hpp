@@ -542,6 +542,8 @@ class RunOwner final : public RunObserver,
       const NodeAttempt &attempt, const TargetBinding &target,
       const intent::MotionPayload &payload, bool allow_consume) override;
   void OnRequestSent(const NodeAttempt &attempt, RequestRef request, const OutgoingRequest &sent) override;
+  void OnAutomaticRetry(const NodeAttempt &attempt, const NodeFailure &failure,
+                        std::uint64_t number, std::uint64_t limit, const link::RejectedPose *pose = nullptr) override;
   void OnLeafFinished(const NodeAttempt &attempt, LeafEnd end, bool ended_by_parent,
                       const NodeFailure *failure, AttemptInputs *inputs = nullptr) override;
   /// OD-442, OD-445: a failure hold whose branch the tree ended (its parent
@@ -706,6 +708,7 @@ class RunOwner final : public RunObserver,
       kMockPause,
       kAttention,
       kOperationRecovery,
+      kOperationClose,
       kStopRun,
     } kind{Kind::kNone};
     /// Selections: the group ids; a Mock pause: the held node ids.
@@ -718,14 +721,15 @@ class RunOwner final : public RunObserver,
     // kMockPause.
     bool paused{false};
     std::uint64_t run_revision{};
-    // kOperationRecovery.
+    // kOperationRecovery, kOperationClose.
     link::L1Request row{link::L1Request::NONE};
     std::optional<std::string> component_id;
     std::optional<std::string> command_target_id;
     std::uint64_t operation_id{};
     std::uint64_t expected_operation_revision{};
-    link::RecoveryAction action{};
-    std::uint64_t expected_assessment_revision{};
+    link::RecoveryAction action{};  // kOperationRecovery
+    /// A close names it only for an operation that requires intervention.
+    std::optional<std::uint64_t> expected_assessment_revision;
     std::uint64_t expected_control_command_epoch{};
     std::uint64_t expected_execution_id{};
     std::string reason;
@@ -897,8 +901,14 @@ class RunOwner final : public RunObserver,
     bool names_operation{false};
     std::optional<OwnerRequest> request;
   };
-  /// The node's own operation's `apply_operation_recovery` (its row's
-  /// operation and revision; the record has its F4 row and its element).
+  /// A request on the node's own operation: its row's operation and revision,
+  /// fenced on the assessment's execution (the record has its F4 row and its
+  /// element).
+  [[nodiscard]] static OwnerRequest OperationRequest(const NodeRecord &record,
+                                                     const link::RecoveryAssessment &assessment,
+                                                     OwnerRequest::Kind kind, link::L1Request row,
+                                                     const std::string &request_key, std::string_view reason);
+  /// Its `apply_operation_recovery`.
   [[nodiscard]] static OwnerRequest OperationRecovery(const NodeRecord &record,
                                                       const link::RecoveryAssessment &assessment,
                                                       link::RecoveryAction action, const std::string &request_key,
@@ -1043,6 +1053,7 @@ class RunOwner final : public RunObserver,
   [[nodiscard]] std::optional<std::string> NodeOfRequest(RequestRef request) const;
 
   RunOwnerSetup setup_;
+  std::shared_ptr<const AppliedModelFacts> applied_model_;
   OwnerRequests &requests_;
   RunnerKeyMinter &keys_;
   CommandProgress &progress_;
@@ -1386,8 +1397,8 @@ class RunOwner final : public RunObserver,
   [[nodiscard]] bool EndWaitsForAnswers() const;
   /// D33: the causing node `cause` of the stopped motion `stopped` fails in
   /// its place, when the tree does so (same branch, run.cpp CauseInBranch).
-  [[nodiscard]] std::optional<std::string> LateCauseOf(const NodeAttempt &stopped, const NodeFailure &reason) const;
-  void FailInPlace(const std::string &cause, const NodeFailure &failure);
+  [[nodiscard]] std::optional<NodeAttempt> LateCauseOf(const NodeAttempt &stopped, const NodeFailure &reason) const;
+  void FailInPlace(const NodeAttempt &attempt, const NodeFailure &failure);
   /// The committed gap nodes' reserved attempts, until the tree enters each;
   /// those the route B was committed on expects to fail (CommittedGapFails;
   /// the last committed gap's, reserved at Attach).

@@ -64,13 +64,14 @@ class FakeRequests final : public IPerceptionRequests {
  public:
   explicit FakeRequests(PerceptionSettings settings) : settings_(std::move(settings)) {}
   const PerceptionSettings &Settings() const noexcept override { return settings_; }
-  bool Enabled() const noexcept override { return enabled; }
+  PerceptionAvailability Availability() const noexcept override { return {enabled, camera_unavailable}; }
   std::uint64_t PreparedGeneration() const noexcept override { return generation; }
   PerceptionAnswer Observe(const PerceptionGoal &goal, std::stop_token) override {
     goals.push_back(goal);
     return answer;
   }
   bool enabled{true};
+  bool camera_unavailable{};
   std::uint64_t generation{1U};
   PerceptionAnswer answer;
   std::vector<PerceptionGoal> goals;
@@ -298,12 +299,23 @@ TEST(PerceptionElement, MaxPosedIsSentWithEveryGoal) {
 
 TEST(PerceptionElement, RefusalsBeforeAcceptance) {
   Rig rig;
+  rig.requests->camera_unavailable = true;
   rig.requests->enabled = false;
   const auto disabled = rig.Observe();
   ASSERT_TRUE(std::holds_alternative<core::ErrorDTO>(disabled));
   EXPECT_EQ(std::get<core::ErrorDTO>(disabled).code, "component_not_enabled");
   EXPECT_FALSE(rig.accepted);
   rig.requests->enabled = true;
+  const auto waiting = rig.Observe();
+  ASSERT_TRUE(std::holds_alternative<core::ErrorDTO>(waiting));
+  const auto &error = std::get<core::ErrorDTO>(waiting);
+  EXPECT_EQ(error.code, "perception_camera_unavailable");
+  ASSERT_NE(error.details.Ascomponent_action(), nullptr);
+  EXPECT_EQ(error.details.Ascomponent_action()->component_id, "cam");
+  EXPECT_FALSE(rig.accepted);
+  EXPECT_EQ(rig.scene.reads, 0);
+  EXPECT_TRUE(rig.scene.commits.empty());
+  rig.requests->camera_unavailable = false;
   EXPECT_TRUE(std::holds_alternative<core::ErrorDTO>(
       rig.Observe(-1.0)));
   EXPECT_EQ(Failure(ServeMarkPart(&rig.element, "")).first, "invalid_request");
@@ -335,6 +347,26 @@ TEST(PerceptionElement, CloseRunReleasesClaimsAndRequiresANewObservation) {
   EXPECT_EQ(Failure(ServeSelectPart(&rig.element)).second, "not_observed");
   // The failed mark stays for the next observation's match (OD-465 (3)).
   EXPECT_EQ(rig.element.parts.FailedPositions().size(), 1U);
+}
+
+TEST(PerceptionElement, OnlyReloadingTheSceneForgetsAFailedPosition) {
+  Rig rig;
+  rig.requests->answer.outcome = PerceptionOutcome::kComplete;
+  rig.requests->answer.detections_total = 1U;
+  rig.requests->answer.posed = {Instance(0U, 0.1)};
+  ASSERT_TRUE(std::holds_alternative<ObservationEnd>(rig.Observe()));
+  ASSERT_TRUE(std::holds_alternative<std::monostate>(ServeMarkPart(&rig.element, "cam.part.7.0")));
+  rig.element.parts.CloseRun();
+  ASSERT_TRUE(std::holds_alternative<ObservationEnd>(rig.Observe()));
+  EXPECT_EQ(Failure(ServeSelectPart(&rig.element)).second, "all_parts_tried");
+  rig.element.parts.CloseRun();
+  rig.element.parts.CloseRun(true);
+  EXPECT_TRUE(rig.element.parts.FailedPositions().empty());
+  EXPECT_EQ(Failure(ServeSelectPart(&rig.element)).second, "not_observed");
+  EXPECT_EQ(Failure(ServeMarkPart(&rig.element, "cam.part.8.0")).first, "part_not_listed");
+  ASSERT_TRUE(std::holds_alternative<ObservationEnd>(rig.Observe()));
+  EXPECT_EQ(std::get<ObservedPart>(ServeSelectPart(&rig.element)).object_id, "cam.part.9.0");
+  EXPECT_EQ(rig.scene.reads, 1);
 }
 
 // OD-465 (7): a failed observation reuses its number; a Prepare or Recover
@@ -524,10 +556,10 @@ TEST(PerceptionRequests, AProviderThatDoesNotAnswerFaultsTheComponent) {
   EXPECT_TRUE(std::filesystem::exists(settings.configuration_file));
   const auto generation = requests->PreparedGeneration();
   EXPECT_EQ(adapter.State(1).lifecycle, core::ComponentLifecycle::kPrepared);
-  EXPECT_FALSE(requests->Enabled());
+  EXPECT_FALSE(requests->Availability().enabled);
   EXPECT_EQ(adapter.Run(core::ComponentAction::kEnable, {}).outcome, core::ActionOutcome::kSucceeded);
   EXPECT_EQ(adapter.State(1).lifecycle, core::ComponentLifecycle::kEnabled);
-  EXPECT_TRUE(requests->Enabled());
+  EXPECT_TRUE(requests->Availability().enabled);
   // No answer within the time limit: cancelled, typed, the component faults.
   const auto answer = requests->Observe(PerceptionGoal{}, {});
   EXPECT_EQ(answer.outcome, PerceptionOutcome::kNotAnswering);

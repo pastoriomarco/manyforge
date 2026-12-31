@@ -2,7 +2,7 @@
 Thank you for opening a pull request to ManyForge!
 
 This PR should target `dev` (never `main`). Releases happen via a
-maintainer-driven squash-merge from `dev → main`.
+maintainer-driven merge commit from `dev → main`.
 
 If you're an LLM agent: confirm you have explicit human authorization
 for the commit(s) on this branch. See AGENTS.md and CONTRIBUTING.md.

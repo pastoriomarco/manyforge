@@ -261,6 +261,8 @@ public:
   /// Non-blocking: the exit description once the child has exited. The
   /// leader stays unreaped to pin its process-group identity until stop().
   [[nodiscard]] std::optional<std::string> exited();
+  /// Same reason, only if the leader exited before the first stop request.
+  [[nodiscard]] std::optional<std::string> unexpected_exit();
   void watch_exit(std::weak_ptr<const std::function<void()>> on_exit);
   [[nodiscard]] std::optional<ControllerLaunchExitEvidence> exit_evidence();
   /// Copies the cache only; never observes exit, captures readiness or cleans up.

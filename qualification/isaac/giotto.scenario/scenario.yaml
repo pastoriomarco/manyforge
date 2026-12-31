@@ -6,14 +6,14 @@
   },
   "description": "Isaac qualification for giotto.",
   "members": {
-    "deployment.yaml": "sha256:cd13c6022a894d50bb27c6f4aca1c3009cd99a6b19336fb3811ebf5eb56826f7",
-    "program.yaml": "sha256:fb26ec5caa2f6ad5322c169e1942acefd9e864eaefd1d6d68cc4091e3b399cc0"
+    "deployment.yaml": "sha256:86129065aac500827fa8b40524461a4a93a75039b85035ba1c245050321a329e",
+    "program.yaml": "sha256:e758a5dd7aea8c64de9170ddb171d752acd274f926611a438cfb23fac319f15f"
   },
   "name": "giotto",
   "saved_status": {
-    "checked_content_digest": "sha256:737f42baf346c12908a883666b5163691e27f89b4714e877b51b87a02945e27e",
+    "checked_content_digest": "sha256:c0103cf79ebfbdd2dba3439c2ce04de1fdda11976b39a689a9e1a4775266f815",
     "last_known_status": "unknown",
-    "manyforge_version": "0.5.0"
+    "manyforge_version": "0.5.1"
   },
   "scenario_id": "giotto",
   "source_snapshot": {

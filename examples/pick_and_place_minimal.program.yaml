@@ -1,9 +1,9 @@
 api_version: manyforge.program.v5
-program_revision: sha256:fe12e057f155c8ff946ccc66a737918d766a2da88b96a1022cc76d5abbcde2a4
+program_revision: sha256:08aae155e045aedb59a7f490eb5061623ccf867189dce8a16d0d817b3191913e
 program_profile: manyforge-cell-v1
 catalog:
   api_version: manyforge.node_catalog.v4
-  content_version: 5.2.0
+  content_version: 5.3.0
 scene:
 - scene_resource_id: table
   shape:

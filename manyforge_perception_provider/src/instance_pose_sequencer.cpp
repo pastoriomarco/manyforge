@@ -346,9 +346,6 @@ private:
       throw std::invalid_argument("capture_wait_s must be a positive representable duration");
     }
     config.capture_wait_ns = static_cast<Nanoseconds>(std::llround(capture_wait_ns));
-    // RF-DETR-Seg needs no box suppression (the decoder's set is final): an IoU
-    // above 1 never occurs.
-    config.duplicate_iou = 1.0;
     config.mesh_count = Integer("mesh_count");
     declare_parameter("class_mesh", rclcpp::ParameterType::PARAMETER_INTEGER_ARRAY);
     const rclcpp::Parameter class_mesh = get_parameter("class_mesh");
@@ -402,7 +399,7 @@ private:
     // Per mesh: 3 continuous-axis flags, its count of discrete rotations (xyzw).
     declare_parameter("refine_continuous_axes", rclcpp::ParameterType::PARAMETER_BOOL_ARRAY);
     declare_parameter("refine_discrete_counts", rclcpp::ParameterType::PARAMETER_INTEGER_ARRAY);
-    declare_parameter("refine_discrete_rotations", rclcpp::ParameterType::PARAMETER_DOUBLE_ARRAY);
+    declare_parameter("refine_discrete_rotations", std::vector<double>{});
     const auto axes = get_parameter("refine_continuous_axes").as_bool_array();
     const auto counts = get_parameter("refine_discrete_counts").as_integer_array();
     const auto rotations = get_parameter("refine_discrete_rotations").as_double_array();

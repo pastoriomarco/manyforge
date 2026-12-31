@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useContext, useEffect, useRef, useState } from 'react';
 
 import { api, HISTORIAN_PAGE_LIMIT } from '../api/client';
 import { HistoryDiscovery } from './HistoryDiscovery';
@@ -6,13 +6,14 @@ import type { HistorianListQuery } from '../api/client';
 import {
   fullId, isApplicationStartId, parseIdFilter, type ApplicationStartId, type DisplayIdKind,
 } from '../api/applicationIdentity';
-import type { HistorianDetail, HistorianEvent, HistorianRetention, ProgramNodeCounts } from '../types/headless';
+import type { HistorianDetail, HistorianEvent, HistorianEventSummary, HistorianRetention, ProgramNodeCounts } from '../types/headless';
 import { parseProgramRunEnd, parseTypedError } from '../api/parsers/components';
 import { parseProgramNodeCounts } from '../api/parsers/historian';
 import { ErrorCutHint, NodeCountsTable } from './ProgramHistoryRecords';
 import { codedErrorText, localText, runEndPresentation, utcText, type RunEndPresentation } from '../state/componentPresentation';
 import { humanizeReasonCode, structuredErrorText, typedErrorDisplay } from '../state/structuredError';
-import { historyRecordLines } from './historyRecordFacts';
+import { CollisionBodyLabelContext, type CollisionBodyLabel } from '../state/collisionBodyLabels';
+import { failedMoveLines, historyRecordLines } from './historyRecordFacts';
 import { copyToClipboard } from '../utils/clipboard';
 import type { NoticeHistoryRef } from '../state/workbenchNotices';
 
@@ -30,7 +31,7 @@ export type HistoryAlarmPhase =
   | 'acknowledgement'
   | null;
 
-export interface ExecutionHistoryEventView {
+export interface ExecutionHistoryEventView extends Pick<HistorianEventSummary, 'subject' | 'outcome'> {
   id: string;
   sequence?: number;
   timestampNs: string;
@@ -228,9 +229,9 @@ export function historyTimeline(
 }
 
 /** The run end a Program run's end event carries, if this is one. */
-export function historyRunEnd(payload: Record<string, unknown>): RunEndPresentation | null {
+export function historyRunEnd(payload: Record<string, unknown>, bodyLabel?: CollisionBodyLabel): RunEndPresentation | null {
   if (payload.run_end === undefined || payload.run_end === null) return null;
-  return runEndPresentation(parseProgramRunEnd(payload.run_end, 'history.run_end'));
+  return runEndPresentation(parseProgramRunEnd(payload.run_end, 'history.run_end'), bodyLabel);
 }
 
 /**
@@ -395,6 +396,7 @@ interface ExecutionHistoryPanelProps {
   selectedDetail?: HistorianDetail | null;
   detailLoading?: boolean;
   detailError?: string | null;
+  onShowPose?: () => void;
   onSelectEvent?: (event: ExecutionHistoryEventView) => void;
   /**
    * The run or operation filter the panel starts with (a Recent notice's
@@ -437,8 +439,10 @@ export function ExecutionHistoryPanel({
   detailLoading = false,
   detailError = null,
   onSelectEvent,
+  onShowPose,
   preset,
 }: ExecutionHistoryPanelProps) {
+  const bodyLabel = useContext(CollisionBodyLabelContext);
   const [severity, setSeverity] = useState<HistorySeverityFilter>('all');
   const [alarmView, setAlarmView] = useState<HistoryAlarmFilter>('all');
   const [search, setSearch] = useState('');
@@ -513,6 +517,7 @@ export function ExecutionHistoryPanel({
   if (!open) return null;
   const selectedRow = selectedDetail === null ? undefined
     : events.find((event) => event.sequence === selectedDetail.sequence);
+  const moveLines = selectedDetail ? failedMoveLines(selectedDetail.event) : [];
   const recordedEvent = selectedDetail === null ? ''
     : JSON.stringify(historyRawEvent(selectedDetail, selectedRow), null, 2);
   // An id of the selected row sets its filter, under the row's own start.
@@ -842,20 +847,24 @@ export function ExecutionHistoryPanel({
               </header>
               {typeof selectedDetail.event.payload.code === 'string'
                 && <p><strong>{codedErrorText({ code: selectedDetail.event.payload.code })}</strong></p>}
+              {moveLines.length > 0 && onShowPose && (
+                <button type="button" disabled={detailLoading} onClick={onShowPose}>Show pose</button>
+              )}
+              {moveLines.map((line, index) => <p key={index}>{line}</p>)}
               <HistoryRunEnd payload={selectedDetail.event.payload} />
-              {historyRecordLines(selectedDetail.event).map((line, index) => <p role="status" key={index}>{line}</p>)}
+              {historyRecordLines(selectedDetail.event, bodyLabel).map((line, index) => <p role="status" key={index}>{line}</p>)}
               <HistoryBlendJoined event={selectedDetail.event} />
               <HistoryStopDeviations event={selectedDetail.event} />
               <HistoryErrorCut payload={selectedDetail.event.payload} />
               <HistoryNodeCounts event={selectedDetail.event} />
               <HistoryReferences payload={selectedDetail.event.payload} onUse={applyReference} />
-              <div className="history-detail-sections">
-                <details open>
+              <div className="history-detail-sections" key={selectedDetail.sequence}>
+                <details open={moveLines.length === 0}>
                   <summary>Recorded event</summary>
                   <pre>{recordedEvent}</pre>
                 </details>
                 {Object.entries(selectedDetail.sections).map(([name, section]) => (
-                  <details key={name} open={section.available}>
+                  <details key={name} open={moveLines.length === 0 && section.available}>
                     <summary>{name.replaceAll(/([A-Z])/g, ' $1')}</summary>
                     {section.available
                       ? <pre>{JSON.stringify(section.value, null, 2)}</pre>
@@ -989,7 +998,7 @@ function HistoryStopDeviations({ event }: { event: HistorianEvent }) {
 }
 
 function HistoryRunEnd({ payload }: { payload: Record<string, unknown> }) {
-  const end = historyRunEnd(payload);
+  const end = historyRunEnd(payload, useContext(CollisionBodyLabelContext));
   if (end === null) return null;
   return <p className={`run-end tone-${end.tone}`} role="status"><strong>{end.label}</strong> · {end.text}</p>;
 }

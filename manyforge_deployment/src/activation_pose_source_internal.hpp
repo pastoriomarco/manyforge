@@ -13,19 +13,12 @@ namespace manyforge::deployment::detail {
 /// I/O pipeline. The authored component (`pose_source.v2`) is joined with the
 /// object links (`policies.scene_pose_sources`) naming it and the
 /// `component_streams` budget overrides; `normalized_configuration` holds the
-/// expanded `{pose_sources:[row]}`. Typed refusals:
-/// `scene_pose_source_unknown_component`, `scene_pose_source_mode_missing`,
-/// `scene_pose_source_relative_reference_missing`,
-/// `scene_pose_source_relative_requires_simulation`. A relative reference's
-/// gripper link is the base link of the gripper target's grip body, read
-/// from the component's qualified type in `component_types`.
+/// expanded pose-source configuration.
 [[nodiscard]] std::vector<ActivationPreparedIoType>
 prepare_activation_pose_source_types(
     const ActivationDeploymentIntent &intent,
     std::span<const ActivationComponentProfile> profiles,
-    const std::vector<ActivationPreparedModel> &prepared_models,
-    std::span<const QualifiedCapabilityDefinition> capabilities,
-    std::span<const QualifiedComponentType> component_types);
+    std::span<const QualifiedCapabilityDefinition> capabilities);
 
 /// One model-free AI model component (runtime kind `ai_model`, profile
 /// `ai_model_v0`) becomes a derived component type with the single target

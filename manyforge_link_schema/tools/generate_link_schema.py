@@ -817,7 +817,7 @@ def vt(t: Table, f, type_field: bool = False) -> str:
 
 def slots(schema: Schema, t: Table) -> int:
     """The table's vtable slots (a union field takes two)."""
-    return sum(2 if schema.kind(f.type) == "union" else 1 for f in t.fields)
+    return t.wire_slots
 
 
 def table_bytes(schema: Schema, t: Table) -> int:
@@ -1040,6 +1040,8 @@ def max_wire_bytes_tables(schema: Schema) -> list[str]:
     # OD-502 (67): the results a node latches whole for its failure path, so
     # the engine reserves each branch's result latch at run open.
     names += ["SubmitResult", "GripperCommandResult"]
+    # P2 reserves one rejected configuration per retained failure at run open.
+    names += ["RejectedPose", "PickEvidence"]
     # The data-exchange result a node latches whole (its data_exchange_result).
     names += ["DataExchangeResult"]
     # OD-505 (72) C: the other results whose failure carries a LinkError.
@@ -1867,10 +1869,9 @@ def descriptor_model(schema: Schema) -> DescriptorModel:
         t = schema.tables[n]
         if "json_bare" in t.attrs and len(t.fields) != 1:
             raise SystemExit(f"{n}: a json_bare table has exactly one field")
-        rows[n], slot = [], 0
+        rows[n] = []
         for f in t.fields:
-            rows[n].append(field_row(schema, t, f, slot, tindex, eindex))
-            slot += 2 if schema.kind(f.type) == "union" else 1
+            rows[n].append(field_row(schema, t, f, f.slot, tindex, eindex))
     return DescriptorModel(tables, enums, tindex, eindex, rows)
 
 

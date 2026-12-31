@@ -6,14 +6,14 @@
   },
   "description": "Mock qualification for giotto-score.",
   "members": {
-    "deployment.yaml": "sha256:88f4fcfcf2e4fc04eec242209b9c682ded55da07d77fd9d553b268dd1b09a190",
+    "deployment.yaml": "sha256:71d13d1458e5f1e079a455635d9ffdf11056d59d84abb750a9efbe6f35856bf9",
     "program.yaml": "sha256:2419b483370fe84b3bcd96f757a692e2b1032b02dc5a695171e4cea542be60f8"
   },
   "name": "giotto-score",
   "saved_status": {
-    "checked_content_digest": "sha256:cc5f53b82311213e60a38e235fab1c4a3bd3c810c593954adbae20800ef803d7",
+    "checked_content_digest": "sha256:7da0d998d20a4918994125bf5ff595092c71f896d1349e6fee3dda03adcf58d2",
     "last_known_status": "unknown",
-    "manyforge_version": "0.5.0"
+    "manyforge_version": "0.5.1"
   },
   "scenario_id": "giotto-score",
   "source_snapshot": {

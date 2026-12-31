@@ -578,6 +578,14 @@ CanonicalValue HistorianSummaryEventValue(const HistorianEvent& event,
     if (const auto *code = StringMember(event.payload, "code"))
       summary.emplace_back("code", CanonicalValue(*code));
   }
+  if (event.event_type == "program_node_attempt_finished") {
+    const auto *subject = StringMember(event.payload, "subject");
+    const auto *outcome = StringMember(event.payload, "outcome");
+    if (subject && outcome) {
+      summary.emplace_back("subject", CanonicalValue(*subject));
+      summary.emplace_back("outcome", CanonicalValue(*outcome));
+    }
+  }
   return CanonicalValue(std::move(summary));
 }
 

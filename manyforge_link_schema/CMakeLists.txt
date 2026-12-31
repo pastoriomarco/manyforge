@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.14)
-project(manyforge_link_schema VERSION 0.5.0 LANGUAGES CXX)
+project(manyforge_link_schema VERSION 0.5.1 LANGUAGES CXX)
 
 # One machine-readable, versioned schema per interface (C7, OD-470): every
 # link between ManyForge processes, in FlatBuffers v25.12.19 (schema/*.fbs).
@@ -7,8 +7,10 @@ project(manyforge_link_schema VERSION 0.5.0 LANGUAGES CXX)
 # The repository keeps the schemas and the generators only; every generated
 # output is produced here, in the build folder (OD-470 (bb)):
 # - flatc: the readers and verifiers (`<schema>_generated.h`, zero-copy
-#   accessors, no object API; --gen-mutable: the fact frames' FactEdge
-#   placeholders and `edge_count` are filled in place, OD-470 (bp) 145);
+#   accessors; --gen-mutable: the fact frames' FactEdge placeholders and
+#   `edge_count` are filled in place, OD-470 (bp) 145). Only common and
+#   error_details have the object API here: core::ErrorDTO is LinkError's
+#   owned type;
 # - tools/generate_link_schema.py: the encoders, the catalogs and the test
 #   view's descriptors;
 # - tools/generate_node_parameters.py --native-out: the engine's native node
@@ -65,13 +67,20 @@ set(LINK_SCHEMA_FILES)
 foreach(schema IN LISTS LINK_SCHEMAS)
   list(APPEND LINK_SCHEMA_FILES "${LINK_SCHEMA_DIR}/${schema}.fbs")
 endforeach()
+# The schemas whose owned types every C++ user of the typed error needs. They
+# are generated once, here: no target sees two versions of them.
+set(LINK_ERROR_SCHEMAS common error_details)
 set(LINK_GENERATED_HEADERS)
 foreach(schema IN LISTS LINK_SCHEMAS)
+  set(object_api)
+  if(schema IN_LIST LINK_ERROR_SCHEMAS)
+    set(object_api --gen-object-api --gen-compare)
+  endif()
   set(header "${LINK_GENERATED_DIR}/${schema}_generated.h")
   # Any schema change regenerates every reader (includes are transitive).
   add_custom_command(
     OUTPUT "${header}"
-    COMMAND flatbuffers::flatc --cpp --scoped-enums --cpp-std c++17 --gen-mutable
+    COMMAND flatbuffers::flatc --cpp --scoped-enums --cpp-std c++17 --gen-mutable ${object_api}
             --include-prefix manyforge_link_schema
             -I "${LINK_SCHEMA_DIR}" -o "${LINK_GENERATED_DIR}"
             "${LINK_SCHEMA_DIR}/${schema}.fbs"
@@ -113,7 +122,7 @@ add_custom_command(
   COMMAND Python3::Interpreter "${LINK_TOOLS_DIR}/generate_node_parameters.py"
           --native-out "${LINK_GENERATED_ROOT}"
   DEPENDS "${LINK_TOOLS_DIR}/generate_node_parameters.py" "${LINK_TOOLS_DIR}/node_parameters_native.py"
-          "${LINK_TOOLS_DIR}/fbs_model.py" ${LINK_CATALOG_INPUTS} ${LINK_SCHEMA_FILES}
+          "${LINK_TOOLS_DIR}/fbs_model.py" "${LINK_TOOLS_DIR}/retired_fields.py" ${LINK_CATALOG_INPUTS} ${LINK_SCHEMA_FILES}
   COMMENT "generate_node_parameters.py --native-out"
   VERBATIM)
 
@@ -145,34 +154,26 @@ target_include_directories(manyforge_link_schema INTERFACE
   $<BUILD_INTERFACE:${MANYFORGE_FLATBUFFERS_INCLUDE}>)
 target_compile_features(manyforge_link_schema INTERFACE cxx_std_20)
 
-# The FlatBuffers object API (owned `<Table>T` types, UnPack/Pack) for the
-# Manager only (OD-470 (bd) 96): its P2 state and the P1 read answers it builds
-# from that state. Scoped to p2.fbs and p1_reply.fbs; flatc's object API of a
-# schema needs the `T` types of every table it reaches, so their include
-# closure (p1, l1_values, execution_reply, operation_journal, error_details,
-# execution_command, shared, common)
-# is generated too, into a separate folder. execution_events (the event
-# sessions' state kept after the host hand-off, OD-589; a cold path) and
-# urgent_control (the urgent-link test clients' engine correlation) are
-# generated with it. The engine, the host and every hot
-# path keep the plain library above: verify + zero-copy accessors, no object
-# API (R0). A target links manyforge::link_schema_object_api INSTEAD of
-# manyforge::link_schema (its include folder comes first, so the readers it
-# sees are the object-API ones; the encoders and catalogs are shared).
+# The FlatBuffers object API (owned `<Table>T` types, UnPack/Pack) of p2.fbs, for
+# the Manager's P2 state only (manyforge_headless,
+# src/manager_program_state_internal.cpp). flatc's object API of a schema needs
+# the `T` types of every table it reaches, so their include closure is
+# generated too, into a separate folder. These headers take several GB to
+# compile: only the target that builds that state links this library, PRIVATE;
+# its include folder comes before the plain readers.
 option(MANYFORGE_LINK_SCHEMA_OBJECT_API
-  "Generate the FlatBuffers object API of p2/p1_reply for the Manager" ON)
+  "Generate the FlatBuffers object API of p2 for the Manager" ON)
 if(MANYFORGE_LINK_SCHEMA_OBJECT_API)
   set(LINK_OBJECT_API_SCHEMAS
-    common error_details shared operation_journal execution_command execution_reply node_parameters l1_values
-    p1 p2 p1_reply execution_events urgent_control)
-  set(LINK_OBJECT_API_ROOT "${CMAKE_CURRENT_BINARY_DIR}/generated_object_api")
+    shared operation_journal execution_command execution_reply node_parameters l1_values p2)
+  set(LINK_OBJECT_API_ROOT "${CMAKE_CURRENT_BINARY_DIR}/generated_p2_object_api")
   set(LINK_OBJECT_API_DIR "${LINK_OBJECT_API_ROOT}/manyforge_link_schema")
   set(LINK_OBJECT_API_HEADERS)
   foreach(schema IN LISTS LINK_OBJECT_API_SCHEMAS)
     set(header "${LINK_OBJECT_API_DIR}/${schema}_generated.h")
     add_custom_command(
       OUTPUT "${header}"
-      COMMAND flatbuffers::flatc --cpp --scoped-enums --cpp-std c++17 --gen-mutable --gen-object-api --gen-compare
+      COMMAND flatbuffers::flatc --cpp --scoped-enums --cpp-std c++17 --gen-object-api
               --include-prefix manyforge_link_schema
               -I "${LINK_SCHEMA_DIR}" -o "${LINK_OBJECT_API_DIR}"
               "${LINK_SCHEMA_DIR}/${schema}.fbs"
@@ -302,6 +303,7 @@ if(MANYFORGE_LINK_SCHEMA_BUILD_TESTING)
     COMMAND Python3::Interpreter "${LINK_TOOLS_DIR}/node_parameters_vectors.py" --out "${LINK_NODE_VECTORS}"
     DEPENDS "${LINK_TOOLS_DIR}/node_parameters_vectors.py" "${LINK_TOOLS_DIR}/generate_node_parameters.py"
             "${LINK_TOOLS_DIR}/node_parameters_native.py" "${LINK_TOOLS_DIR}/fbs_model.py"
+            "${LINK_TOOLS_DIR}/retired_fields.py"
             ${LINK_CATALOG_INPUTS} ${LINK_SCHEMA_FILES} ${LINK_EXAMPLE_PROGRAMS}
     COMMENT "node_parameters_vectors.py"
     VERBATIM)

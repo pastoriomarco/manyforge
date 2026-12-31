@@ -44,7 +44,7 @@ struct PausedCycle {
   /// row, as the runner's harness rows), then refuses the leaf's request:
   /// the failure pause.
   /// OD-499 (63) R1: with `resident` the Kernel still holds the failed
-  /// operation, so Continue closes it (`apply_operation_recovery`) and Retry
+  /// operation, so Continue closes it (`close_operation`) and Retry
   /// waits for an acknowledge (run_owner.cpp:3740-3744); without it the
   /// operation is retired and Retry is offered at once.
   void FailTheLeaf(const bool resident = false) {
@@ -117,7 +117,7 @@ TEST(FailureReleaseRevisionReference, ContinueThenRetryEachAdvanceOnce) {
   const std::uint64_t before = cycle.Revision();
   cycle.Apply(2U, "continue_with_failure", "0123456789abcdef0123456789abcd04");
   EXPECT_EQ(cycle.Revision(), before);
-  cycle.rig.AnswerHost("apply_operation_recovery", {{"result", CanonicalValue(Object{{"accepted", CanonicalValue(true)}})}});
+  cycle.rig.AnswerHost("close_operation", {{"result", CanonicalValue(Object{{"accepted", CanonicalValue(true)}})}});
   EXPECT_EQ(cycle.Revision(), before + 1U);
   cycle.FailTheLeaf();  // `b`, entered after `a` failed
   ASSERT_EQ(cycle.Run().state(), RunState::kInterventionRequired);
@@ -199,7 +199,7 @@ TEST(FailureReleaseRevisionReference, ARealReleaseClearsTheExactOccurrenceAndKee
              "0123456789abcdef0123456789abcd21");
     if (action == "continue_with_failure") {
       EXPECT_EQ(ControlRevision(rig), before);
-      rig.AnswerHost("apply_operation_recovery", {{"result", CanonicalValue(Object{{"accepted", CanonicalValue(true)}})}});
+      rig.AnswerHost("close_operation", {{"result", CanonicalValue(Object{{"accepted", CanonicalValue(true)}})}});
     }
     EXPECT_EQ(ControlRevision(rig), before + 1U) << action;
     EXPECT_EQ(FailureRows(run), (std::vector<std::string>{"b"})) << action;
@@ -243,7 +243,7 @@ TEST(FailureReleaseKeyOd457, RetryContinueAndManualResultNameTheirOperatorKey) {
     } else {
       cycle.Apply(2U, action, key);
       if (action == "continue_with_failure")
-        cycle.rig.AnswerHost("apply_operation_recovery",
+        cycle.rig.AnswerHost("close_operation",
                              {{"result", CanonicalValue(Object{{"accepted", CanonicalValue(true)}})}});
     }
     ASSERT_TRUE(cycle.rig.replies.refused.empty());

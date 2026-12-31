@@ -205,7 +205,7 @@ also protects motion when no Program is applied.
 These checks also stop motion, but through their own owners. They are not
 configured as interrupt rules and do not appear in `interrupt_state.*`:
 
-- **Grasp lost:** when a carried object leaves its bound, the **Attach object**
+- **Grasp lost** occurs when a carried grip leaves its held range. The **Attach object**
   node's `on_grasp_lost` settings choose whether to Stop, raise an alarm, set a
   key, or detach the object. The system signal is published on every loss; see
   [Grasp lost as a Program event](#grasp-lost-as-a-program-event).
@@ -230,13 +230,10 @@ configured as interrupt rules and do not appear in `interrupt_state.*`:
 
 ### Grasp lost as a Program event
 
-The grasp-lost check compares the measured pose of an attached object with the
-bound on its **Attach object** node (`grasp_lost_translation_m`,
-`grasp_lost_rotation_rad`). The source must measure the carried offset (for
-example, `continuous_relative_to_attached`). A commanded-only Mock pose does
-not measure object loss. Mock can exercise a writable key through the runtime
-blackboard control, but it cannot trigger the measured-loss system signal or
-qualify the grasp-loss detector.
+After a grip has been confirmed, fresh gripper feedback outside the step's
+held range reports loss once for that grip. A position inside the range
+cannot prove the part is still present. A camera observation or a simulated
+object pose never triggers this check. See [Monitoring the grip](GRIPPERS.md#monitoring-the-grip).
 
 The Attach object node's `on_grasp_lost` settings control the response:
 
@@ -245,13 +242,13 @@ The Attach object node's `on_grasp_lost` settings control the response:
 | `raise_alarm` | `true` | Raise the `scene.carried_object_lost` alarm. When true, `stop_motion` must also be true. |
 | `stop_motion` | `true` | Request the Stop for the carrier. The carrier motion's node fails (`carried_object_lost`) as an ordinary failure, so the Program's Fallback can run. |
 | `set_key` | `null` | Optional declared writable `bool` key. The Runner writes `true` once for this attachment's loss. |
-| `detach` | `true` | Detach the object at its observed pose. |
+| `detach_on_overclose` | `false` | If the fingers close beyond the held range, detach at the last carried Scene pose (estimated). See [Monitoring the grip](GRIPPERS.md#monitoring-the-grip). |
 
 If ManyForge cannot publish the grasp-lost signal, it raises the alarm and Stops regardless of these settings; the alarm names the publication error.
 
-The default is alarm + Stop + detach. A Program-handled response can set
-`raise_alarm: false`, `stop_motion: false`, name a writable key in `set_key`,
-and keep `detach: true`. The loss also raises the system input signal
+By default ManyForge requests Stop, raises an alarm and keeps the part attached.
+For a Program-managed response, set `raise_alarm: false`, `stop_motion: false`
+and a writable key in `set_key`. The loss also raises the system input signal
 `carried_object_lost.<command_target_id>` for the gripper target. It is
 read-only and declared by the Deployment automatically. It becomes `true` on
 loss and becomes `false` on the next attach by that gripper, a Program detach,
@@ -265,7 +262,7 @@ not fixed. The robot stops in both cases. To make such a step always end on
 the signal, set `stop_motion: false` (and `raise_alarm: false`) on the
 attachment.
 
-For an explicit Program-managed detach, set `detach: false` and a writable
+For a Program-managed detach, leave automatic detach off and choose a writable
 `set_key` on the attachment. A parallel Program branch can wait for that key
 and run a **Detach object** node for the carried part. The explicit detach
 updates the controller payload after the detach commits. The key event can
@@ -288,24 +285,23 @@ Deployment rules; the optional key is a separate Program value mirror.
 **Mock key simulation:** use
 [`examples/mock_lite6_part_lost_recovery.scenario`](../../examples/mock_lite6_part_lost_recovery.scenario)
 to exercise the key-triggered global rule and recovery. Its Deployment rule
-`part_lost_guard` reads the writable key `part_lost`, with `on_trip: stop`,
-`after_stop: fail_node` and scope `{execution_groups: [carry]}`. Mock does not
-measure grasp loss, so start a Run, wait until `pick_retreat` is running,
-then open the viewer's **Keys** panel, choose `part_lost`, enter `true`, and
-click **Write current-run value**. This simulates the key value; it does not publish a
-grasp-loss event, change the read-only `carried_object_lost.<target>` signal,
-or qualify the measured-loss detector.
+`part_lost_guard` trips while the key `part_lost` is `true` and the key
+`part_detached` is `false`, with `on_trip: stop`, `after_stop: fail_node` and
+scope `{execution_groups: [carry]}`. Mock does not measure grasp loss, so the
+Program itself sets `part_lost` 7 s into the carry. To simulate an earlier
+loss, open the viewer's **Keys** panel while the robot carries the part, choose
+`part_lost`, enter `true`, and click **Write current-run value**. This simulates
+the key value; it does not publish a grasp-loss event, change the read-only
+`carried_object_lost.<target>` signal, or qualify the measured-loss detector.
 
-The rule Stops `pick_retreat`; its node fails with `interrupt_fault` and the
+The rule Stops the carry move; its node fails with `interrupt_fault` and the
 run continues. The example's Fallback checks that `part_lost` is still true,
 resets it to `false` (which clears the rule), opens the gripper, detaches
-`graspable` unless the carry already did (the carry sets `part_detached`
-after its own detach; the manual write did not detach it), moves to the safe
-pose and skips the item;
-the Run continues with the next cycle. If the key is written while no carry
-move runs, the next carry move fails at once with `rule_holds` and the same
-Fallback runs. The `carry` group resolves to exact Applied motion subjects
-(component, command target, control domain, binding and revision); the hold
+`graspable`, moves to the safe pose and skips the item. If the key is written
+while no carry move runs, the next carry move fails at once with `rule_holds`
+and the same Fallback runs. Once the carry has placed and detached the part it
+sets `part_detached`, so a later loss no longer stops the retreat. The `carry`
+group resolves to exact Applied motion subjects (component, command target, control domain, binding and revision); the hold
 refuses every motion whose subject matches, including recovery and manual
 moves on the same target bindings, so the Fallback clears the key before it
 moves.
@@ -324,28 +320,27 @@ them.
 
 **Isaac measured-loss example:**
 [`examples/sim_ur10e_grasp_lost_recovery.scenario`](../../examples/sim_ur10e_grasp_lost_recovery.scenario)
-uses the UR10e light scene's `continuous_relative_to_attached` source for
-`/mac_n_cheese_centered`. Run it in Isaac, then cause the attached cheese
-box's measured pose to leave the configured translation or rotation bound
-while `pick_retreat` is running. The intended result is that the signal
-trips, the Fallback moves to the safe pose, and the item is skipped; this
-recovery is not yet verified on this build. Writing a key manually is not
-measured-loss evidence.
+uses the measured opening of the Robotiq 2F-140. During a carry, loss of the
+box can let the fingers close beyond the held range. Moving the box in Isaac
+without changing the finger opening does not trigger a loss.
 
-In that node-level pattern, `pick_retreat` is a **Move until signal** that
-reads the gripper's `carried_object_lost` resource role and uses
-`on_signal: failure`. That field chooses the node result; it does not name a
-recovery subtree. The node fails as an ordinary failure (no operator hold, no
-alarm), so the Fallback runs. The **Fallback** has the carry Sequence first
-and a second sequence guarded by **Check input** for that same signal to be
-`true`; it moves to the safe pose and skips the item. The system signal
-remains true until the next attach by that gripper, a Program detach, or cell
-Reset. Detaching because of the loss does not clear it. Do not combine the
-node-level rule and a global `stop` rule on that same signal: the global rule
-can pre-empt the node's `on_signal` result.
+The **Attach object** node sets `on_grasp_lost: {stop_motion: true,
+raise_alarm: false}`. This covers every move that carries
+the part: the running move's node fails with `carried_object_lost` as an
+ordinary failure (no operator hold, no alarm), so the Fallback runs. The
+**Fallback** has the carry Sequence first and a second sequence guarded by
+**Check input** for the gripper's `carried_object_lost` signal. After a loss
+the box stays attached in the Scene. Recovery opens the gripper, detaches the
+box and then moves to the safe pose. If the box is already free, recovery goes
+straight to the safe pose. A missing box, a different holder, a failed open or
+a failed detach prevents that move. A Program detach clears the signal.
 
-If an object rotates in the fingers but remains in contact, a continuing move
-may instead be stopped by the runtime collision monitor. While no Run is active,
+To make a single move react instead, author it as a **Move until signal** that
+reads that signal with `on_signal: failure`, and set `stop_motion: false` on the
+attachment. Do not combine it with a global `stop` rule on the same signal: the
+global rule can pre-empt the node's `on_signal` result.
+
+While no Run is active,
 there is no current-Run blackboard to receive the key write; during a later Run,
 a loss on an attachment from an earlier Run can set its `set_key` if the current
 Program declares that key as a writable `bool`. The key means a loss happened
@@ -728,10 +723,10 @@ one Draft edit:
 Values that match none of these show as **Custom**. On the **Attach object**
 node the same dropdown sets `on_grasp_lost`:
 
-- **Stop and raise the alarm (default)**: the default settings (alarm, Stop
-  and detach, no key).
-- **Keep moving, set a signal**: `stop_motion: false`, `raise_alarm: false`
-  and the chosen `set_key`; `detach` is kept.
+- **Stop and raise the alarm (default)** requests Stop and raises an alarm without setting a key.
+- **Keep moving, set a signal** disables Stop and the alarm and sets the chosen key.
+
+Both presets preserve the over-close option.
 
 A key created from the key picker is written to `set_key` only. To stop the
 whole cell, use a global `stop` rule with scope `everything` (section 4).

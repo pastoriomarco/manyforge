@@ -105,6 +105,8 @@ struct RoboPlanCandidateRequestDTO final {
   /// Filled by the process client from the cell's observed-state sources.
   RoboPlanOtherCoordinatesDTO other_coordinates{};
   std::optional<core::BlendInputDTO> blend{};
+  // Consumed before dispatch. The wire carries only other_coordinates.
+  std::optional<core::PreviewToolPosition> preview_tool_position{};
 };
 
 /// Caller-owned bounded-control hooks. The production worker supplies these

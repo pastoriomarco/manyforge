@@ -1,5 +1,9 @@
 #include <gtest/gtest.h>
 
+#include <coal/collision.h>
+#include <coal/distance.h>
+#include "../src/worker_scene_meshes.hpp"
+
 #include <Eigen/Core>
 #include <Eigen/Geometry>
 #include <algorithm>
@@ -104,6 +108,74 @@ struct CandidateFixture final {
           component_id, CommandTargetId("arm-target"), model_id,
           model_revision, "arm", resources, group->joint_names, {base, tcp}},
       start.value(), goal.value()};
+}
+
+const auto marker_path = std::filesystem::path(MANYFORGE_TEST_REPOSITORY_ROOT) /
+                         "manyforge_example_models/models/markers/marker_capped.obj";
+
+TEST(WorkerSceneMeshes, TenBodiesBuildOneMeshAndKeepSeparatePlacements) {
+  const auto fixture = make_fixture();
+  const auto& model = fixture.scene->getCollisionModel();
+  const auto first = model.geometryObjects.size();
+  const auto pairs = model.collisionPairs.size();
+  const auto scale = Eigen::Vector3d::Ones();
+  {
+    WorkerSceneMeshes meshes;
+    unsigned builds = 0;
+    for (int i = 0; i < 10; ++i) {
+      const auto [mesh, built] = meshes.load("marker", scale, marker_path);
+      if (built) ++builds;
+      Eigen::Matrix4d pose = Eigen::Matrix4d::Identity();
+      pose(1, 3) = 0.03 * i;
+      ASSERT_TRUE(fixture.scene->addMeshGeometry(
+          "marker_" + std::to_string(i), fixture.base, mesh, pose,
+          Eigen::Vector4d::Ones()).has_value());
+    }
+    EXPECT_EQ(builds, 1U);
+    EXPECT_TRUE(meshes.load("marker", Eigen::Vector3d(1, 1, 0.5), marker_path).second);
+    EXPECT_TRUE(meshes.load("other", scale, marker_path).second);
+  }
+  // Pinocchio holds the geometry after the temporary lookup has been destroyed.
+  ASSERT_EQ(model.geometryObjects.size(), first + 10U);
+  EXPECT_EQ(model.collisionPairs.size(), pairs + 10U * first + 45U);
+  const auto& initial = model.geometryObjects[first];
+  ASSERT_NE(initial.geometry, nullptr);
+  for (std::size_t i = 0; i < 10; ++i) {
+    const auto& body = model.geometryObjects[first + i];
+    EXPECT_EQ(body.name, "marker_" + std::to_string(i));
+    EXPECT_EQ(body.geometry.get(), initial.geometry.get());
+    EXPECT_NEAR((body.placement.translation() - initial.placement.translation()).norm(),
+                0.03 * static_cast<double>(i), 1e-12);
+  }
+}
+
+TEST(WorkerSceneMeshes, SharedAndIndependentMeshesGiveSameContactsAndDistances) {
+  WorkerSceneMeshes meshes;
+  const auto scale = Eigen::Vector3d::Ones();
+  const auto& a = meshes.load("marker", scale, marker_path).first;
+  const auto& b = meshes.load("marker", scale, marker_path).first;
+  const roboplan::Mesh independent(marker_path, scale);
+  ASSERT_EQ(a.geom_ptr, b.geom_ptr);
+  ASSERT_NE(a.geom_ptr, independent.geom_ptr);
+  const auto origin = coal::Transform3s::Identity();
+  for (const double offset : {0.2, 0.03, 0.016, 0.012, 0.007}) {
+    SCOPED_TRACE(offset);
+    const coal::Transform3s pose(Eigen::Matrix3d::Identity(), Eigen::Vector3d(0, offset, 0));
+    const auto query = [&](const roboplan::Mesh& other) {
+      coal::CollisionResult collision;
+      coal::DistanceResult distance;
+      coal::collide(a.geom_ptr.get(), origin, other.geom_ptr.get(), pose,
+                    coal::CollisionRequest{}, collision);
+      coal::distance(a.geom_ptr.get(), origin, other.geom_ptr.get(), pose,
+                     coal::DistanceRequest{}, distance);
+      return std::pair{collision.isCollision(), distance.min_distance};
+    };
+    const auto shared = query(b);
+    const auto separate = query(independent);
+    EXPECT_EQ(shared.first, offset < 0.015);
+    EXPECT_EQ(shared.first, separate.first);
+    EXPECT_NEAR(shared.second, separate.second, 1e-12);
+  }
 }
 
 [[nodiscard]] ControlledStateDTO controlled_state(
@@ -1658,6 +1730,9 @@ TEST(RoboPlanCandidateComputerTest, RefusedGoalTellsAClearanceFromAContact) {
   ASSERT_GT(nearest(full_goal), 0.0);
   ASSERT_GT(nearest(full_start), kClearance);
   const auto near = refused();
+  EXPECT_EQ(near.component_id, fixture.binding.controllable_component_id.value());
+  EXPECT_EQ(near.rejected_joint_names, fixture.binding.compiled_joint_names);
+  EXPECT_EQ(near.rejected_positions_rad, values(fixture.goal));
   EXPECT_EQ(near.classification, "clearance");
   EXPECT_FALSE(near.collision_body_a.empty());
   EXPECT_FALSE(near.collision_clearance_m.empty());
@@ -2694,6 +2769,43 @@ TEST(RoboPlanCandidateComputerTest,
                   .angle(),
               1.0e-3)
         << "delta " << delta_m;
+  }
+}
+
+TEST(RoboPlanCandidateComputerTest, CartesianTrackingPreservesStopReason) {
+  auto fixture = make_fixture();
+  fixture.start = fixture.goal;
+  const auto start =
+      fixture.scene->forwardKinematics(fixture.start, "tool0", "base");
+  Eigen::Matrix4d end = start;
+  end(0, 3) += 0.01;
+  CartesianPathDTO line;
+  line.waypoints = {pose(start), pose(end)};
+  const auto input = request(fixture, line);
+  RoboPlanCandidateComputer computer(fixture.scene, fixture.binding,
+                                     {0x4321U, 65'536U, 0.01});
+  for (const bool cancel : {true, false}) {
+    // Past densification and into RoboPlan, before the trajectory is timed.
+    std::size_t polls = 0;
+    const auto stop = [&] { return ++polls >= 30U; };
+    const auto result = computer.compute(
+        input, cancel ? RoboPlanCandidateControl{stop, {}}
+                      : RoboPlanCandidateControl{{}, stop});
+    ASSERT_FALSE(result.ok());
+    if (cancel) {
+      EXPECT_TRUE(core::HasReason(
+          result.error(), core::ErrorReason::planning_cancelled_by_interrupt));
+      const auto *details =
+          core::DetailsOf<link::ErrorDetailsPlanningFailureT>(result.error());
+      ASSERT_NE(details, nullptr);
+      EXPECT_EQ(details->failure_stage, "cartesian_tracking");
+    } else {
+      EXPECT_TRUE(core::HasReason(result.error(), core::ErrorReason::planning_timeout));
+      const auto *details =
+          core::DetailsOf<link::ErrorDetailsPlanningJobT>(result.error());
+      ASSERT_NE(details, nullptr);
+      EXPECT_EQ(details->failure_stage, "cartesian_tracking");
+    }
   }
 }
 

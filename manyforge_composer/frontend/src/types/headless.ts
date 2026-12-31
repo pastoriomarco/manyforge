@@ -386,6 +386,9 @@ export interface HistorianEventSummary {
   code?: string;
   /** That error's reason token, when it has one; never on an event. */
   reason?: string;
+  /** Program node type and result, absent on older summaries. */
+  subject?: string;
+  outcome?: 'succeeded' | 'failed' | 'interrupted' | 'stopped' | 'preempted' | 'stopped_by_earlier_failure' | 'not_started';
 }
 
 export type HistorianDetailSectionName =

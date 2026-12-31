@@ -73,7 +73,14 @@ def main(argv: list[str]) -> int:
     machine = f'{device()} | TensorRT {tensorrt_version()}'
     for engine in configuration['engines']:
         name, model = engine['id'], field(configuration, engine['source'])
-        key = f"{digest(model)} | {machine} | {' '.join(engine['trtexec_arguments'])}"
+        try:
+            model_digest = digest(model)
+        except OSError as error:
+            print(f"Cannot read model {model!r} ({error.strerror or error}). "
+                  "Check the file and its permissions, and include its directory in "
+                  "model_folders in the site settings.", file=sys.stderr)
+            return 1
+        key = f"{model_digest} | {machine} | {' '.join(engine['trtexec_arguments'])}"
         plan = os.path.join(engine_dir, f'{name}.plan')
         key_file = os.path.join(engine_dir, f'{name}.key')
         try:

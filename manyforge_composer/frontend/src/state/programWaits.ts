@@ -62,6 +62,16 @@ function waitCondition(node: ProgramTreeNode): string | null {
       const edge = node.parameters.edge === undefined ? '' : ` (${valueText(node.parameters.edge)} edge)`;
       return `input ${label} = ${parameterText(node, 'expected_value')}${edge}`;
     }
+    case 'planning.plan_pick_sequence':
+    case 'planning.plan_place_sequence': {
+      const action = node.node_id === 'planning.plan_pick_sequence' ? 'pick' : 'place';
+      const component = objectMember(node.parameters.target, 'component_id');
+      return `planning ${action} with ${component ?? parameterText(node, 'target')}`;
+    }
+    case 'perception.observe_parts': {
+      const component = objectMember(node.parameters.target, 'component_id');
+      return `observing parts with ${component ?? parameterText(node, 'target')}`;
+    }
     case 'gripper.wait_for_status': {
       const component = objectMember(node.parameters.target, 'component_id');
       return `gripper ${component ?? parameterText(node, 'target')} ${parameterText(node, 'expected_state')}`;

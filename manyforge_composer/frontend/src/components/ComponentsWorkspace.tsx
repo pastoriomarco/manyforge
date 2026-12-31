@@ -44,6 +44,8 @@ import {
   geometricContactRobotOptions,
 } from './DeploymentFocusedEditor';
 import { GeneratedToolEditor } from './GeneratedToolEditor';
+import { JawGeometryEditor } from './JawGeometryEditor';
+import { componentCollisionBodyIds } from '../utils/collisionRules';
 import { GENERATED_TOOL_PROFILE_ID } from '../utils/generatedToolAuthoring';
 
 /**
@@ -301,12 +303,12 @@ function ComponentPage({
   const mountedTool = toolOnFlange(document, id, profiles);
   const frames = componentFrameTargets(sourceModel.status === 'ready' ? sourceModel.data.targets : null, document, id, profiles);
   // A custom TCP's contact-body choices: the component type's bodies (Draft) and the Applied model's.
-  const collisionBodies = [...new Set([
-    ...(profileFacts?.collisionBodyTargets ?? []).flatMap((target) => target.collisionBodyRoleIds),
-    ...(sourceModel.status === 'ready' ? sourceModel.data.targets : [])
+  const collisionBodies = [...new Set(componentCollisionBodyIds(
+    profileFacts, draftComponents(document).find((component) => component.component_id === id),
+    (sourceModel.status === 'ready' ? sourceModel.data.targets : [])
       .filter((target) => target.component_id === id)
       .flatMap((target) => target.collision_bodies.map((body) => body.collision_body_role_id)),
-  ])].sort();
+  ))].sort();
   const gripperFrames = draftGripperFrames(document, id);
   const signals = componentSignals(document, id);
   // B-run-1: a robot without an end-effector TCP, on its page and its tool's.
@@ -359,6 +361,10 @@ function ComponentPage({
           onReplaced={onReplaced} />
       )}
 
+      {profileFacts?.jawSlots && row.change !== 'removed' && !controller.loading && (
+        <JawGeometryEditor key={controller.workspace?.draft.id} controller={controller} componentId={id}
+          slots={profileFacts.jawSlots} />
+      )}
       <ComponentTcpsCard componentId={id} controller={controller} frames={frames}
         collisionBodies={collisionBodies} gripperFrames={gripperFrames} motionDescriptors={motionDescriptors} />
       <ComponentTcpChoices componentId={id} controller={controller} profiles={profiles} />

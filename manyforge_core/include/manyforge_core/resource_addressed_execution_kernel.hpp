@@ -237,9 +237,10 @@ struct OperationReadProjectionDTO final {
   bool resident{};
   std::optional<OperationControlAcceptedDTO> last_control{};
   bool control_pending{};
-  /// The assessment at retirement, for the last operation fact only. It
-  /// confers no authority to recover the historical operation.
-  std::shared_ptr<const OperationRecoveryProjectionDTO> retirement_recovery{};
+  /// The published recovery assessment of exactly this revision and Stop;
+  /// absent while there is none. Of a retired operation, the one at its
+  /// retirement, which confers no authority to recover it.
+  std::shared_ptr<const OperationRecoveryProjectionDTO> recovery{};
 
   friend bool operator==(const OperationReadProjectionDTO&,
                          const OperationReadProjectionDTO&) = default;
@@ -329,24 +330,10 @@ inline constexpr std::size_t kMaximumRuleStateWatches = 256U;
 inline constexpr std::size_t kOperationTableMaximumResidentEntries = 64U;
 inline constexpr std::size_t kOperationTableMaximumResidentOperationBytes = 16U * 1024U;
 
-/// An operation's recovery assessment as `read_recovery_assessment` last
-/// published it (OD-396): its revision, status and reason code.
-struct OperationTableRecoveryAssessmentDTO final {
-  std::uint64_t assessment_revision{};
-  RecoveryAssessmentStatus status{RecoveryAssessmentStatus::kUnavailable};
-  std::string reason_code;
-
-  friend bool operator==(const OperationTableRecoveryAssessmentDTO&,
-                         const OperationTableRecoveryAssessmentDTO&) = default;
-};
-
 /// One row of the operations table's `resident` list: the operation as the
-/// `read` reply projects it and (OD-396) its published recovery assessment,
-/// absent until the operation's assessment was first published (an active
-/// operation only).
+/// `read` reply projects it.
 struct OperationTableResidentDTO final {
   OperationReadProjectionDTO projection;
-  std::optional<OperationTableRecoveryAssessmentDTO> recovery_assessment{};
 };
 
 /// The event stream's operations member: a counter raised at every change of
@@ -362,11 +349,6 @@ struct OperationTableDTO final {
   std::size_t faulted_total{};
   std::vector<OperationTableResidentDTO> resident{};
   std::size_t resident_total{};
-  /// OD-396: the active operations whose participant published a newer
-  /// recovery assessment than the operation's last published one. Not
-  /// encoded: the reader publishes them (`get_operation_recovery_assessment`)
-  /// and reads the table again.
-  std::vector<OperationNumber> recovery_assessment_refresh_owed{};
 };
 
 /// Private, read-only orchestration input. Shared verified products and node
@@ -1049,15 +1031,24 @@ class ResourceAddressedExecutionKernel final : public IAddressedOperationOwner,
   [[nodiscard]] std::vector<OperationReadProjectionDTO> get_latest_manual_operations(
       const std::vector<ProgramTargetReferenceDTO>& targets) const;
 
-  /// The operation's recovery assessment, from its participants' current
-  /// ones; publishes a new revision when it changed (OD-396: and then raises
-  /// the event stream's change signal, whose operations table carries it).
+  /// The operation's published recovery assessment: a copy, nothing is read
+  /// or published here. `operation_recovery_unavailable` until the operation's
+  /// current revision and Stop have one. A new assessment revision raises the
+  /// change signal; every publication marks the operations fact.
   [[nodiscard]] Result<OperationRecoveryProjectionDTO> get_operation_recovery_assessment(
       const OperationNumber& operation_id) const;
 
   [[nodiscard]] Result<KernelRecoveryActionResultDTO> apply_operation_recovery_action(
       const OperationNumber& operation_id, OperationRevision expected_operation_revision,
       const KernelRecoveryActionRequestDTO& request);
+
+  /// Retires the ownership of an ended operation: no motion, no Reset, no
+  /// fault clearance. Decided on the current facts, whether or not their
+  /// assessment is published yet. The request must name the assessment's
+  /// revision while the operation requires intervention.
+  [[nodiscard]] Result<KernelCloseResultDTO> close_operation(
+      const OperationNumber& operation_id, OperationRevision expected_operation_revision,
+      const KernelCloseRequestDTO& request);
 
   /// NRT owner-scheduler reconciliation point. This closes event-loss windows
   /// and advances capability-command completion without making public reads
@@ -1199,20 +1190,65 @@ class ResourceAddressedExecutionKernel final : public IAddressedOperationOwner,
   struct RuntimeScaleControlResolution;
   struct RuntimeScaleControlScope;
   struct ActiveOperation;
+  struct CurrentOperationRecovery;
+  /// The recovery record of an operation that Reset retires.
   [[nodiscard]] std::shared_ptr<const OperationRecoveryProjectionDTO> retirement_recovery_locked(
       const ActiveOperation& operation) const;
-  [[nodiscard]] Result<OperationRecoveryProjectionDTO> operation_recovery_locked(
+  /// The recovery record of an operation retired on `reading`: the evidence
+  /// as read, numbered after what was published since.
+  [[nodiscard]] std::shared_ptr<const OperationRecoveryProjectionDTO> retirement_recovery_locked(
+      const ActiveOperation& operation, CurrentOperationRecovery reading) const;
+  /// The number of `assessment`, computed from `assessments`, against the
+  /// published one: the same when nothing but the observation deadline
+  /// differs, else the next. nullopt: the numbers are exhausted.
+  [[nodiscard]] std::optional<std::uint64_t> recovery_revision_locked(
       const ActiveOperation& operation, const std::vector<KernelRecoveryAssessmentDTO>& assessments,
-      std::uint64_t inputs_changed) const;
+      const KernelRecoveryAssessmentDTO& assessment) const;
+  /// The operation's assessment computed from its participants' `assessments`
+  /// and numbered (`recovery_revision_locked`). Stores nothing.
+  [[nodiscard]] Result<OperationRecoveryProjectionDTO> operation_recovery_locked(
+      const ActiveOperation& operation,
+      const std::vector<KernelRecoveryAssessmentDTO>& assessments) const;
+  /// The operation's assessment from its engines' current stored ones, for a
+  /// caller that acts on it. Publishes nothing.
+  [[nodiscard]] Result<CurrentOperationRecovery> current_operation_recovery(
+      const OperationNumber& operation_id) const;
+  /// `reading` still has its number: no other content was published under it.
+  [[nodiscard]] bool recovery_reading_current_locked(const ActiveOperation& operation,
+                                                     const CurrentOperationRecovery& reading) const;
+  /// A fact the operation's assessment reads changed: the publisher reads the
+  /// operation again. Memory only.
+  void mark_recovery_assessment_locked(ActiveOperation& operation) noexcept;
+  void mark_recovery_assessments_locked() noexcept;  ///< Every active operation.
+  /// Ends the operation's recovery effect claim.
+  void end_recovery_effect_locked(ActiveOperation& operation) noexcept;
+  /// Publishes the next marked operation after `last`; false: none is marked.
+  [[nodiscard]] bool publish_next_recovery_assessment(std::optional<OperationNumber>& last);
   [[nodiscard]] MotionRetryEligibilityDTO operation_retry_eligibility_locked(
       const ActiveOperation& operation, const std::vector<KernelRecoveryAssessmentDTO>& assessments,
       bool recovery_owner = false) const;
   [[nodiscard]] bool operation_close_eligible_locked(
       const ActiveOperation& operation, const std::vector<KernelRecoveryAssessmentDTO>& assessments,
       bool closure_owner = false) const;
-  [[nodiscard]] Result<KernelRecoveryActionResultDTO> close_operation(
+  class OperationRecoveryClaim;
+  /// What the ledger answers to this recovery action or close: its recorded
+  /// result, busy while it runs, or the conflict of another request with its
+  /// key. nullopt: the request is new.
+  template <typename ResultDTO, typename RequestDTO>
+  [[nodiscard]] std::optional<Result<ResultDTO>> recorded_recovery_locked(
       const OperationNumber& operation_id, OperationRevision expected_operation_revision,
-      const KernelRecoveryActionRequestDTO& request);
+      const RequestDTO& request) const;
+  /// A recovery action or close of the operation has no known outcome.
+  [[nodiscard]] bool recovery_unresolved_locked(const OperationNumber& operation_id) const;
+  /// Closes the operation on the caller's reading; takes no second one.
+  [[nodiscard]] Result<KernelCloseResultDTO> close_operation_as_read(
+      const OperationNumber& operation_id, OperationRevision expected_operation_revision,
+      const KernelCloseRequestDTO& request, Result<CurrentOperationRecovery> read);
+  /// The Kernel's own close of an operation, on its reading. `exact`: the
+  /// request names the reading's revision.
+  [[nodiscard]] Result<KernelCloseResultDTO> close_for_cleanup(
+      const OperationNumber& operation_id, CurrentOperationRecovery reading,
+      std::string principal_id, std::string reason, bool exact);
   [[nodiscard]] Result<void> retire_preempted_motion_operations();
   [[nodiscard]] Result<void> retire_rebuilt_motion_operations_for_program_reset(
       const ProgramRunNumber& run_id);
@@ -1229,6 +1265,7 @@ class ResourceAddressedExecutionKernel final : public IAddressedOperationOwner,
   struct ProgramCycleClaimRun;
   struct EngineEventIngress;
   class JournalWriter;
+  class RecoveryAssessmentPublisher;
   struct EngineSubscription;
   struct PreviewSession;
 
@@ -1492,6 +1529,9 @@ class ResourceAddressedExecutionKernel final : public IAddressedOperationOwner,
       const IoActivationRulePolicyBindingDTO& rule, const RuntimeParticipantBindingDTO& binding) const;
   [[nodiscard]] std::optional<ErrorDTO> global_io_rule_command_refusal_locked(
       const RuntimeParticipantBindingDTO& binding, const ActiveOperation* operation = nullptr) const;
+  /// The first rule holding now whose scope meets the current Program:
+  /// `everything` always, a motion scope through the robots it targets.
+  [[nodiscard]] std::optional<ErrorDTO> global_io_rule_program_refusal_locked() const;
   [[nodiscard]] bool program_blackboard_source_matches_operation_locked(
       const ActiveOperation& operation) const;
   [[nodiscard]] Result<void> arm_pending_global_io_rules_locked();
@@ -1947,7 +1987,6 @@ class ResourceAddressedExecutionKernel final : public IAddressedOperationOwner,
   /// OD-499 (57) F11: its release owes the reconcile lane a pass when the
   /// lane's manual settlement found it held.
   mutable KernelOwingMutex submission_mutex_;
-  mutable KernelMutex<std::mutex> operation_recovery_mutex_;
   mutable KernelStateMutex state_mutex_;
   /// Raised (state_mutex_) at every change of an operation's state, residence
   /// or pending control; the stream's `operations.change`.
@@ -2143,6 +2182,9 @@ class ResourceAddressedExecutionKernel final : public IAddressedOperationOwner,
   /// row holds. Set in the constructor, read by the writer thread only.
   std::uint64_t journal_writer_epoch_{};
   std::unique_ptr<JournalWriter> journal_writer_;
+  /// Raised when an operation's recovery assessment is marked changed.
+  GenerationWake recovery_assessment_wake_;
+  std::unique_ptr<RecoveryAssessmentPublisher> recovery_assessment_publisher_;
   /// Close ran (teardown thread only).
   bool closed_{false};
   std::unique_ptr<BoundedStopControlExecutor> stop_control_executor_;
@@ -2167,6 +2209,8 @@ class ResourceAddressedExecutionKernel final : public IAddressedOperationOwner,
   /// component in the cell, and whether a latch condition is armed.
   std::vector<ComponentState> component_states_;
   bool cell_latch_armed_{};
+  /// The latch as the operations' recovery assessments last read it.
+  bool cell_latch_assessed_{};
   /// Causes kept of one latch episode, one per component and kind. That more
   /// were present is kept as an approximate count.
   static constexpr std::size_t kMaximumCellLatchCauses = 16U;

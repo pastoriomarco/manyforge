@@ -1,6 +1,6 @@
 api_version: manyforge.closed_schema.v1
 schema_id: manyforge.value_schema.runtime.ros2_control_execution.v1
-schema_revision: sha256:119cae49ada8656bed681abfa60846b43a72237461b22b9165473cee767e39b3
+schema_revision: sha256:f99b8af30888406de8af78568bde19a64a2979e5955fab053660322bb1e2e93e
 schema_purpose: value
 root_definition_id: ros2_control_execution_runtime_configuration
 definitions:
@@ -1717,92 +1717,6 @@ definitions:
                                 value: 1
                               - kind: "max_length"
                                 value: 256
-                        - field_id: "relative_references"
-                          presence: "optional"
-                          default:
-                            kind: "absent"
-                          value_schema:
-                            kind: "array"
-                            min_items: 1
-                            max_items: 128
-                            collection:
-                              kind: "keyed_record_set"
-                              key_paths:
-                                - - "controllable_component_id"
-                                - - "command_target_id"
-                            item_schema:
-                              kind: "object"
-                              fields:
-                                - field_id: "command_target_id"
-                                  presence: "required"
-                                  default:
-                                    kind: "absent"
-                                  value_schema:
-                                    kind: "scalar"
-                                    scalar_type: "string"
-                                    constraints:
-                                      - kind: "min_length"
-                                        value: 1
-                                      - kind: "max_length"
-                                        value: 256
-                                - field_id: "controllable_component_id"
-                                  presence: "required"
-                                  default:
-                                    kind: "absent"
-                                  value_schema:
-                                    kind: "scalar"
-                                    scalar_type: "string"
-                                    constraints:
-                                      - kind: "string_format"
-                                        value: "portable_id"
-                                - field_id: "entity"
-                                  presence: "required"
-                                  default:
-                                    kind: "absent"
-                                  value_schema:
-                                    kind: "scalar"
-                                    scalar_type: "string"
-                                    constraints:
-                                      - kind: "min_length"
-                                        value: 1
-                                      - kind: "max_length"
-                                        value: 1024
-                                - field_id: "gripper_link"
-                                  presence: "required"
-                                  default:
-                                    kind: "absent"
-                                  value_schema:
-                                    kind: "scalar"
-                                    scalar_type: "string"
-                                    constraints:
-                                      - kind: "min_length"
-                                        value: 1
-                                      - kind: "max_length"
-                                        value: 256
-                                - field_id: "link"
-                                  presence: "required"
-                                  default:
-                                    kind: "absent"
-                                  value_schema:
-                                    kind: "scalar"
-                                    scalar_type: "string"
-                                    constraints:
-                                      - kind: "min_length"
-                                        value: 1
-                                      - kind: "max_length"
-                                        value: 256
-                                - field_id: "source_header_frame_id"
-                                  presence: "required"
-                                  default:
-                                    kind: "absent"
-                                  value_schema:
-                                    kind: "scalar"
-                                    scalar_type: "string"
-                                    constraints:
-                                      - kind: "min_length"
-                                        value: 1
-                                      - kind: "max_length"
-                                        value: 1024
                         - field_id: "source_coordinate_frame_id"
                           presence: "required"
                           default:

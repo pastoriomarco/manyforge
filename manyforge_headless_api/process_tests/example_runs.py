@@ -281,9 +281,9 @@ def wait_held_or_ended(client: HeadlessHttpClient, program_run_id: int) -> str:
     return _until(read, lambda state: state != "settling", STEP_BOUND_S, "the Stop settled")
 
 
-def resume_all(client: HeadlessHttpClient, program_run_id: int) -> None:
+def submit_resume_all(client: HeadlessHttpClient, program_run_id: int) -> dict[str, Any]:
     selections = controls(client, program_run_id)["execution_selections"]
-    reply = client.program_run_motion_resume(program_run_id, {
+    return client.program_run_motion_resume(program_run_id, {
         "request_key": _request_key(),
         "application_start_id": _application_start_id(client),
         "source_label": SOURCE_LABEL,
@@ -292,7 +292,10 @@ def resume_all(client: HeadlessHttpClient, program_run_id: int) -> None:
         "expected_hold_revision": selections["hold_revision"],
         "reason": "end-to-end Resume",
     })
-    _runner_command_succeeded(client, reply)
+
+
+def resume_all(client: HeadlessHttpClient, program_run_id: int) -> None:
+    _runner_command_succeeded(client, submit_resume_all(client, program_run_id))
 
 
 def drive_to_end(client: HeadlessHttpClient, scenario_id: str, program_run_id: int) -> dict[str, Any]:
@@ -442,8 +445,10 @@ def observe_run(stack: ProcessStack, program_run_id: int) -> dict[str, Any]:
         # `program_run_text_sizes` is an optional measurement written for runs
         # in which a Program key held text, in a separate record queue from the
         # finished event: it is not part of the run's outcome kinds, and no
-        # test waits for it.
-        "history_record_kinds": sorted({row["event_type"] for row in events} - {"program_run_text_sizes"}),
+        # test waits for it. A blend is best effort: whether the next move was
+        # ready in time is timing, not outcome.
+        "history_record_kinds": sorted({row["event_type"] for row in events}
+                                       - {"program_run_text_sizes", "blend_not_possible"}),
     }
 
 

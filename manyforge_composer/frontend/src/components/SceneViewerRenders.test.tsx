@@ -115,7 +115,7 @@ const programController = {
 const deploymentController = {} as DeploymentWorkspaceController;
 const programRuntime = {
   cycleState: 'idle_after_reset',
-  state: { applied: null },
+  state: { applied: null, run: null },
 } as unknown as ProgramRuntimeController;
 const robotControl = {
   state: initialRobotControlState,

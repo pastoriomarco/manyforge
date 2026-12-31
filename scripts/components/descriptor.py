@@ -458,10 +458,25 @@ def _validate_gripper(f: _Fields, value: Any, bodies: set[str]) -> None:
         value,
         "gripper",
         ("actuation", "states", "attach_frame", "grip_body"),
-        ("command_duration_s",),
+        ("command_duration_s", "jaw_slots"),
     )
     if gripper is None:
         return
+    if "jaw_slots" in gripper:
+        slots = f.mapping(gripper["jaw_slots"], "gripper.jaw_slots", open_keys=True)
+        if slots == {}:
+            f.fail("gripper.jaw_slots", "declare at least one jaw")
+        seen: set[str] = set()
+        for name, row in (slots or {}).items():
+            path = f"gripper.jaw_slots.{name}"
+            if not f.portable(name, path):
+                continue
+            links = f.mapping(row, path, ("finger", "pad"))
+            for key in ("finger", "pad"):
+                if links and key in links and f.portable(links[key], f"{path}.{key}"):
+                    if links[key] in seen:
+                        f.fail(f"{path}.{key}", "each jaw link must be unique")
+                    seen.add(links[key])
     if "command_duration_s" in gripper:
         f.number(gripper["command_duration_s"], "gripper.command_duration_s")
     elif gripper.get("actuation") == "pneumatic":
@@ -1139,8 +1154,25 @@ def check_model(root: Path, descriptor: Descriptor, report: Report) -> Model | N
         link(roles["root_frame"], "roles.root_frame")
     for role, name in frames.items():
         link(name, f"roles.frames.{role}")
-    for role, names in roles.get("collision_bodies", {}).items():
+    slots = data.get("gripper", {}).get("jaw_slots", {})
+    pads = {slot["pad"] for slot in slots.values()}
+    bodies = roles.get("collision_bodies", {})
+    if slots:
+        if ("gripper_pads" not in roles.get("optional_collision_bodies", [])
+                or set(bodies.get("gripper_pads", [])) != pads):
+            fail("component_role_unknown_link", "roles.collision_bodies.gripper_pads",
+                 "declare exactly the jaw pad links in the optional gripper_pads body")
+        for key, slot in slots.items():
+            if slot["finger"] not in bodies.get("gripper_fingers", []):
+                fail("component_role_unknown_link", f"gripper.jaw_slots.{key}.finger",
+                     "the finger must belong to gripper_fingers")
+            if slot["pad"] in model.links and model.joints.get(slot["pad"] + "_joint") != "fixed":
+                fail("component_role_unknown_link", f"gripper.jaw_slots.{key}.pad",
+                     "a stock pad requires a fixed pad joint")
+    for role, names in bodies.items():
         for name in names:
+            if role == "gripper_pads" and name in pads:
+                continue
             link(name, f"roles.collision_bodies.{role}")
     for role, group in groups.items():
         if srdf is None:
@@ -1784,10 +1816,22 @@ def check_tool_scenario(
                 fail("model_source.parameters is neither inline parameters nor a Deployment "
                      "source reference")
         else:
-            if not {"urdf", "package_roots"} <= set(model_source) or set(model_source) - {
-                "urdf", "srdf", "package_roots"
-            }:
-                fail("model_source must contain urdf and package_roots, with only optional srdf")
+            allowed = {"urdf", "srdf", "package_roots"}
+            if "jaw_geometry" in model_source:
+                from manyforge_behavior import jaw_geometry, parametric_tool
+
+                allowed.add("jaw_geometry")
+                slots = gripper.get("jaw_slots") if gripper else None
+                if not slots or not model_source.get("srdf"):
+                    fail("model_source.jaw_geometry requires a gripper with jaw slots and SRDF")
+                else:
+                    try:
+                        jaw_geometry.validate_jaw_geometry(model_source["jaw_geometry"], slots)
+                    except parametric_tool.ParametricToolError as error:
+                        fail(str(error))
+            if not {"urdf", "package_roots"} <= set(model_source) or set(model_source) - allowed:
+                fail("model_source must contain urdf and package_roots, with only optional srdf"
+                     + (" and jaw_geometry" if "jaw_geometry" in model_source else ""))
             roots = model_source.get("package_roots")
             if type(roots) is not dict:
                 fail("model_source.package_roots must be a mapping")

@@ -23,7 +23,7 @@ namespace manyforge::roboplan_backend {
 
 struct MockBooleanInput final {
   core::IoSignalDescriptorDTO descriptor;
-  bool initial_value = false;
+  std::optional<bool> initial_value = false;
 };
 
 /// Resolved sealed mock input configuration. The existing host installs and
@@ -75,7 +75,7 @@ public:
   /// later explicit event observes that model again with a new receiver
   /// timestamp and sequence.
   core::Result<MockBooleanInputSetReceipt>
-  SetValue(const core::IoSignalId &signal, bool value);
+  SetValue(const core::IoSignalId &signal, std::optional<bool> level);
   MockBooleanInputStatus status() const;
   bool Pause(std::uint64_t driver_observation_generation);
   /// One preserved full-source acquisition per actual owner-issued Enable;

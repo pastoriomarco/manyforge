@@ -302,9 +302,10 @@ describe('Deployment interrupt rules and output service lost-after time', () => 
     } finally { await mounted.unmount(); }
   });
 
-  it('uses the exact qualified candidate system signal', async () => {
+  it.each(['carried_object_lost.gripper', 'workpiece_grasped.gripper'])(
+    'uses the exact qualified candidate system signal %s', async (signalName) => {
     const signal = { controllableComponentId: 'robot', commandTargetId: 'gripper',
-      signalName: 'carried_object_lost.gripper', direction: 'input', valueType: 'bool' } as const;
+      signalName, direction: 'input', valueType: 'bool' } as const;
     const mounted = await mountDeployment({}, null, [], [signal], false);
     try {
       await mounted.click('Add global rule');
@@ -317,7 +318,7 @@ describe('Deployment interrupt rules and output service lost-after time', () => 
       const id = JSON.stringify({ signal: { controllable_component_id: 'robot', signal_name: signal.signalName } });
       // The option renders its label plus an (empty) reason suffix.
       expect(mounted.all((props) => props.value === id && Array.isArray(props.children)
-        && props.children.join('') === 'robot · carried_object_lost.gripper (input)')).toHaveLength(1);
+        && props.children.join('') === `robot · ${signalName} (input)`)).toHaveLength(1);
       await mounted.type('condition operand', id);
       const rules = (mounted.controller.mutate as ReturnType<typeof vi.fn>).mock.lastCall?.[2] as JsonValue[];
       expect((rules[0] as { condition: { compare: { operand: JsonValue } } }).condition.compare.operand)

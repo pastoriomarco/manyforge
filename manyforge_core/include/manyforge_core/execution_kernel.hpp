@@ -402,6 +402,9 @@ class ExecutionKernel : public IResolvedParticipantExecutionEngine,
   /// assessment. `reset_cycle` is deliberately not an action here.
   KernelRecoveryActionResultDTO apply_recovery_action(
       const KernelRecoveryActionRequestDTO& request);
+  /// Joins the ended execution's worker and returns to Idle: no motion, no
+  /// backend Reset. Decided again on the facts after the join.
+  KernelCloseResultDTO close_execution(const KernelCloseRequestDTO& request) override;
 
   Result<ResolvedRuntimeScaleAcceptedDTO> set_runtime_scale(
       const ResolvedRuntimeScaleCommandDTO& command) override;
@@ -643,8 +646,10 @@ class ExecutionKernel : public IResolvedParticipantExecutionEngine,
   /// The trajectory on the collision model's coordinates, with every other
   /// component of the cell at its observed position at this moment. Refused
   /// with that component's stream condition when its state is stale or absent.
-  Result<TrajectoryDTO> expand_for_collision_in_cell(const TrajectoryDTO& trajectory,
-                                                     const RobotStateDTO& start_state);
+  Result<TrajectoryDTO> expand_for_collision_in_cell(
+      const TrajectoryDTO& trajectory, const RobotStateDTO& start_state,
+      const std::optional<PreviewToolPosition>& tool,
+      std::shared_ptr<const CellModelStateSources>* checked_sources = nullptr);
   [[nodiscard]] std::shared_ptr<const CellModelStateSources> cell_model_state_sources() const;
 
   /// Shared computation only. The caller owns planner serialization, the
@@ -835,6 +840,16 @@ class ExecutionKernel : public IResolvedParticipantExecutionEngine,
   void schedule_recovery_freshness_deadline_locked(const KernelRecoveryAssessmentDTO& assessment);
   void schedule_recovery_observation_poll_locked(const KernelRecoveryAssessmentDTO& assessment);
   KernelRecoveryActionResultDTO apply_recovery_action_impl(KernelRecoveryActionRequestDTO request);
+  /// The participant returns to Idle; `reason` names the transition.
+  void retire_execution_locked(const RecoveryAuthorityCapture& capture, const char* reason);
+  /// The event of a refused or accepted recovery action or close. Call after
+  /// the lifecycle lock is released.
+  void emit_recovery_rejected(const RequestKey& request_key, const std::string& principal_id,
+                              const KernelRecoveryAssessmentDTO& assessment, const ErrorDTO& error);
+  void emit_recovery_accepted(const RequestKey& request_key, const char* action,
+                              const std::string& principal_id,
+                              const KernelRecoveryAssessmentDTO& assessment,
+                              ExecutionState from_state);
   bool control_command_epoch_matches(std::optional<std::uint64_t> expected_epoch) const;
 
   // Worker-local terminal record. Every worker terminal exit records exactly

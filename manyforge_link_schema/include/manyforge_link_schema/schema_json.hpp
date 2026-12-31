@@ -225,6 +225,12 @@ void CheckValues(const flatbuffers::Table *table, int table_index);
 /// Union name -> the value name to use where JSON carries no discriminator.
 using Hints = std::map<std::string, std::string, std::less<>>;
 
+/// How the reader writes the lists of an error's details marked `lean_cut`.
+enum class ErrorLists : std::uint8_t {
+  kLean,   ///< a message that carries the error: the first item and `<list>_total`
+  kWhole,  ///< a stored record on its way to History: as given, so its digest holds
+};
+
 /// The reader (L2 D6): one JSON value (an object, a json_tuple array or any
 /// JSON for `Value`) as table `table_index`, written into `builder`; the
 /// inverse of ToCanonicalValue. Strict: an unknown or missing member, a wrong
@@ -235,7 +241,8 @@ using Hints = std::map<std::string, std::string, std::less<>>;
 /// accepts it (tried in a scratch builder).
 [[nodiscard]] flatbuffers::Offset<void> FromCanonicalValue(flatbuffers::FlatBufferBuilder &builder,
                                                            int table_index, const CanonicalValue &json,
-                                                           const Hints &hints = {});
+                                                           const Hints &hints = {},
+                                                           ErrorLists error_lists = ErrorLists::kLean);
 
 /// The same for a typed table of the schema, by its table name (e.g.
 /// CanonicalJsonOf(operation, "OperationIntent")); a caller on a repeated path

@@ -376,7 +376,7 @@ ensure_handeye_image() {
 start_container_starter() {
   local docker_socket=${MANYFORGE_DEV_DOCKER_SOCKET:-/var/run/docker.sock}
   local docker_group starter_root engine_root workbench_root mesh_store root
-  local -a mounts=() arguments=() model_roots=()
+  local -a mounts=() arguments=()
   docker_group=$(stat -Lc %g "$docker_socket") || {
     echo "Docker socket unavailable: $docker_socket" >&2
     return 69
@@ -396,16 +396,9 @@ start_container_starter() {
   arguments=(--socket /run/manyforge-container-starter/starter.sock --engine-root "$engine_root"
     --configuration-root "$starter_root/configuration" --container-user "$(id -u):$(id -g)"
     --mesh-store "$mesh_store")
-  if [[ -n ${MANYFORGE_DEV_MODEL_ROOTS:-} ]]; then
-    IFS=: read -r -a model_roots <<<"$MANYFORGE_DEV_MODEL_ROOTS"
-    for root in "${model_roots[@]}"; do
-      [[ "$root" == /* && -d "$root" ]] || {
-        echo "A model root must be an absolute folder: $root" >&2
-        return 64
-      }
-      arguments+=(--model-root "$root")
-    done
-  fi
+  for root in "${model_roots[@]}"; do
+    arguments+=(--model-root "$root")
+  done
   # The session's ROS folder (start preparation created it; the workbench
   # writes it after this start), read at each container creation.
   mounts+=(-v "$workbench_root/current/ros-discovery:$workbench_root/current/ros-discovery:ro")
@@ -763,8 +756,8 @@ case "$command" in
       echo "--bootstrap-project requires ROS control and excludes --project." >&2
       exit 64
     fi
-    # Removed variables: the disk limits are site settings members now.
-    for removed in MANYFORGE_LOG_EVIDENCE_MIN_FREE_BYTES:disk_always_free_bytes; do
+    # Removed variables now belong in site settings.
+    for removed in MANYFORGE_LOG_EVIDENCE_MIN_FREE_BYTES:disk_always_free_bytes MANYFORGE_DEV_MODEL_ROOTS:model_folders; do
       if [[ -v ${removed%%:*} ]]; then
         echo "${removed%%:*} is no longer read: set ${removed#*:} in the site settings file (MANYFORGE_DEV_SITE_SETTINGS) and unset the variable" >&2
         exit 64
@@ -959,9 +952,18 @@ case "$command" in
 
     project_mappings=${prep_records[0]:-}
     project_roots=()
+    model_roots=()
     for ((i = 1; i + 1 < ${#prep_records[@]}; i += 2)); do
       folder=${prep_records[i]}
       project_root=${prep_records[i + 1]}
+      if [[ -z "$project_root" ]]; then
+        if [[ ! -d "$folder" ]]; then
+          echo "model_folder_invalid: model folder must be an existing absolute directory: '$folder'" >&2
+          exit 64
+        fi
+        model_roots+=("$folder")
+        continue
+      fi
       if [[ ! -d "$folder" ]]; then
         echo "project_folder_invalid: project folder must be an existing absolute directory: '$folder'" >&2
         exit 64

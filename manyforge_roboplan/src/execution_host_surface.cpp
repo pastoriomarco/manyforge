@@ -476,7 +476,7 @@ ExecutionCommandSurface::ExecutionCommandSurface(
                 [this](const std::uint64_t id, const link::PreparationDiscardReason reason) {
                   engine_facts_.PreparationDiscarded(id, reason);
                 },
-                [this](std::uint64_t id, link::P2BlendStatus status, std::optional<link::P2BlendReasonT> reason) {
+                [this](std::uint64_t id, link::P2BlendStatus status, std::optional<engine_facts::BlendReason> reason) {
                   engine_facts_.BlendStatus(id, status, std::move(reason));
                 },
                 [this](std::uint64_t id, link::P2BlendReasonCode reason, std::string node,
@@ -514,7 +514,7 @@ ExecutionCommandSurface::ExecutionCommandSurface(
     if (!held_stop_reads_.wake) {
       FailErrno("create held Stop read wake");
     }
-    held_stop_reads_.handed.reserve(kObservationLaneClientCapacity);
+    held_stop_reads_.handed.reserve(kComponentLaneClientCapacity);
     // OD-541 (1): the surface owns the urgent links' host ends from here.
     // C16, C17: each link's socket buffers hold its structural frames known
     // at startup (the Manager's planned Halt; Headless's disk Halt and speed
@@ -546,7 +546,7 @@ int ExecutionCommandSurface::Run(const std::stop_token stop_token) {
       RunDeferredLane(runtime_scale_lane_, stop_token);
     });
     // Held Stop reads (OD-499 (48)): answered on the Kernel's change, off
-    // the observation lane (W2-STOP-1).
+    // the component lane.
     std::jthread held_stop_read_thread([this](std::stop_token stop_token) {
       ::pthread_setname_np(::pthread_self(), "mf_stop_reads");
       RunHeldStopReads(stop_token);
@@ -1520,12 +1520,13 @@ ReplyOutcome ExecutionCommandSurface::IoWatchResponse(
     const auto report_epoch = fbb.CreateString(source.provider_runtime_epoch.value());
     const auto report_source = fbb.CreateString(source.control_binding_id.value());
     const auto report_revision = fbb.CreateString(source.control_binding_revision.value());
-    // No command echo or unqualified evidence label proves a grasp; only the
-    // opt-in stall-window evidence of this command does.
+    // Confirmation belongs to the completed command. Live retention
+    // is a separate measured input, workpiece_grasped.<target>.
     const auto report = link::CreateGripperStatusReport(
         fbb, source.active_control_configuration_generation.value(), configuration_id, status.command_id,
         status.generation,
-        status.grasp_evidence ? flatbuffers::Optional<bool>(status.grasp_evidence->observation.confirmed)
+        status.accepted_grip ? flatbuffers::Optional<bool>(true)
+        : status.grasp_evidence ? flatbuffers::Optional<bool>(status.grasp_evidence->observation.confirmed)
                               : flatbuffers::nullopt,
         position_type, position, status.revision, report_epoch, report_source, report_revision,
         typed_values::EnumOf<link::GripperCommandState>("GripperCommandState",
@@ -2413,7 +2414,10 @@ flatbuffers::Offset<link::GripperTargetCommand> ExecutionCommandSurface::WriteGr
         composition.bundle->value().cell_graph);
     Require(compiled.ok(), "applied I/O signal catalog is invalid");
     for (const auto &row : compiled.value()) {
-      if (row.provider.profile != deployment::kSystemCarriedObjectProfile)
+      // This journal projection has no unavailable state. Live grip
+      // levels travel through the ordinary I/O service with validity.
+      if (row.provider.profile != deployment::kSystemCarriedObjectProfile ||
+          row.resource_role_id.value() != deployment::kCarriedObjectLostResourceRole)
         continue;
       system_signals.push_back(link::CreateSystemSignalRowDirect(
           fbb, row.command_target_id.value().c_str(),
@@ -2444,8 +2448,11 @@ HostCapacities ExecutionCommandSurface::CountHostCapacities(Composition &composi
           std::max(counts.planning_capabilities, motion.supporting_capability_provider_paths.size());
       CountDescriptor(owner.direct_control_motion_descriptor, link::TargetPresentation::motion, counts);
     }
-    if (owner.direct_control_gripper_binding.has_value())
+    if (owner.direct_control_gripper_binding.has_value()) {
+      const auto &gripper = owner.direct_control_gripper_binding->value();
+      counts.target_joints = std::max(counts.target_joints, gripper.resources.size());
       CountDescriptor(owner.direct_control_gripper_descriptor, link::TargetPresentation::gripper, counts);
+    }
   };
   count_owner(composition);
   for (const auto &participant : composition.participant_compositions)
@@ -2461,7 +2468,8 @@ HostCapacities ExecutionCommandSurface::CountHostCapacities(Composition &composi
   counts.io_signals = compiled.value().size();
   counts.system_signals = static_cast<std::size_t>(
       std::count_if(compiled.value().begin(), compiled.value().end(), [](const auto &row) {
-        return row.provider.profile == deployment::kSystemCarriedObjectProfile;
+        return row.provider.profile == deployment::kSystemCarriedObjectProfile &&
+               row.resource_role_id.value() == deployment::kCarriedObjectLostResourceRole;
       }));
   if (composition.compiled_global_io_rules != nullptr) {
     counts.rules = composition.compiled_global_io_rules->rules.size();
@@ -3274,7 +3282,7 @@ bool ExecutionCommandSurface::HoldStopRead(FileDescriptor &client, const core::S
                                            const bool known_complete) {
     {
       std::lock_guard lock(held_stop_reads_.mutex);
-      if (held_stop_reads_.count.load(std::memory_order_relaxed) >= kObservationLaneClientCapacity) return false;
+      if (held_stop_reads_.count.load(std::memory_order_relaxed) >= kComponentLaneClientCapacity) return false;
       // Reserved to the capacity at construction: no growth (C3).
       held_stop_reads_.handed.push_back(HeldStopRead{std::move(client), event_id, known_complete});
       held_stop_reads_.count.fetch_add(1U, std::memory_order_relaxed);
@@ -3307,9 +3315,9 @@ void ExecutionCommandSurface::RunHeldStopReads(const std::stop_token stop_token)
     const std::stop_callback wake_on_stop(stop_token, [this] { WakeHeldStopReads(); });
     // Owned by this thread only; sized once (C3).
     std::vector<HeldStopRead> held;
-    held.reserve(kObservationLaneClientCapacity);
+    held.reserve(kComponentLaneClientCapacity);
     std::vector<pollfd> descriptors;
-    descriptors.reserve(kObservationLaneClientCapacity + 1U);
+    descriptors.reserve(kComponentLaneClientCapacity + 1U);
     const auto drop = [&](const std::size_t index) {
       held[index] = std::move(held.back());
       held.pop_back();
@@ -4052,17 +4060,7 @@ ExecutionCommandSurface::WriteEventStreamState(flatbuffers::FlatBufferBuilder &f
   // reply reads its operation before its `active_tcp`: a TCP a move commits
   // before its goal is sent is in the baseline once the table shows the move
   // running or ended.
-  auto table = owner.get_operation_table();
-  if (!table.recovery_assessment_refresh_owed.empty()) {
-    // OD-396: a participant published a changed recovery assessment; the
-    // operation's own is published here (memory only, no lock held across
-    // the reads) and the table read again, so the pushed row carries it. A
-    // read refused now (a Stop effect in flight) is made at a later round.
-    for (const auto &operation_id : table.recovery_assessment_refresh_owed)
-      static_cast<void>(owner.get_operation_recovery_assessment(operation_id));
-    table = owner.get_operation_table();
-  }
-  const auto operations = typed_values::WriteOperationTable(fbb, table);
+  const auto operations = typed_values::WriteOperationTable(fbb, owner.get_operation_table());
   // The same owner facts as the `events` reply, read the same way.
   const auto rules = typed_values::WriteInterruptRuleFields(fbb, owner.ReadInterruptRuleStateBaseline());
   flatbuffers::Offset<flatbuffers::Vector<flatbuffers::Offset<link::ActiveTcpRobot>>> active_tcp;
@@ -4089,7 +4087,16 @@ ExecutionCommandSurface::WriteEventStreamState(flatbuffers::FlatBufferBuilder &f
   // staging readiness on this change instead of asking `status`.
   const auto staging_projection = link::CreateStagingProjection(fbb, HostProjectionHealthRevision());
   const auto model = typed_values::WriteComponentModel(fbb, ReadComponentModel(owner, ComponentModelRead::kState));
+  std::vector<flatbuffers::Offset<link::LostGrip>> lost;
+  if (auto io = composition_access_.applied_grip_signals.load().lock())
+    for (const auto &row : io->LostGrips())
+      lost.push_back(link::CreateLostGripDirect(
+          fbb, row.bundle.c_str(), row.component.c_str(), row.target.c_str(),
+          row.command, row.opening, row.minimum, row.maximum, row.overclosed));
+  const auto departures = lost.empty() ? flatbuffers::Offset<
+      flatbuffers::Vector<flatbuffers::Offset<link::LostGrip>>>{} : fbb.CreateVector(lost);
   link::ExecutionEventStateBuilder state(fbb);
+  if (!lost.empty()) state.add_lost_grips(departures);
   state.add_active_tcp_baseline(active_tcp);
   state.add_admission_generation(admission_generation);
   state.add_carried_object_last_losses(last_losses);
@@ -4254,66 +4261,19 @@ ExecutionCommandSurface::EngineFactStop(const std::uint64_t event_id) const {
 }
 
 std::vector<engine_facts::OperationRead>
-ExecutionCommandSurface::EngineFactOperations(const std::vector<std::uint64_t> &operation_ids) {
+ExecutionCommandSurface::EngineFactOperations(const std::vector<std::uint64_t> &operation_ids) const {
   std::vector<engine_facts::OperationRead> rows;
   auto *const owner = composition_access_.addressed_kernel.load();
   if (owner == nullptr) return rows;
-  const auto table = owner->get_operation_table();
-  const auto &owed = table.recovery_assessment_refresh_owed;
   for (const auto id : operation_ids) {
     const core::OperationNumber operation_id(id);
     const auto projection = owner->get_operation_projection(operation_id);
-    if (!projection.ok()) {
-      engine_fact_recovery_.erase(id);
-      continue;  // Gone: no longer pushed.
-    }
-    const auto &state = projection.value().operation;
-    if (!projection.value().resident) {
-      // The last F4 is the Kernel's retirement record. The host may have
-      // missed every publication between a waiting assessment and Reset.
-      engine_fact_recovery_.erase(id);
-      engine_facts::OperationRead row{id, state, false, std::nullopt};
-      if (const auto &recovery = projection.value().retirement_recovery)
-        row.recovery = *recovery;
-      rows.push_back(std::move(row));
-      continue;
-    }
-    const std::optional<std::uint64_t> stop =
-        state.stop_event_id ? std::optional<std::uint64_t>(state.stop_event_id->value())
-                            : std::nullopt;
-    auto cached = engine_fact_recovery_.find(id);
-    const auto published = std::lower_bound(
-        table.resident.begin(), table.resident.end(), operation_id,
-        [](const auto &row, const auto &number) { return row.projection.operation.operation_id < number; });
-    // The ordinary event stream can publish an assessment and consume OD-396's
-    // refresh before this cut. F4 must also follow the already published revision.
-    const bool newer_assessment =
-        cached != engine_fact_recovery_.end() && published != table.resident.end() &&
-        published->projection.operation.operation_id == operation_id &&
-        published->recovery_assessment &&
-        cached->second.recovery.assessment.assessment_revision <
-            published->recovery_assessment->assessment_revision;
-    const bool stale = cached == engine_fact_recovery_.end() ||
-                       cached->second.operation_revision != state.operation_revision.value() ||
-                       cached->second.stop_event_id != stop || newer_assessment ||
-                       std::find(owed.begin(), owed.end(), operation_id) != owed.end();
-    if (stale) {
-      // The full assessment (D17), published by this read when it changed.
-      // Refused while a Stop's effect is in flight: read again at a later
-      // cut (the Stop's end raises the change signal).
-      auto recovery = owner->get_operation_recovery_assessment(operation_id);
-      if (recovery.ok()) {
-        cached = engine_fact_recovery_
-                     .insert_or_assign(id, EngineFactRecovery{state.operation_revision.value(), stop,
-                                                              std::move(recovery.value())})
-                     .first;
-      } else if (cached != engine_fact_recovery_.end()) {
-        engine_fact_recovery_.erase(cached);
-        cached = engine_fact_recovery_.end();
-      }
-    }
-    engine_facts::OperationRead row{id, state, true, std::nullopt};
-    if (cached != engine_fact_recovery_.end()) row.recovery = cached->second.recovery;
+    if (!projection.ok()) continue;  // Gone: no longer pushed.
+    // The assessment is of the same instant; its publication marks this fact
+    // again. The last fact carries the Kernel's retirement record.
+    const auto &read = projection.value();
+    engine_facts::OperationRead row{id, read.operation, read.resident, std::nullopt};
+    if (read.recovery) row.recovery = *read.recovery;
     rows.push_back(std::move(row));
   }
   return rows;
@@ -4436,7 +4396,7 @@ void HostEventSessions::Start(const std::filesystem::path &run_root,
 void HostEventSessions::Attach(ExecutionCommandSurface &surface) {
   std::lock_guard lock(mutex_);
   surface_ = &surface;
-  frozen_.reset();
+  frozen_ = {};
 }
 
 void HostEventSessions::HandOff() noexcept {
@@ -4447,12 +4407,11 @@ void HostEventSessions::HandOff() noexcept {
   try {
     flatbuffers::FlatBufferBuilder fbb(64U * 1024U);
     fbb.Finish(surface_->WriteEventStreamState(fbb));
-    frozen_.emplace();
-    flatbuffers::GetRoot<link::ExecutionEventState>(fbb.GetBufferPointer())->UnPackTo(&*frozen_);
+    frozen_ = fbb.Release();
   } catch (...) {
     // The state cannot be read any more: a writer's next state read throws,
     // which ends its subscription with its typed error (as any read failure).
-    frozen_.reset();
+    frozen_ = {};
   }
   surface_ = nullptr;
 }
@@ -4463,8 +4422,14 @@ HostEventSessions::WriteState(flatbuffers::FlatBufferBuilder &fbb) {
   {
     std::lock_guard lock(mutex_);
     if (surface_ == nullptr) {
-      Require(frozen_.has_value(), "event sessions have no state after the hand-off");
-      return link::ExecutionEventState::Pack(fbb, &*frozen_);
+      Require(frozen_.size() != 0U, "event sessions have no state after the hand-off");
+      // The finished message as one block: its offsets are relative, and its
+      // alignment holds from an aligned end.
+      fbb.Align(sizeof(std::uint64_t));
+      const auto end = fbb.GetSize();
+      fbb.PushBytes(frozen_.data(), frozen_.size());
+      const auto root = flatbuffers::ReadScalar<flatbuffers::uoffset_t>(frozen_.data());
+      return {static_cast<flatbuffers::uoffset_t>(end + frozen_.size() - root)};
     }
     surface = surface_;
     ++reads_;
@@ -5004,6 +4969,18 @@ ReplyOutcome ExecutionCommandSurface::ExecuteLogicalProduct(
                 link::CreateApplyOperationRecoveryReply(
                     fbb, typed_values::WriteRecoveryActionResult(fbb, result.value())));
     }
+    if (command.kind == CommandKind::kCloseOperation) {
+      const auto result =
+          composition.active_addressed_kernel()
+              ->close_operation(
+                  *command.operation_id, *command.expected_operation_revision,
+                  *command.operation_close);
+      if (!result.ok())
+        return Refuse(result.error());
+      return Ok(link::Reply::close_operation,
+                link::CreateCloseOperationReply(
+                    fbb, typed_values::WriteCloseOperationResult(fbb, result.value())));
+    }
     const auto control_result =
         [&]() -> core::Result<core::OperationControlAcceptedDTO> {
       switch (command.kind) {
@@ -5038,6 +5015,7 @@ ReplyOutcome ExecutionCommandSurface::ExecuteLogicalProduct(
       case CommandKind::kReadStop:
       case CommandKind::kGetOperationRecovery:
       case CommandKind::kApplyOperationRecovery:
+      case CommandKind::kCloseOperation:
       case CommandKind::kStop:
       case CommandKind::kStopProgramRun:
       case CommandKind::kStopProgramSelection:
@@ -5114,6 +5092,7 @@ void ExecutionCommandSurface::RunReconciliationLane(std::stop_token stop_token) 
             composition_access_.physical_cell.load(std::memory_order_acquire)
                 ? composition_access_.addressed_kernel.load(std::memory_order_acquire)
                 : nullptr;
+        std::optional<std::chrono::steady_clock::time_point> next_change;
         if (kernel != nullptr) {
           auto error = [&]() -> std::optional<core::ErrorDTO> {
             const auto reconciled = kernel->reconcile_subordinate_state();
@@ -5124,14 +5103,19 @@ void ExecutionCommandSurface::RunReconciliationLane(std::stop_token stop_token) 
             if (!manual_settlement.ok()) return manual_settlement.error();
             return std::nullopt;
           }();
+          if (auto io = composition_access_.applied_grip_signals.load().lock()) {
+            auto publication = io->RefreshGripSignals(next_change);
+            if (!error) error = std::move(publication);
+          }
           std::lock_guard error_lock(reconcile_error_mutex_);
           last_reconcile_error_ = std::move(error);
         }
         // Every adapter is read and a change goes to the Kernel's cell latch
         // and the publication.
-        std::optional<std::chrono::steady_clock::time_point> next_change;
-        if (composition_access_.component_runtime)
-          next_change = composition_access_.component_runtime->Refresh();
+        if (composition_access_.component_runtime) {
+          const auto component = composition_access_.component_runtime->Refresh();
+          if (component && (!next_change || *component < *next_change)) next_change = component;
+        }
         wake.WaitAfter(seen, next_change, stop_token);
       }
     } catch (...) {
@@ -5447,11 +5431,10 @@ bool ExecutionCommandSurface::ServeRequest(FileDescriptor &client,
                 if (command.kind == CommandKind::kResetRobotPosition)
                   planning_jobs_.Preempt(std::nullopt);
               }
-              if (lane == CommandLane::kObservation &&
+              if (lane == CommandLane::kComponent &&
                   (IsStopStatusRead(command.kind) || IsPlanningJobControl(command.kind))) {
-                // OD-537: the Stop's progression and a planning job's state
-                // are memory-only reads of the stable Kernel and the job
-                // table, never behind the composition lock.
+                // These commands use the stable Kernel or job table directly.
+                // A waiting view or an Apply must leave them available.
                 response = IsStopStatusRead(command.kind)
                                ? ReadStop(command, StableKernel(), fbb, hold_stop_read)
                                : PlanningJobResponse(command, fbb);
@@ -5637,59 +5620,7 @@ bool ExecutionCommandSurface::SendResponse(
     return false;
   }
 
-/// Lane and ordering contract of the execution sockets.
-  ///
-  /// Every ordinary, control and component connection carries one request and
-  /// its response, so a client that needs A before B already waits for A's
-  /// response; requests on different connections or sockets are ordered by
-  /// nothing but the owner fences below, never by arrival. Each socket's
-  /// thread handles one request at a time, from whichever connection has
-  /// sent one (oldest connection first); a connection that has not sent its
-  /// request yet waits without a time limit and holds up no other.
-  ///
-  /// - Control socket: Stop, Program Stop, Program-selection Stop, full and
-  ///   malformed Stop, plus Stop status, the carried-object-lost level, the
-  ///   read, cancel and release of one planning job and the speed hand-off to
-  ///   the runtime-scale lane. It never takes the
-  ///   composition lock, so neither planning, an Apply nor a component
-  ///   request delays it. Each request is a bounded in-memory step.
-  /// - Component socket: component actions (plain and recover-enable), their
-  ///   recovery preflight, the component model and the operator-alarm
-  ///   attention heartbeat. Its own thread, one request at a time; it
-  ///   takes the composition only by try_lock, so an Apply never delays it.
-  /// - Ordinary socket: operation controls (Reset,
-  ///   acknowledgement), events, reads, Program selection and capture, cell
-  ///   admission and recovery. It never waits for planning, submission
-  ///   ordering, a Manager round trip or an output write; those go to
-  ///   deferred lanes.
-  /// - Submission-ordered lane: requests whose Kernel entry takes submission
-  ///   ordering (IsSubmissionOrdered), pick/place planning jobs among them:
-  ///   their client is answered at accept, the outcome is read from the job
-  ///   table (PlanningJobTable) on the observation socket. One worker,
-  ///   FIFO in host enqueue order, one in flight. A completed client send is
-  ///   not an enqueue receipt.
-  /// - Scene-read lane: projections that first read the live Scene revision
-  ///   from Manager (ReadsManagerScene). One worker, FIFO.
-  /// - Output lane: `set_io_output`, manual and Program alike. One worker,
-  ///   FIFO in host enqueue order, one in flight; the Kernel admits each
-  ///   write when it starts, and a started write completes.
-  /// - Motion-trace lane: `read_volatile_motion_trace` from the ordinary
-  ///   socket. One worker, FIFO; it copies the volatile ring under the
-  ///   trace's own lock (memory only), then encodes and writes the snapshot
-  ///   file holding no lock that execution takes.
-  ///
-  /// Cross-lane fences: Reset and recovery name the exact operation
-  /// revision, Stop id and generation they act on, and their
-  /// clients issue them only after reading that state on the control or
-  /// component socket. A stale name is refused (the Program owner also
-  /// refuses a cycle Reset while its Stop is not terminal); a Kernel Reset of
-  /// a participant still stopping hard-stops it first, so no ordering of the
-  /// sockets lets Reset restart motion or release a newer Stop. Alarm
-  /// attention is fenced by host boot and monotonic generation
-  /// and evaluated at admission only by age, so admission on another lane
-  /// observes either the previous or the new publication, both valid. Event
-  /// pages are journal-sequence ordered.
-  [[nodiscard]] core::ResourceAddressedExecutionKernel &ExecutionCommandSurface::StableKernel() const {
+[[nodiscard]] core::ResourceAddressedExecutionKernel &ExecutionCommandSurface::StableKernel() const {
     auto *const owner = composition_access_.addressed_kernel.load();
     Require(owner != nullptr,
             "stable addressed execution Kernel is not installed");

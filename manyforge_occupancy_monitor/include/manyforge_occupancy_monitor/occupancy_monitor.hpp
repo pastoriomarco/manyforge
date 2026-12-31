@@ -483,6 +483,7 @@ class OccupancyMonitor final {
   /// the core refused (a full snapshot pool). Each Clear applies its
   /// world effects only to the incarnation it captured.
   bool ApplyClear();
+  bool ApplySceneMask();
   void Integrate(std::size_t camera, const DepthFrame &frame, const Admission &admission);
   void Published(std::int64_t started_steady, std::int64_t stamp_now);
   void Drop(std::size_t camera, FrameDrop reason, const std::string &detail = {});
@@ -520,6 +521,7 @@ class OccupancyMonitor final {
 
   // Owner thread only (reused buffers: no allocation once grown).
   std::size_t rotation_{};
+  std::uint64_t applied_mask_generation_{};
   std::vector<std::int64_t> next_admission_;
   std::vector<core::Vector3DTO> points_;
   std::vector<occupancy_map::Body> bodies_;

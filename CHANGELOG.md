@@ -7,6 +7,201 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 Before 1.0, a minor release (0.x.0) may change public interfaces and file
 formats; such changes are listed explicitly.
 
+## 0.5.1 – 2026-12-31
+
+### Added
+
+- The PincOpen gripper works in Mock and Isaac. ManyForge has no driver for
+  the real gripper. Choose fingers and pads and set the pad mounting poses in
+  [Jaw geometry](docs/authoring/GRIPPERS.md#change-pincopen-fingers-or-add-pads).
+  By default only the pads may touch the part. PincOpen checks for a stall
+  over 0.5 seconds in Mock and Isaac.
+- Two [Lite 6 bin picking examples](docs/operations/ISAAC_LITE6_PINCOPEN_BIN_PICKING.md)
+  use PincOpen. `mock_lite6_pincopen_bin_picking` picks one marker.
+  `sim_lite6_pincopen_bin_picking` uses long pads and a wrist camera to
+  pick from a pile. If planning fails, it tries another marker from the
+  same observation before starting the approach.
+- A position gripper's Close step can set a [part held range](docs/authoring/GRIPPERS.md#part-held-range).
+  In Isaac and Real the fingers must stall inside the range. Mock moves
+  to the expected opening. Nodes and rules can read
+  `workpiece_grasped.<command_target_id>` to check the grip.
+- In History, use **Show pose** to see a failed move's rejected pose when
+  the pose and model were recorded. **Previous** and **Next** step through
+  the failed moves of the run, including those the Program handled.
+- Failed pick and place plans show the contact rule, failed condition, sample
+  index and progress along the move when recorded. Warnings and History
+  distinguish an incomplete check from a confirmed collision.
+- Relative moves can keep their reference vertical. In Move to pose, Follow
+  Cartesian path and Move To, choose the part's length axis and match its
+  slope or point straight down, with an optional fixed roll. See
+  [Align a relative reference](docs/authoring/BIN_PICKING.md#align-a-relative-reference).
+- Plan pick sequence can match a round part’s slope, optionally try straight
+  down, then sample a limited roll range. Node catalog 5.3.0 adds the optional
+  `synthesis.vertical_plane` setting. Existing Programs retain their search.
+- The 3D viewer highlights current Program targets through other objects and map cells.
+- During pick and place planning, the Workbench shows the robot and elapsed time.
+- While Observe parts runs, the Workbench shows the perception component and elapsed time.
+
+### Changed
+
+- Grasp loss now comes from the gripper opening. Moving the object in the
+  simulator alone no longer reports a loss. If the fingers leave the held
+  range while carrying a part, the part stays attached in the Scene by
+  default. On **Attach object**, you can choose to detach at the last
+  carried pose if the fingers close past the range. The default is
+  recommended: the option detaches while the arm is slowing down, and the
+  collision check can then turn the Stop into a fault.
+- Load refuses a Program that still uses the removed **Attach object**
+  fields. The error names them after `supplies unknown parameters:` or, for
+  `detach`, `must not contain unknown fields:`.
+- To migrate a Scenario that checked for grasp loss, set the held range
+  on the grip command. Remove
+  `grasp_lost_translation_m`, `grasp_lost_rotation_rad` and
+  `on_grasp_lost.detach` from **Attach object**. For poses of free objects,
+  replace `continuous_relative_to_attached` with `continuous_unattached`
+  and remove `simulation.relative_references`. See
+  [Monitoring the grip](docs/authoring/GRIPPERS.md#monitoring-the-grip).
+- The Isaac Robotiq 2F-140 checks for a stall over 0.5 seconds.
+- The Isaac gripper bridge is now a C++ program. When you update a source
+  workspace, delete the build and install folders of `manyforge_ros_bringup`
+  once before building.
+- A position gripper reporting a stalled action as successful under
+  `driver_result` now fails the step unless it has a part-held range or
+  a deployment stall window. Existing window checks still apply to steps
+  without a range.
+- List [perception model folders](docs/operations/DEVELOPMENT_WORKBENCH.md#model-folders)
+  in `model_folders` in the v4 site settings file. The containers read
+  them at the same paths. Unset `MANYFORGE_DEV_MODEL_ROOTS` and restart
+  the Workbench.
+- Pose estimation, collision checks and the viewer use the same simplified
+  marker meshes. Repoint saved Scenarios that use the old capped marker
+  to `manyforge_example_models/models/markers/marker_capped.obj`.
+- Closing an ended operation is its own command, `close_operation`, between
+  the Program engine and the execution host, and is no longer a recovery
+  action. The execution command, its reply and the engine link have new schema
+  versions, so all ManyForge processes must be of the same release.
+- The same close, Resume or replan sent again while the first is still running
+  is answered `operation_recovery_busy` at once, with the first one's result
+  once it has ended.
+- `sim_ur10e_grasp_lost_recovery` closes past the box and accepts the grip
+  by the held range. Use the UR10e Isaac scene with the gripper drive limited
+  to 40 N·m and the box friction set to 1.0. The recovery branch checks who holds
+  the box before moving away. If the gripper still carries it, the Program
+  opens the gripper and detaches the box first. If the box is already free,
+  the arm can move straight to the safe pose.
+- The rule in `mock_lite6_part_lost_recovery` ends when the part is placed.
+  `mock_lite6_signal_moves` shows a move that blends into a signal move.
+  `mock_lite6_io_nodes` resets its PLC start output at the end.
+- Source model v5 exposes collision bodies on each component occurrence,
+  including passive components. Update Workbench and headless together.
+
+### Fixed
+
+- For a custom TCP without geometry, attachment now prefers the nearest
+  rigid parent body without crossing a moving joint.
+- Reloading the Scene on Reset clears failed part marks. A plain Reset keeps them.
+- Stopping or restarting perception in Isaac and Real takes about one second
+  instead of ten. The perception container now ends cleanly instead of being
+  killed. Build the `isaac-ros-perception-slim:0.5.1` image to get this.
+- Stopping a component no longer raises an alarm that its process ended
+  unexpectedly. A process that ends before the stop is still reported.
+- Stopping a Program while it plans a straight-line move now ends the planning
+  and keeps the loaded planning scene. Before, the planner could be restarted
+  and the next plan had to load the scene again.
+- Place planning checks the retreat with the commanded gripper opening.
+  Approach and descent still use the observed grip. The opening stroke itself
+  is not checked. Pneumatic tools have no commanded opening and are checked
+  as before.
+- The Workbench shows failed moves, pick and place plans and gripper commands
+  even when the Program handles the failure. Automatic retries include the
+  reason and retry count in the same warning. A blocked target appears as
+  a ghost while the warning is visible, or until a pause is resolved or the
+  operator hides the ghost. Manual previews take priority.
+  For a failed search the warning identifies the first named blocking pair,
+  including intermediate samples, and reports measured overlap when available.
+- A missing camera no longer blocks Load, Prepare or Enable on Sim or Real.
+  The Workbench updates stream warnings as feedback changes. Observe parts
+  waits for the operator to resume once perception is ready.
+- A failed plan or move could stop the Program engine when its error contained
+  a joint position or other value of negative zero. The run then never ended.
+- Stopping ManyForge no longer hangs for 30 seconds when a 3D view is open and the robot is still.
+- Scene masks now preserve open cavities and remove old occupied cells
+  touching recognized objects without expanding the clearing by sensor padding.
+- Instance segmentation could report one object twice, for example under two
+  classes, and ManyForge then handled it as two parts. Each object is now
+  reported once.
+- The Isaac ROS perception container could fail to start when optional settings
+  were left empty, and kept running after its perception process had ended. It
+  now starts with the defaults and stops when that process ends.
+- After loading a cell with another tool on the same robot, moves with the TCP
+  set to **Current** could still use the previous cell's TCP. They now start at
+  the new cell's End-effector TCP.
+- Starting with `--project` now accepts Scenarios with an occupancy map,
+  an assistant or a data exchange component alongside ros2_control.
+- In Isaac Sim, namespaced gripper bridges now load their configured joint
+  mappings. The Robotiq 2F-140 requires feedback from all six joints and
+  completes a command only when all six have reached their targets.
+  If the fingers stop before that, it reports a stall.
+- In Isaac Sim, the occupancy map stayed empty when the robot carried a gripper
+  with moving fingers: ManyForge didn't publish the measured finger positions,
+  so it could not remove the gripper from the camera images.
+- An older recovery state of an operation could replace a newer one. This
+  could make **Move until signal** fail with
+  `motion_interrupt_operation_retained` (`stopped_not_closed`) after the robot
+  had stopped correctly on its signal. The Kernel now publishes each
+  operation's recovery state from one place.
+- An ended operation is now closed on its current state: a newer reading of
+  the same end no longer refuses the close and leaves the robot waiting for
+  Reset.
+- A Resume or a retry of a stopped move is accepted only for the recovery state
+  the Kernel has published and that still holds.
+- Resume is refused with `rule_holds` while a global rule still holds the
+  Program. It was accepted, and the next move then failed and waited for Retry.
+- Previewing a gripper command no longer changes anything in the gripper's
+  recovery.
+- Shutting down at the very moment a Stop or a Reset step starts no longer
+  waits without end.
+- A move the planner refused at once could keep its node waiting without end
+  when an earlier move had ended with a Stop. The refused move is now closed on
+  its own facts and the node fails with the planner's reason.
+- A pose arriving while a Program latched its scene could refuse the latch with
+  `scene_runtime_pose_observation_unretained`.
+- A planned shutdown no longer ends with an error (exit status 74) when the
+  Program engine exits before the execution host.
+- Reset and the start of a run no longer fail with `scene_not_published` when a
+  live pose of an object arrives just after its initial pose was restored.
+- A motion whose first path failed its collision check, or an operation that
+  ended with an error holding a list, could stop History and the alarms with
+  `headless_operation_event_invalid`. Programs then failed or were refused with
+  `operator_alarm_state_unavailable` until the Workbench was restarted. These
+  records now reach History complete.
+- Scenarios with the Lite gripper in Isaac Sim load again. Since 0.5.0 the Load
+  was refused with `scenario_composition_refused` (`signal_recorder.rate`),
+  also for `sim_lite6_pick_and_place`. A tool that uses the
+  `isaac_joint_state_effort` transport can state `state_rate_hz` in its
+  `lanes.isaac` row to be included in signal recordings.
+
+### API changes
+
+- The operator API is now `manyforge.operator_api.v2`. Clients of the REST
+  API must regenerate their bindings from
+  [the committed contract](docs/reference/CLIENT_CONTRACT.md).
+  - Attaching a carried object no longer accepts `grasp_lost_bound` or
+    `on_grasp_lost.detach`. The optional `on_grasp_lost.detach_on_overclose`
+    (default false) detaches only when the fingers close past the held range.
+  - The History details of `scene.carried_object_lost` have the typed `error`
+    instead of `full_text`, and can have `stop_error`.
+  - Scene pose errors give `actual_position`, `min_position` and
+    `max_position` instead of the grasp loss pose fields.
+  - `close_operation` is no longer a recovery action.
+  - Responses can have 11 new error reasons, details for
+    `gripper_part_not_held`, and the audit event `program_motion_failed`.
+  - Planning results and History attempts can have `pick_evidence` and
+    `rejected_pose`. Planning and collision errors have more detail fields.
+  - New optional request fields: `vertical_alignment` on motion and pick
+    references, `vertical_plane` on pick synthesis.
+- The `/ws/control` messages are unchanged.
+
 ## 0.5.0 – 2026-12-24
 
 ### Upgrading from 0.4.x
@@ -846,6 +1041,10 @@ formats; such changes are listed explicitly.
 
 ### Known issues
 
+- **Move until signal** can, rarely, end as failed with
+  `motion_interrupt_operation_retained` (`stopped_not_closed`) although the
+  robot stopped correctly on its signal; the Program then ends as failed.
+  Reset and run it again. Seen once, in an automated test.
 - During Enable, a robot or gripper can report `component_owner_stalled`
   if an internal task exceeds four seconds (seen once on a Jetson Thor after
   about 25 minutes of running, in 0.4.1 and 0.4.2, while preparing the

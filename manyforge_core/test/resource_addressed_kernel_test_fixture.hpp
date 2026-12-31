@@ -117,6 +117,49 @@ class StopControlExecutorTestAccess final {
   static void WakeAfterClockAdvance(ResourceAddressedExecutionKernel& kernel) noexcept {
     kernel.stop_control_executor_->WakeForClockAdvanceTest();
   }
+  // Every marked recovery assessment was read, and published or dropped.
+  static bool RecoveryAssessmentsSettled(ResourceAddressedExecutionKernel& kernel) {
+    std::lock_guard lock(kernel.state_mutex_);
+    return std::none_of(
+        kernel.active_operations_.begin(), kernel.active_operations_.end(), [](const auto& entry) {
+          const auto& rows = entry.second->participants;
+          return entry.second->recovery_assessment_changed ||
+                 std::any_of(rows.begin(), rows.end(), [](const auto& row) {
+                   return row.engine != nullptr && row.engine_slot->borrows.load() != 0U;
+                 });
+        });
+  }
+  /// One reading, as a caller that acts on it takes it.
+  static auto ReadRecovery(ResourceAddressedExecutionKernel& kernel, const OperationNumber& id) {
+    return kernel.current_operation_recovery(id);
+  }
+  /// The Kernel's own close on `reading`.
+  template <typename Reading>
+  static auto CloseForCleanup(ResourceAddressedExecutionKernel& kernel, const OperationNumber& id,
+                              Reading reading, const bool exact) {
+    return kernel.close_for_cleanup(id, std::move(reading), "test", "test", exact);
+  }
+  /// Leaves an ended operation as a newcomer preempted it: every reconcile
+  /// pass closes it as soon as it can.
+  static void MarkPreempted(ResourceAddressedExecutionKernel& kernel, const OperationNumber& id) {
+    std::lock_guard lock(kernel.state_mutex_);
+    if (auto* operation = kernel.find_active_operation_locked(id))
+      operation->state.preemption = OperationPreemptionDTO{
+          OperationPreemptionKind::kPreempted,
+          {OperationNumber(id.value() + 1U), ProgramNodeInstanceId("node.newcomer"),
+           NodeAttemptNumber(1U)}};
+  }
+  /// The take-over step of a reconcile pass, without the rest of the pass.
+  static Result<void> AdvanceMotionTakeover(ResourceAddressedExecutionKernel& kernel,
+                                            const OperationNumber& incumbent_id) {
+    return kernel.advance_motion_takeover(incumbent_id);
+  }
+  static void MarkRecoveryAssessment(ResourceAddressedExecutionKernel& kernel,
+                                     const OperationNumber& id) {
+    std::lock_guard lock(kernel.state_mutex_);
+    if (auto* operation = kernel.find_active_operation_locked(id))
+      kernel.mark_recovery_assessment_locked(*operation);
+  }
   // The gate as `OperationCommitGuard::release` leaves it for a moment: its
   // claim is cleared, its mutex still held.
   static std::shared_ptr<std::mutex> CommitMutex(ResourceAddressedExecutionKernel& kernel,
@@ -198,6 +241,17 @@ class StopControlExecutorTestAccess final {
     std::uint32_t index = 0U;
     allocations = AllocationsDuring([&] { index = kernel.request_stop_locked(request, handoff); });
     return index;
+  }
+  /// Runs `request_stop_locked`; whether it marked the assessment of `id`.
+  static bool StopMarksRecoveryAssessment(ResourceAddressedExecutionKernel& kernel,
+                                          const OperationNumber& id, const StopRequest& request,
+                                          StopHandoff& handoff) {
+    std::lock_guard lock(kernel.state_mutex_);
+    auto* operation = kernel.find_active_operation_locked(id);
+    if (operation == nullptr) return false;
+    operation->recovery_assessment_changed = false;
+    static_cast<void>(kernel.request_stop_locked(request, handoff));
+    return operation->recovery_assessment_changed;
   }
   static ResourceAddressedExecutionKernel::StopScratchLease AcquireStopScratch(
       ResourceAddressedExecutionKernel& kernel) {
@@ -312,6 +366,26 @@ bool wait_until(Predicate&& predicate,
     std::this_thread::yield();
   }
   return true;
+}
+
+/// The operation's recovery assessment once every change made before this call
+/// is published.
+[[nodiscard]] inline Result<OperationRecoveryProjectionDTO> published_recovery(
+    ResourceAddressedExecutionKernel& kernel, const OperationNumber& operation_id) {
+  EXPECT_TRUE(wait_until(
+      [&] { return StopControlExecutorTestAccess::RecoveryAssessmentsSettled(kernel); }));
+  return kernel.get_operation_recovery_assessment(operation_id);
+}
+
+/// The change signal's generation once every publication made before this call
+/// has raised it. A publication is visible before its signal, which follows
+/// the unlock: the publisher's next reading starts after both.
+[[nodiscard]] inline WakeGeneration generation_after_publications(
+    ResourceAddressedExecutionKernel& kernel, const OperationNumber& operation_id) {
+  static_cast<void>(published_recovery(kernel, operation_id));
+  StopControlExecutorTestAccess::MarkRecoveryAssessment(kernel, operation_id);
+  static_cast<void>(published_recovery(kernel, operation_id));
+  return execution_event_change_signal().Generation();
 }
 
 /// Speed scaling on its own lane: the value reaches the participants at once
@@ -543,6 +617,7 @@ class FakeParticipantEngine final : public IResolvedParticipantExecutionEngine,
         terminal_fact.reset();
       }
     }
+    std::unique_lock assessment_lock(recovery_assessment_mutex_);
     recovery_assessment.assessment_revision += 1U;
     recovery_assessment.control_command_epoch += 1U;
     recovery_assessment.execution_id = request.execution_id;
@@ -559,12 +634,10 @@ class FakeParticipantEngine final : public IResolvedParticipantExecutionEngine,
     if (settle_contained_failure_as_ack) recovery_assessment.eligible_close = true;
     recovery_assessment.stop_event_id = stop_event_id.value();
     recovery_assessment.backend_stop_confirmed = true;
-    recovery_assessment.allowed_actions = settle_contained_failure_as_ack
-                                              ? std::vector<RecoveryAction>{RecoveryAction::kResetCycle,
-                                                                           RecoveryAction::kCloseOperation}
-                                              : std::vector<RecoveryAction>{
-                                                    RecoveryAction::kReplanFromStoppedState,
-                                                    RecoveryAction::kResetCycle};
+    recovery_assessment.allowed_actions = {RecoveryAction::kResetCycle};
+    if (!settle_contained_failure_as_ack)
+      recovery_assessment.allowed_actions.insert(recovery_assessment.allowed_actions.begin(),
+                                                 RecoveryAction::kReplanFromStoppedState);
     auto settlement = AddressedParticipantStopSettlementDTO{
         request.execution_id,     stop_event_id,
         stage.operation_id,       stage.participant_id,
@@ -573,6 +646,7 @@ class FakeParticipantEngine final : public IResolvedParticipantExecutionEngine,
         settle_contained_failure_as_ack && addressed_stop_terminal_fact_override
             ? addressed_stop_terminal_fact_override
             : std::move(terminal_fact)};
+    assessment_lock.unlock();
     if (return_mismatched_participant_stop_settlement) {
       settlement.controller_goal_id.generation = stage.controller_goal_id.generation + 1U;
     }
@@ -1619,7 +1693,27 @@ class FakeParticipantEngine final : public IResolvedParticipantExecutionEngine,
     if (throw_during_recovery_assessment) {
       throw std::runtime_error("injected recovery assessment failure");
     }
-    return recovery_assessment;
+    std::unique_lock lock(recovery_assessment_mutex_);
+    auto read = recovery_assessment;
+    lock.unlock();
+    if (recovery_assessment_read_hook) recovery_assessment_read_hook();
+    return read;
+  }
+
+  /// Changes the stored assessment; its event has not been delivered yet.
+  template <typename Change>
+  void store_recovery_assessment(Change&& change) {
+    std::lock_guard lock(recovery_assessment_mutex_);
+    change(recovery_assessment);
+  }
+
+  /// Changes the stored assessment and raises the change, as an engine does.
+  template <typename Change>
+  void change_recovery_assessment(
+      Change&& change, const KernelEventType type = KernelEventType::kRecoveryAssessmentChanged) {
+    store_recovery_assessment(std::forward<Change>(change));
+    deliver_event(
+        KernelEvent{type, 0U, 0, ExecutionState::kIdle, ExecutionState::kIdle, std::nullopt, {}});
   }
 
   KernelRecoveryActionResultDTO apply_recovery_action(
@@ -1636,6 +1730,16 @@ class FakeParticipantEngine final : public IResolvedParticipantExecutionEngine,
       return *next_recovery_result;
     }
     return IResolvedParticipantExecutionEngine::apply_recovery_action(request);
+  }
+
+  /// Refuses by default; `accept_close` accepts any request.
+  KernelCloseResultDTO close_execution(const KernelCloseRequestDTO& request) override {
+    ++close_calls;
+    last_close_request = request;
+    if (close_hook) close_hook();
+    if (throw_during_close) throw std::runtime_error("injected close failure");
+    if (accept_close) return {request.request_key, true, {}, std::nullopt};
+    return IResolvedParticipantExecutionEngine::close_execution(request);
   }
 
   SubscriptionHandle subscribe_events(EventCallback callback) override {
@@ -1872,6 +1976,7 @@ class FakeParticipantEngine final : public IResolvedParticipantExecutionEngine,
   std::atomic<int> runtime_scale_calls{};
   mutable std::atomic<int> recovery_assessment_calls{};
   std::atomic<int> recovery_action_calls{};
+  std::atomic<int> close_calls{};
   std::atomic<int> retire_rebuilt_unknown_calls{};
   bool rebuilt_unknown_retirement_allowed{};
   std::uint64_t rebuilt_unknown_source_id{};
@@ -1990,10 +2095,18 @@ class FakeParticipantEngine final : public IResolvedParticipantExecutionEngine,
   std::function<void()> runtime_scale_effect_hook;
   std::function<void()> runtime_scale_store_hook;
   mutable std::function<void()> recovery_assessment_hook;
+  /// Runs once the assessment is read, before the reader has it.
+  mutable std::function<void()> recovery_assessment_read_hook;
   std::function<void()> recovery_action_hook;
-  bool throw_during_recovery_assessment{};
+  std::function<void()> close_hook;
+  std::atomic<bool> throw_during_recovery_assessment{};
   bool throw_during_recovery{};
+  bool throw_during_close{};
+  bool accept_close{};
+  /// Written directly only while no operation uses this engine, else through
+  /// `change_recovery_assessment`.
   KernelRecoveryAssessmentDTO recovery_assessment{};
+  mutable std::mutex recovery_assessment_mutex_;
   std::optional<KernelRecoveryActionResultDTO> next_recovery_result;
   GripperCommandStatusDTO gripper_status{};
   [[nodiscard]] std::optional<ExecuteRequestDTO> LastExecuteSnapshot() const {
@@ -2030,6 +2143,7 @@ class FakeParticipantEngine final : public IResolvedParticipantExecutionEngine,
   std::optional<ResolvedParticipantStopStageDTO> last_stop_stage;
   std::optional<RemainingStopBudgetDTO> last_stop_budget;
   std::optional<KernelRecoveryActionRequestDTO> last_recovery_request;
+  std::optional<KernelCloseRequestDTO> last_close_request;
   std::vector<std::string>* timeline{};
   std::mutex* timeline_mutex{};
 
@@ -3742,6 +3856,7 @@ void retarget(OperationParticipantIntentDTO& participant, const ControllableComp
       {physical.controllable_component_id, physical.command_target_id}, {}, {}, {},
       {{ResourceRoleId("arm_joints"), {physical.resources.front().resource_id},
         {physical.resources.front().compiled_resource_name}}}, {}};
+  target.robot_tcps.emplace();  // A trajectory target, as the compiler marks it.
   binding->target_bindings.push_back(std::move(target));
   auto table = std::make_shared<ProgramExecutionTableDTO>();
   table->nodes = {{ProgramNodeInstanceId("move"),

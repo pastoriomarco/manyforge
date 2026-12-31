@@ -2909,6 +2909,19 @@ TEST(ControllerLaunchSupervisor,
   EXPECT_TRUE(alive(peer.process->pid()));
 }
 
+TEST(ControllerLaunchSupervisor, ComponentExitBeforeStopRemainsUnexpectedWithoutAPriorRead) {
+  FakeLaunch fake;
+  ::setenv("FAKE_LAUNCH_EXIT", "7", 1);
+  ControllerLaunchSupervisor supervisor(100ms);
+  const auto started = supervisor.ensure(
+      ros2_control_launch_command(mock_artifacts(fake.root())),
+      fake.root() / "early-exit.artifacts");
+  ASSERT_TRUE(wait_for_unreaped_exit(started.process->pid()));
+  started.process->stop(100ms);
+  ASSERT_TRUE(started.process->exited());
+  EXPECT_EQ(started.process->unexpected_exit(), started.process->exited());
+}
+
 TEST(ControllerLaunchSupervisor, StopInterruptsOnlyTheRunningLeader) {
   // The running launch interrupts its own nodes; a second SIGINT from the
   // group signal could kill a node mid-shutdown (stale DDS endpoints).
@@ -2920,6 +2933,8 @@ TEST(ControllerLaunchSupervisor, StopInterruptsOnlyTheRunningLeader) {
   ASSERT_TRUE(fake.wait_for(fake.out(started.process->pid(), ".args")));
   GroupChild group_child(started.process->pid(), false);
   started.process->stop(200ms);
+  EXPECT_TRUE(started.process->exited());
+  EXPECT_FALSE(started.process->unexpected_exit());
   // Not interrupted by the stop; only the group SIGKILL after the grace.
   EXPECT_TRUE(group_child.reap_killed());
 }

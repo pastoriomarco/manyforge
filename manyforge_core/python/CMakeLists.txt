@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.14)
-project(manyforge_core_py VERSION 0.5.0 LANGUAGES CXX)
+project(manyforge_core_py VERSION 0.5.1 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -177,7 +177,6 @@ target_include_directories(manyforge_core_py PRIVATE
 # Deployment build generates them; the pinned FlatBuffers runtime headers.
 if(NOT TARGET manyforge_core OR NOT TARGET manyforge_deployment)
   target_include_directories(manyforge_core_py BEFORE PRIVATE
-    ${MANYFORGE_DEPLOYMENT_DIR}/manyforge_link_schema/generated_object_api
     ${MANYFORGE_DEPLOYMENT_DIR}/manyforge_link_schema/generated
     ${CMAKE_CURRENT_SOURCE_DIR}/../../manyforge_link_schema/include
     /opt/manyforge/flatbuffers-25.12.19/include

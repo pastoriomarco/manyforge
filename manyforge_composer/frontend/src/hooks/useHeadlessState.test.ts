@@ -2,6 +2,7 @@ import { StrictMode, act, createElement } from 'react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import localDeltaFixture from '../../../../manyforge_headless_api/tests/fixtures/control-v2-local-delta.json';
 
+import { isaacJointStreamNotices } from '../state/isaacJointStreamNotices';
 import type { ComposerHeadlessState } from '../types/headless';
 import { parseComposerHeadlessState } from '../api/parsers/headless';
 import { deriveTransportGuidance } from '../components/ProgramRuntimePanel';
@@ -887,6 +888,30 @@ describe('zero-physical-component viewer demand', () => {
     };
     return { source, control, viewers, advanceConnected };
   }
+
+  it('updates feedback warnings from component-only deltas on one open session without a viewer', () => {
+    const { source, control, viewers } = setup(false);
+    receiveControlSnapshot(control, publication(1, false));
+    for (const freshness of ['none', 'fresh', 'stale', 'fresh']) {
+      receiveControl(control, {
+        schema_version: 'manyforge.execution_control.v7', message_kind: 'delta',
+        control_session_number: CONTROL_SESSION_NUMBER,
+        server_sequence: nextControlServerSequence(control),
+        state_sequence: '2', received_client_sequence: '2', event_class: 'cold',
+        control: { execution_control_revision: 1, freshness: controlFreshness(1) },
+        shell: { complete: false, component_state: [{
+          component_id: 'robot-1', lifecycle: 'prepared', activity: 'idle', capabilities: [],
+          observed_at_ns: 1, streams: [{ stream_id: 'measured_joints', freshness }],
+        }] },
+      });
+      vi.advanceTimersByTime(HEADLESS_SHELL_PUBLICATION_MS);
+      const states = source.getCellState().components;
+      expect(states?.[0]?.streams[0]?.freshness).toBe(freshness);
+      expect(isaacJointStreamNotices(states, ['isaac'])).toHaveLength(freshness === 'fresh' ? 0 : 1);
+    }
+    expect(viewers()).toHaveLength(0);
+    source.dispose();
+  });
 
   it.each([true, false])('starts no physical feed or history churn with positive empty facts, canonical=%s', (canonicalEmpty) => {
     const { source, control, viewers, advanceConnected } = setup(false);

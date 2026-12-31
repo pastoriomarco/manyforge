@@ -90,6 +90,29 @@ CellFrameStateSource FrameSource(
   return {std::move(frame), std::move(publication)};
 }
 
+TEST(CellModelStateSourcesOfTest, RejectedSampleKeepsOnlyTheMountedGripperInPublishedOrder) {
+  const core::ControllableComponentId arm("arm"), tool("tool");
+  const core::CellGraphDTO graph{
+      "graph", core::GraphRevision("revision"), core::CellId("cell"), {}, {}, {}, {}, {},
+      {{core::ComponentAttachmentId("mount"), core::ComponentAttachmentRevision("1"),
+        {arm, core::AttachmentInterfaceId("flange")}, {tool, core::AttachmentInterfaceId("mount")}, {}}}};
+  const auto required = RetainedSceneFrameCoordinateAuthority::kRequiredPublication;
+  auto gripper = FrameSource("tool", Publication({"left", "right"}), required);
+  gripper.gripper = true;
+  std::vector<CellFrameStateSource> collected{
+      FrameSource("arm", Publication({"a1"}), required), gripper,
+      FrameSource("peer", Publication({"b1"}), required)};
+  const deployment::CellKinematicIndex index(graph);
+  const auto cell = CellModelStateSourcesOf(collected, index, {});
+  const std::vector<std::string> sample{"right", "a1", "b1", "left"};
+  EXPECT_EQ(core::rejected_gripper_indices(*cell, arm, sample), (std::vector<std::uint64_t>{3, 0}));
+  EXPECT_TRUE(core::rejected_gripper_indices(*cell, core::ControllableComponentId("peer"), sample).empty());
+  EXPECT_TRUE(core::rejected_gripper_indices(*cell, arm, std::span(sample).first(3)).empty());
+  collected.push_back(gripper);
+  const auto ambiguous = CellModelStateSourcesOf(collected, index, {});
+  EXPECT_TRUE(core::rejected_gripper_indices(*ambiguous, arm, sample).empty());
+}
+
 // A pneumatic gripper has finger joints in the cell model and no coordinate
 // observation. It is not a source: its coordinates keep the model's value,
 // and the robots of the cell plan and are checked as if it published nothing.
@@ -104,8 +127,10 @@ TEST(CellModelStateSourcesOfTest, AComponentWithoutACoordinateObservationIsNotAS
       RetainedSceneFrameCoordinateAuthority::kUnavailablePneumatic);
   const std::vector<CellFrameStateSource> collected{robot_a, pneumatic, robot_b};
   std::map<std::string, std::shared_ptr<core::ComponentStreamStaleFlag>> flags;
+  const core::CellGraphDTO graph{
+      "graph", core::GraphRevision("revision"), core::CellId("cell"), {}, {}, {}, {}, {}, {}};
   const auto cell = CellModelStateSourcesOf(
-      collected, [&](const core::ControllableComponentId &component) {
+      collected, deployment::CellKinematicIndex(graph), [&](const core::ControllableComponentId &component) {
         return flags[component.value()] = std::make_shared<core::ComponentStreamStaleFlag>();
       });
   ASSERT_NE(cell, nullptr);

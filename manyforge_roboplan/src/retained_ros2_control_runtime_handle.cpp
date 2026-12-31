@@ -1085,7 +1085,60 @@ void RetainedRos2ControlRuntimeHandle::ActivateStagedMachineOwner(
   if (stage->endpoint_observer) static_cast<void>(stage->endpoint_observer->request_refresh());
 }
 
+namespace {
+
+/// One serialized measured source. A valid departure is remembered through
+/// a bounce back, a gap and a reconnect. Only the matching grip can use it.
+class GripperOpeningWake final {
+public:
+  void Bind(std::shared_ptr<const ros2_control_execution::GripperOpeningBand> band) {
+    band_ = std::move(band);
+  }
+
+  [[nodiscard]] bool Changed(bool complete, double position, std::int64_t received,
+                             std::int64_t budget) noexcept {
+    if (!band_) return false;
+    const auto generation = band_->ForSample(received);
+    const bool valid = complete && std::isfinite(position);
+    const bool departure = valid && generation && generation != lost_.load() &&
+                           band_->Outside(generation, position, received);
+    if (departure) {
+      first_.store(position);
+      lost_.store(generation);
+    }
+    const bool changed = departure || generation != seen_ || valid != valid_ ||
+                         (valid && budget > 0 && received - previous_ > budget);
+    previous_ = received;
+    seen_ = generation;
+    valid_ = valid;
+    return changed;
+  }
+
+  // Serialized with Changed by the existing source's storage mutex.
+  void Reconnected() noexcept { valid_ = false; }
+
+  [[nodiscard]] std::optional<double> FirstOutside(std::uint64_t generation) const noexcept {
+    if (!generation || lost_.load() != generation) return std::nullopt;
+    const auto position = first_.load();
+    if (band_->generation() != generation) return std::nullopt;
+    return position;
+  }
+
+private:
+  std::shared_ptr<const ros2_control_execution::GripperOpeningBand> band_;
+  std::atomic<std::uint64_t> lost_{};
+  std::atomic<double> first_{};
+  std::int64_t previous_{};
+  std::uint64_t seen_{};
+  bool valid_{};
+};
+
+}  // namespace
+
 struct PreparedMeasuredStateSources::Storage final {
+  GripperOpeningWake opening_wake;
+  std::atomic<std::uint64_t> opening_boundary{};
+  bool scalar_gripper{};
   struct Channel final {
     std::unique_ptr<core::AddressedObservedStatePublication> publication;
     std::vector<double> positions;
@@ -1143,6 +1196,27 @@ PreparedMeasuredStateSources::PreparedMeasuredStateSources(
 const std::vector<core::MeasuredStateSourceDescriptor> &
 PreparedMeasuredStateSources::descriptors() const noexcept {
   return storage_->descriptors;
+}
+
+PreparedMeasuredStateSources::Opening PreparedMeasuredStateSources::ReadOpening(
+    std::uint64_t generation) const {
+  if (!storage_->scalar_gripper) return {};
+  Opening result;
+  result.first_outside = storage_->opening_wake.FirstOutside(generation);
+  const auto now = storage_->clock->now();
+  auto view = storage_->channels.front().publication->numeric_publication().acquire(now);
+  if (!view || !view.complete() || view.positions_rad().size() != 1U ||
+      !std::isfinite(view.positions_rad().front()) || view.received_timestamp_ns() < 0 ||
+      view.received_timestamp_ns() > now || view.freshness_budget_ns() <= 0)
+    return result;
+  const auto age = now - view.received_timestamp_ns();
+  if (age > view.freshness_budget_ns()) return result;
+  const auto boundary = storage_->opening_boundary.load();
+  if (view.sequence() < boundary) return result;
+  result.position = view.positions_rad().front();
+  result.received = view.received_timestamp_ns();
+  result.until_expiry = std::chrono::nanoseconds(view.freshness_budget_ns() - age + 1);
+  return result;
 }
 
 std::optional<std::uint64_t> PreparedMeasuredStateSources::OwnerRebuildNextSequence(
@@ -1211,6 +1285,10 @@ RetainedRos2ControlRuntimeHandle::CreateMeasuredSubscription(
             const auto received = channels->clock->now();
             bool render_changed = false;
             const auto record_render = [&](auto &channel, const bool visible) {
+              if (channels->scalar_gripper &&
+                  channels->opening_wake.Changed(visible, channel.positions.front(), received,
+                      channels->descriptors.front().publication.query_context.freshness_budget_ns))
+                core::NotifyComponentChange();
               if (!channels->render_wake) return;
               if (!visible) {
                 render_changed = render_changed || channel.render_valid;
@@ -1383,6 +1461,11 @@ bool RetainedRos2ControlRuntimeHandle::CommitMeasuredSources(
     for (std::size_t i = 0; i < storage->channels.size(); ++i)
       stage->next_sequences[i] = storage->channels[i].publication->numeric_publication().next_sequence();
     storage->owner_rebuild_next_sequences.swap(stage->next_sequences);
+    if (storage->scalar_gripper) {
+      storage->opening_boundary.store(storage->owner_rebuild_next_sequences.front());
+      storage->opening_wake.Reconnected();
+      core::NotifyComponentChange();
+    }
     storage->owner_rebuild_owner.swap(stage->owner_marker);
     storage->node = stage->candidate->node();
     storage->subscription = stage->candidate_subscription;
@@ -1531,6 +1614,12 @@ RetainedRos2ControlRuntimeHandle::StageMeasuredStateSources(
                                                   : nullptr,
       std::move(render_wake), measured_stream_, gripper_feedback_stream_,
       std::move(gripper_joints));
+  replacement->scalar_gripper = !candidate_motion && candidate_gripper &&
+      replacement->descriptors.size() == 1U &&
+      replacement->descriptors.front().source_joint_names.size() == 1U;
+  if (replacement->scalar_gripper && gripper_)
+    replacement->opening_wake.Bind(
+        gripper_->opening_band(candidate_gripper->value().command_target_id.value()));
   Readers readers;
   replacement->channels.reserve(replacement->descriptors.size());
   readers.reserve(replacement->descriptors.size());

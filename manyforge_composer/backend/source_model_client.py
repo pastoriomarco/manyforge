@@ -22,7 +22,7 @@ if TYPE_CHECKING:
     from .state import ComposerState
 
 
-_PROJECTION_VERSION = "manyforge.source_model_projection.v4"
+_PROJECTION_VERSION = "manyforge.source_model_projection.v5"
 _CONTEXT_VERSION = "manyforge.source_model_context.v1"
 _PROJECTION_IDENTITY_DOMAIN = "manyforge-source-model-projection-semantic"
 _PROJECTION_FIELDS = {
@@ -38,6 +38,7 @@ _PROJECTION_FIELDS = {
     "targets",
 }
 _OCCURRENCE_FIELDS = {
+    "collision_bodies",
     "component_id",
     "coordinates",
     "links",
@@ -342,6 +343,16 @@ def _occurrences(value: Any) -> dict[str, dict[str, Any]]:
 
         joint_name_set = set(joint_names)
         link_name_set = set(link_names)
+        roles: set[str] = set()
+        for index, value in enumerate(_array(row["collision_bodies"], f"{path}.collision_bodies")):
+            body_path = f"{path}.collision_bodies[{index}]"
+            body = _object(value, body_path)
+            _closed(body, {"collision_body_role_id", "source_link_names"}, body_path)
+            role = _text(body["collision_body_role_id"], f"{body_path}.collision_body_role_id")
+            names = _text_array(body["source_link_names"], f"{body_path}.source_link_names")
+            if role is None or role in roles or not names or len(set(names)) != len(names) or not set(names) <= link_name_set:
+                raise _invalid(f"{body_path} requires a unique role and distinct known links")
+            roles.add(role)
         source_to_viewer = dict(zip(link_names, viewer_link_names, strict=True))
         for coordinate_index, coordinate in enumerate(coordinate_rows):
             coordinate_path = f"{path}.coordinates[{coordinate_index}]"

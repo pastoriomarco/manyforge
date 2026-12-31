@@ -1,9 +1,9 @@
 api_version: manyforge.program.v5
-program_revision: sha256:f03f446717f092f371e14108fefdba23f9611df54df29647946d911261857916
+program_revision: sha256:96ba5e67b097286e51646e0ea8c7abb69182523cdc6c64f43ef87b4fdf7e3d3f
 program_profile: manyforge-cell-v1
 catalog:
   api_version: manyforge.node_catalog.v4
-  content_version: 5.2.0
+  content_version: 5.3.0
 scene:
 - scene_resource_id: graspable
   shape:

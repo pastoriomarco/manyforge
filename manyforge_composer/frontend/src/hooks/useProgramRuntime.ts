@@ -6,6 +6,7 @@ import {
   type ApplicationStartId,
 } from '../api/applicationIdentity';
 import { errorMessage } from '../state/structuralResource';
+import type { CollisionBodyLabel } from '../state/collisionBodyLabels';
 import { failureContextText, runReason, typedErrorDisplay } from '../state/structuredError';
 import { commandRefusalCause } from '../state/commandRefusal';
 import {
@@ -102,6 +103,7 @@ export function programCurrentStatusSummary(
   run: ProgramRunStatus | null,
   controls: ProgramRuntimeControlProjection | null,
   cycle: ProgramCycleDebugProjection | null,
+  bodyLabel?: CollisionBodyLabel,
 ): string {
   const activeNodes = run === null
     ? []
@@ -111,9 +113,9 @@ export function programCurrentStatusSummary(
       .map(([node, status]) => `${node}=${status}`);
   const recovery = controls?.recoveryOffer ?? null;
   const start = cycle?.applicationStartId;
-  const runReasonShown = run === null ? null : runReason(run);
+  const runReasonShown = run === null ? null : runReason(run, bodyLabel);
   const runContext = runReasonShown === null ? null : failureContextText(runReasonShown);
-  const recoveryReason = recovery === null ? null : typedErrorDisplay(recovery.reason, recovery.reason.origin);
+  const recoveryReason = recovery === null ? null : typedErrorDisplay(recovery.reason, recovery.reason.origin, bodyLabel);
   const recoveryContext = recoveryReason === null ? null : failureContextText(recoveryReason);
   return [
     run === null
@@ -145,9 +147,10 @@ export function programTerminalFailureMessage(
   run: ProgramRunStatus | null,
   controls: ProgramRuntimeControlProjection | null,
   cycle: ProgramCycleDebugProjection | null,
+  bodyLabel?: CollisionBodyLabel,
 ): string | null {
   if (run?.state !== 'failed') return null;
-  return `Program execution failed. ${programCurrentStatusSummary(run, controls, cycle)}`;
+  return `Program execution failed. ${programCurrentStatusSummary(run, controls, cycle, bodyLabel)}`;
 }
 
 /** Identity of a failed run's notice: run id and revision; null otherwise. */
@@ -693,6 +696,7 @@ function programRuntimeStateAfterCycle(
   current: ProgramRuntimeState,
   cycle: ProgramCycleStatus,
   cycleDebugProjection: ProgramCycleDebugProjection | null,
+  bodyLabel?: CollisionBodyLabel,
 ): ProgramRuntimeState {
   const projected = programRuntimeAfterSnapshot(
     current.run,
@@ -740,6 +744,7 @@ function programRuntimeStateAfterCycle(
       projected.run,
       projected.controls,
       cycleDebugProjection,
+      bodyLabel,
     );
     failureNoticeKey = failureKey;
   }
@@ -791,6 +796,7 @@ export function useProgramRuntime(
   controlSource: HeadlessStateSource | null = null,
   deploymentPending = false,
   assistantTurnRunning = false,
+  bodyLabel?: CollisionBodyLabel,
 ) {
   const [state, setState] = useState<ProgramRuntimeState>(INITIAL_STATE);
   // The backend's run readiness and cell latch, pushed on /ws/control.
@@ -977,8 +983,8 @@ export function useProgramRuntime(
     )
   ) {
     const cycle = snapshot.programCycle;
-    if (programRuntimeStateAfterCycle(state, cycle, cycleDebugProjection) !== state) {
-      setState((current) => programRuntimeStateAfterCycle(current, cycle, cycleDebugProjection));
+    if (programRuntimeStateAfterCycle(state, cycle, cycleDebugProjection, bodyLabel) !== state) {
+      setState((current) => programRuntimeStateAfterCycle(current, cycle, cycleDebugProjection, bodyLabel));
     }
   }
   useLayoutEffect(() => {

@@ -368,7 +368,8 @@ container name and the data folder.
 
 Machine facts live in one JSON file, `manyforge.site.v4`, never in a
 Scenario: robot addresses (`device_addresses`), the host project folders
-shown in Composer (`project_folders`), the [disk limits](#disk-limits),
+shown in Composer (`project_folders`), read-only [model folders](#model-folders)
+(`model_folders`), the [disk limits](#disk-limits),
 whether processes may write core dumps (`core_dumps`) and the ROS
 middleware, domain and discovery (`ros`). For example:
 
@@ -385,6 +386,7 @@ accepted:
 | `client_origins` | none | Additional browser origins, such as `"http://hmi.example:8080"` (`http` or `https`, host, optional port; a list of at most 32), that are trusted to call Composer's REST API, open its `/ws/control` session and use its optional MCP transport, beside its own page. Each entry is exactly an origin (lowercase host, no trailing slash, no default port); IP addresses are checked as addresses. Schema v3 and v4. Not an access control: ManyForge does not authenticate callers; use the network perimeter. |
 | `ros` | Fast DDS, domain 0, plain ROS discovery (whole subnet; [restrict it for production](#taking-a-cell-to-production-ros-network)) | `middleware` (`fast_dds`, `cyclone_dds` or `zenoh`), `domain_id` (0 to 232) and `discovery` (`this_host`, `listed_hosts` or `ros_default`); with `listed_hosts`, also `hosts` (IPv4 addresses, IPv6 addresses or host names) and the local `interface`. Each member is optional. Schema v4 only. See [ROS middleware and discovery](#ros-and-dds). |
 | `project_folders` | none | Host folders shown in Composer. |
+| `model_folders` | none | Host folders mounted read-only for perception and engine preparation. Schema v4 only. |
 | `disk_always_free_bytes` | `10000000000` (10 GB) | The space that always stays free, in bytes; an integer from 0 to 9007199254740991. |
 | `disk_machine_minimum_bytes` | `0` | The space the machine itself needs besides ManyForge, in bytes, added to the free space a start needs; not determined yet. Same range. |
 | `core_dumps` | off | `{"enabled": true, "max_bytes": 1073741824}` lets every ManyForge process write a core dump of at most `max_bytes` (an integer from 1 to 9007199254740991; capped at the host's hard limit); both members are required, and `"enabled": false` keeps them off. Where a core goes and how long it is kept are decided by the host's `kernel.core_pattern` and its crash handler, not by ManyForge ([Crash output](OBSERVABILITY.md#crash-output)). |
@@ -658,6 +660,22 @@ canonical-empty bootstrap from this checkout. It does not import a maintained
 package or installed Scenario catalog, and it does not run tests or proofs.
 Selected projects are read through the ordinary Scenario-project loader and
 validated before activation.
+
+### Model folders
+
+For Isaac ROS perception, add the folders containing your model files to
+the site settings on the machine that starts the containers. For example,
+
+```json
+{"schema":"manyforge.site.v4","model_folders":["/var/lib/manyforge/models"]}
+```
+
+List each existing absolute host directory once. The same path is available
+read-only in the perception and engine builder containers. A Scenario can
+then use a path such as `/var/lib/manyforge/models/detector.onnx`. Include
+only directories whose contents those containers should be able to read.
+These folders stay out of the Composer project picker.
+Unset `MANYFORGE_DEV_MODEL_ROOTS` and restart ManyForge after editing the file.
 
 ### Project folders
 
@@ -1257,6 +1275,10 @@ exported references. Do not use Save As as an asset-collection operation.
   (**Prepare all**, **Enable all** in the Components list). On a robot
   controller, Prepare the owner first; Enable acts on members. On a real xArm
   the motors switch on only at Enable ([Real robot setup](REAL_ROBOT_SETUP.md)).
+- The 3D viewer outlines the current Program's `scene_resource` objects in
+  magenta through obstacles, even with **Object outline** off, until the
+  reference changes, the object is attached or removed, or a new run or
+  Reset clears the targets.
 - The **Motion** panel is in the bottom left corner of the 3D viewer, the
   **Program** panel in the bottom right.
 - **Execute** (Program panel) starts the Applied Program tree. Every active

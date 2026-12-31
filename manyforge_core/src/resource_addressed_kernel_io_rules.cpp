@@ -471,6 +471,7 @@ Result<void> ResourceAddressedExecutionKernel::process_io_rule_evidence_locked(
           // all first source failures even if a stronger logical fault
           // already owns arbitration.
           outcome->stop_event_id = participant.stop.started_by;
+          mark_recovery_assessment_locked(*operation);
           continue;
         }
         if (!resident) {
@@ -581,6 +582,7 @@ Result<void> ResourceAddressedExecutionKernel::process_io_rule_evidence_locked(
         !source_failure && selection->action == InterruptPreemptionAction::kCompleteMoveOnSignal;
     const auto record = request_stop_locked(request, handoff);
     const StopEventId event_id = stop_events_.records[record].event_id;
+    mark_recovery_assessment_locked(*operation);  // its rule responses below
     for (auto& row : operation->state.participants) {
       const RuleStopCandidate* row_winner =
           std::get<IoOperationRuleScopeDTO>(selection->registration.scope).participant_id ==
@@ -750,6 +752,7 @@ void ResourceAddressedExecutionKernel::finalize_io_rule_outcomes_locked(
   }
   const bool fault_winner = winner && winner->evidence.trip &&
                             winner_action == InterruptPreemptionAction::kPreemptTrajectory;
+  mark_recovery_assessment_locked(operation);
   for (auto& outcome : row->io_rule_outcomes) {
     // Finalized by an earlier attempt of this participant.
     if (outcome.stop_result) continue;

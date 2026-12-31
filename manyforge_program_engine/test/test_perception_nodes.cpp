@@ -107,6 +107,20 @@ TEST(ObservePartsNode, AFailedObservationIsTheHostsTypedFailureAndWritesNothing)
   EXPECT_EQ(disabled.failure()->code(), "component_not_enabled");
 }
 
+TEST(ObservePartsNode, WaitingForCameraDoesNotStartOrWriteAnOutcome) {
+  Rig rig({Key("observation", "string")});
+  auto action = rig.Make("perception.observe_parts", {{"target", Camera()}, {"outcome_key", Text("observation")}});
+  auto context = rig.Context();
+  ASSERT_TRUE(action->Enter(context).running());
+  const LeafStep waiting = JudgeAct(
+      *action, context,
+      RefusalOf(context.LastRef(), "perception_camera_unavailable", {{"component_id", Text("bin_camera")}}));
+  ASSERT_TRUE(waiting.not_started());
+  ASSERT_TRUE(waiting.failure().has_value());
+  EXPECT_EQ(waiting.failure()->code(), "perception_camera_unavailable");
+  EXPECT_FALSE(std::holds_alternative<CanonicalValue>(rig.store->Read("observation")));
+}
+
 // Contract §5.11: ended early, the observe gets `cancel`; before the commit
 // the host answers `interrupted`; after it, the real result is recorded.
 TEST(ObservePartsNode, EndedEarlyItIsCancelledAndRecordsWhatTheHostAnswers) {

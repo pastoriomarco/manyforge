@@ -1,6 +1,7 @@
 #include <gtest/gtest.h>
 
 #include <manyforge_core/cell_model_state.hpp>
+#include <manyforge_core/types/coordinate_state.hpp>
 #include <manyforge_core/component_stream_health.hpp>
 
 #include <memory>
@@ -61,6 +62,13 @@ TEST(CellModelStateTest, BindingLeavesOutTheCallersOwnSourceAndUnknownCoordinate
   EXPECT_TRUE(cell_model_state_binds(bound, 2U));
   EXPECT_TRUE(cell_model_state_binds(bound, 4U));
   EXPECT_FALSE(cell_model_state_binds(bound, 5U));
+  const PreviewToolPosition opening{ControllableComponentId("gripper"), "finger",
+                                    position_in_si(AngularPositionDTO{0.25})};
+  EXPECT_DOUBLE_EQ(opening.position_si, 0.25);
+  EXPECT_EQ(preview_tool_index(bound, opening), 2U);
+  EXPECT_FALSE(preview_tool_index(bound, {opening.component_id, "local_only", 0.25}));
+  EXPECT_FALSE(preview_tool_index(bound, {opening.component_id, "b1", 0.25}));
+  EXPECT_FALSE(preview_tool_index(bound, {ControllableComponentId("robot_a"), "a1", 0.25}));
 }
 
 TEST(CellModelStateTest, OverlayPlacesTheOtherComponentsInEveryWaypoint) {

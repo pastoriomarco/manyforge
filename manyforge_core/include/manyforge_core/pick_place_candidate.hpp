@@ -16,9 +16,19 @@
 
 namespace manyforge::core {
 
+/// Orient a resolved reference at its own origin in the motion base.
+[[nodiscard]] Result<Pose3DTO> align_vertical_reference(
+    const Pose3DTO& pose, const VerticalAlignmentDTO& alignment);
+
 enum class PickCandidateSearchStrategyDTO {
   kFirstFeasible,
   kBestCost,
+};
+
+struct VerticalPlaneDTO final {
+  bool include_straight_down{};
+  double max_roll_deg{};
+  double roll_step_deg{};
 };
 
 struct PickOffsetEnvelopeDTO final {
@@ -54,6 +64,13 @@ struct PickCandidateSynthesisConfigDTO final {
   std::optional<double> min_tcp_z_m;
   std::size_t maximum_candidate_count{4096U};
   PickCandidateSearchStrategyDTO search_strategy{PickCandidateSearchStrategyDTO::kFirstFeasible};
+  std::optional<VerticalPlaneDTO> vertical_plane{};
+};
+
+/// Direction of the modeled approach before any authored rotation offsets.
+struct PickDirectionDTO final {
+  bool straight_down{};
+  double roll_deg{};
 };
 
 struct PickPoseCandidateDTO final {
@@ -64,6 +81,7 @@ struct PickPoseCandidateDTO final {
   CartesianPathDTO descend_path;
   CartesianPathDTO retreat_path;
   bool min_tcp_z_applied{};
+  std::optional<PickDirectionDTO> direction{};
 };
 
 /// Bounded deterministic grid: grasps (a part's grasp set x its symmetry,
@@ -86,6 +104,7 @@ class PickCandidateGrid final {
     std::array<double, 3U> rpy_deg;
     QuaternionDTO approach_frame_in_base;
     double approach_tilt_rad{};
+    std::optional<PickDirectionDTO> direction{};
   };
 
   /// `grasp_model`: the selected part's grasp set and symmetry; null = the
@@ -140,6 +159,7 @@ struct PickCandidateStageReportDTO final {
 struct PickCandidateReportDTO final {
   std::size_t candidate_index{};
   std::vector<PickCandidateStageReportDTO> stages;
+  std::optional<PickDirectionDTO> direction{};
 };
 
 struct PlannedPickCandidateDTO final {
@@ -170,6 +190,7 @@ struct PickCandidatePlanningRequestDTO final {
   ResolvedSceneCandidatePreviewRequestDTO attach_preview_request;
   TargetCarrierSceneFrameRefDTO carrier_frame_selector;
   std::string candidate_lease_scope;
+  std::optional<PreviewToolPosition> preview_tool_position{};
 };
 
 /// Owner-private pick candidate loop. It shares Kernel planning and
@@ -201,6 +222,7 @@ struct PlacePlanningRequestDTO final {
   ResolvedSceneCandidatePreviewRequestDTO detach_preview_request;
   TargetCarrierSceneFrameRefDTO carrier_frame_selector;
   std::string candidate_lease_scope;
+  std::optional<PreviewToolPosition> preview_tool_position{};
 };
 
 struct PlannedPlaceDTO final {

@@ -544,36 +544,19 @@ CanonicalValue AttachmentPayload(const CarriedObjectAttachmentDTO& attachment,
       {"touch_body_roles", CanonicalValue(std::move(touch_roles))},
   };
   // Present only with a bound, so attachments without one keep their identity.
-  if (attachment.grasp_lost_check) {
-    const auto& check = *attachment.grasp_lost_check;
-    const std::string label = std::string(field) + ".grasp_lost_check";
-    CanonicalValue::Object check_value{
-        {"bound",
-         CanonicalValue(CanonicalValue::Object{
-             {"rotation_rad", Number(check.bound.rotation_rad,
-                                     label + ".rotation_rad", true)},
-             {"translation_m", Number(check.bound.translation_m,
-                                      label + ".translation_m", true)},
-         })},
+  if (attachment.on_grasp_lost && !attachment.on_grasp_lost->is_default()) {
+    const auto& response = *attachment.on_grasp_lost;
+    Require(response.valid(), std::string(field) + ".on_grasp_lost", ProblemKind::invalid_value);
+    CanonicalValue::Object fields{
+        {"raise_alarm", CanonicalValue(response.raise_alarm)},
+        {"set_key", response.set_key
+                        ? CanonicalValue(*response.set_key)
+                        : CanonicalValue(nullptr)},
+        {"stop_motion", CanonicalValue(response.stop_motion)},
     };
-    // Present only when not the defaults, so default attachments keep their
-    // identity.
-    if (check.on_grasp_lost && !check.on_grasp_lost->is_default()) {
-      const auto& response = *check.on_grasp_lost;
-      Require(response.valid(), label + ".on_grasp_lost", ProblemKind::invalid_value);
-      check_value.emplace_back(
-          "on_grasp_lost",
-          CanonicalValue(CanonicalValue::Object{
-              {"detach", CanonicalValue(response.detach)},
-              {"raise_alarm", CanonicalValue(response.raise_alarm)},
-              {"set_key", response.set_key
-                              ? CanonicalValue(*response.set_key)
-                              : CanonicalValue(nullptr)},
-              {"stop_motion", CanonicalValue(response.stop_motion)},
-          }));
-    }
-    result.emplace_back("grasp_lost_check",
-                        CanonicalValue(std::move(check_value)));
+    if (response.detach_on_overclose)
+      fields.emplace_back("detach_on_overclose", CanonicalValue(true));
+    result.emplace_back("on_grasp_lost", CanonicalValue(std::move(fields)));
   }
   return CanonicalValue(std::move(result));
 }

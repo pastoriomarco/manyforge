@@ -57,7 +57,7 @@ std::span<const std::uint8_t> Bytes(const float (&values)[N])
   return {reinterpret_cast<const std::uint8_t *>(values), sizeof(values)};
 }
 
-RawOutputs Run(int index)
+RawOutputs NetworkRun(int index)
 {
   RawOutputs run;
   run.dets = index == 0 ? Bytes(kDets0) : Bytes(kDets1);
@@ -139,7 +139,7 @@ TEST(RfDetrSegGeometry, TilesAndCropsMatchTheReference)
 TEST(RfDetrSegDecoder, StretchMatchesTheReference)
 {
   Decoder decoder(Config(Fit::Stretch));
-  const std::array runs{Run(0)};
+  const std::array runs{NetworkRun(0)};
   std::vector<Instance> out;
   ASSERT_EQ(decoder.Decode(runs, out), DecodeError::None);
   ExpectMatches(out, kStretch);
@@ -159,7 +159,7 @@ TEST(RfDetrSegDecoder, StretchMatchesTheReference)
 TEST(RfDetrSegDecoder, CenterCropMatchesTheReference)
 {
   Decoder decoder(Config(Fit::CenterCrop));
-  const std::array runs{Run(0)};
+  const std::array runs{NetworkRun(0)};
   std::vector<Instance> out;
   ASSERT_EQ(decoder.Decode(runs, out), DecodeError::None);
   ExpectMatches(out, kCenterCrop);
@@ -169,7 +169,7 @@ TEST(RfDetrSegDecoder, TilesDecodeAndMergeMatchTheReference)
 {
   Decoder decoder(Config(Fit::Tiles));
   ASSERT_EQ(decoder.placements().size(), 2u);
-  const std::array runs{Run(0), Run(1)};
+  const std::array runs{NetworkRun(0), NetworkRun(1)};
   std::vector<Instance> out;
   ASSERT_EQ(decoder.Decode(runs, out), DecodeError::None);
   ExpectMatches(out, kTiles);
@@ -213,19 +213,53 @@ TEST(RfDetrSegDecoder, Medium720UsesAllQueriesAndIgnoresTheNoObjectSlot)
   EXPECT_FALSE(out.front().mask.empty());
 }
 
+TEST(RfDetrSegDecoder, OneObjectIsReportedOnceAndCrossingObjectsStay)
+{
+  DecoderConfig config;
+  config.image_width = config.image_height = 32;
+  config.input_width = config.input_height = 32;
+  config.fit = Fit::Stretch;
+  config.num_classes = 2;
+  Decoder decoder(config);
+  const std::vector<float> dets(4 * 4, 0.5F);
+  std::vector<float> labels(4 * 3, -5.0F);
+  std::vector<float> masks(4 * 8 * 8, -1.0F);
+  const auto bar = [&](std::size_t query, std::size_t label, float logit, bool upright) {
+      labels[query * 3 + label] = logit;
+      for (std::size_t along = 0; along < 8; ++along) {
+        for (std::size_t across = 3; across < 5; ++across) {
+          masks[query * 64 + (upright ? along * 8 + across : across * 8 + along)] = 1.0F;
+        }
+      }
+    };
+  bar(0, 0, 1.0F, true);
+  bar(1, 1, 2.0F, true);  // the same object under another class, higher score
+  bar(2, 1, 0.5F, true);  // and once more under that class
+  bar(3, 1, 0.8F, false);  // another object lying across it
+  const auto bytes = [](const std::vector<float> & data) -> std::span<const std::uint8_t> {
+      return {reinterpret_cast<const std::uint8_t *>(data.data()), data.size() * sizeof(float)};
+    };
+  const std::array runs{RawOutputs{bytes(dets), bytes(labels), bytes(masks), 4, 3, 8, 8}};
+  std::vector<Instance> out;
+  ASSERT_EQ(decoder.Decode(runs, out), DecodeError::None);
+  ASSERT_EQ(out.size(), 2U);
+  EXPECT_EQ(out[0].query, 1U);
+  EXPECT_EQ(out[1].query, 3U);
+}
+
 TEST(RfDetrSegDecoder, WrongShapesAndRunCountAreTypedErrors)
 {
   Decoder decoder(Config(Fit::Tiles));
   std::vector<Instance> out;
-  const std::array one{Run(0)};
+  const std::array one{NetworkRun(0)};
   EXPECT_EQ(decoder.Decode(one, out), DecodeError::RunCount);
-  auto wrong = Run(1);
+  auto wrong = NetworkRun(1);
   wrong.label_slots = kClasses + 2;
-  const std::array shapes{Run(0), wrong};
+  const std::array shapes{NetworkRun(0), wrong};
   EXPECT_EQ(decoder.Decode(shapes, out), DecodeError::Shape);
-  auto many = Run(1);
+  auto many = NetworkRun(1);
   many.queries = kQueries + 1;
-  const std::array queries{Run(0), many};
+  const std::array queries{NetworkRun(0), many};
   EXPECT_EQ(decoder.Decode(queries, out), DecodeError::TooManyQueries);
   EXPECT_TRUE(out.empty());
 }

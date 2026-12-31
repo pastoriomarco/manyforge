@@ -173,6 +173,8 @@ bool gripper_request_matches_transport(
   const bool pneumatic =
       config.actuation_kind == core::GripperActuationKind::kPneumatic;
   const bool no_output = config.output_mode == core::GripperOutputMode::kNone;
+  if (request.part_held && (pneumatic || config.transport_kind != "ros_gripper_command"))
+    return false;
   if (pneumatic) {
     const std::string_view policy = no_output ? "no_output" : "output_delivery";
     if (!request.completion_policy.empty() &&
@@ -614,6 +616,10 @@ bool Ros2GripperCommandBackend::commit_ros_rebind_with(
       return false;
     for (const auto &entry : stage->entries) {
       entry.runtime->send_generation.store(0, std::memory_order_release);
+      entry.runtime->opening_known = false;
+      entry.runtime->band->Clear();
+      ++entry.runtime->revision;
+      core::NotifyComponentChange();
       // A known completed goal needs no old SDK handle after its owner joined.
       // Unknown or pending outcomes retain their exact old bundle.
       if (entry.runtime->goal_ros == entry.previous &&
@@ -730,16 +736,33 @@ Ros2GripperCommandBackend::create_ros_entities(
     (void)entities.command_matches->compare_exchange_strong(
         unobserved, initial_count, std::memory_order_acq_rel);
   }
-  if (!runtime->config.state_topic.empty() &&
-      (runtime->config.transport_kind == "isaac_joint_state_effort" ||
-       runtime->config.actuation_kind ==
-           core::GripperActuationKind::kPneumatic)) {
+  const bool raw_feedback = runtime->config.transport_kind == "isaac_joint_state_effort" ||
+                            runtime->config.actuation_kind == core::GripperActuationKind::kPneumatic;
+  const auto &local_topic = runtime->config.local_joint_states_topic;
+  if (!runtime->config.state_topic.empty() && (raw_feedback || !local_topic.empty())) {
+    using State = sensor_msgs::msg::JointState;
     const std::weak_ptr<GripperRuntime> weak_runtime = runtime;
     const auto gate = entities.callbacks_enabled;
+    // The ordinary callback group serializes this sample. Its publisher
+    // follows the subscription through transport replacement and teardown.
+    rclcpp::Publisher<State>::SharedPtr local;
+    std::shared_ptr<State> sample;
+    if (!local_topic.empty()) {
+      if (local_topic == runtime->config.state_topic)
+        throw std::invalid_argument("the gripper cannot forward joint states to its input");
+      local = owner->retain_entity(node->create_publisher<State>(
+          local_topic, rclcpp::SensorDataQoS().keep_last(1)));
+      sample = std::make_shared<State>();
+      sample->name = {runtime->config.state_joint_name};
+      sample->position.resize(1);
+    }
+    rclcpp::QoS qos = rclcpp::SystemDefaultsQoS();
+    if (!raw_feedback) qos = rclcpp::SensorDataQoS().keep_last(1);
     entities.joint_state_sub =
-        node->create_subscription<sensor_msgs::msg::JointState>(
-            runtime->config.state_topic, rclcpp::SystemDefaultsQoS(),
-            [weak_runtime, gate](const sensor_msgs::msg::JointState::SharedPtr msg) {
+        node->create_subscription<State>(
+            runtime->config.state_topic, qos,
+            [weak_runtime, gate, local, raw_feedback, clock = node->get_clock(),
+             sample](const State::SharedPtr msg) {
               if (gate && !gate->load(std::memory_order_acquire)) return;
               const auto runtime = weak_runtime.lock();
               if (!runtime || !msg) {
@@ -750,6 +773,18 @@ Ros2GripperCommandBackend::create_ros_entities(
                 return;
               }
               const auto position = position_for_joint(*msg, observed_joint);
+              // Isaac stamps the articulation in simulation time. The arm TF
+              // and depth frames use host time. Never refresh from a target
+              // or timer, and never turn raw Isaac state into action feedback.
+              const auto forward = [&] {
+                if (!local || !position || msg->name.size() != msg->position.size() ||
+                    std::count(msg->name.begin(), msg->name.end(), observed_joint) != 1)
+                  return;
+                sample->position.front() = *position;
+                local->publish(*sample);
+              };
+              if (local) sample->header.stamp = clock->now();
+              if (!raw_feedback) return forward();
               std::uint64_t command_id = 0;
               std::chrono::steady_clock::time_point observed_at{};
               // Liveness: lock-free, no allocation.
@@ -776,6 +811,7 @@ Ros2GripperCommandBackend::create_ros_entities(
                 command_id = runtime->command_id;
                 observed_at = *runtime->observed_at;
               }
+              forward();
               // The signal recorder's gripper row: a fixed copy, written only
               // when position, effort or command changed (OD-550 (4)).
               if (runtime->signal_section) {
@@ -926,9 +962,10 @@ void Ros2GripperCommandBackend::configure_gripper_action(
   }
   auto runtime = std::make_shared<GripperRuntime>();
   runtime->config = std::move(config);
-  if (runtime->config.signal_recorder && !runtime->config.transport_kind.empty())
+  if (runtime->config.signal_recorder && runtime->config.feedback_rate_hz &&
+      !runtime->config.transport_kind.empty())
     runtime->signal_section = runtime->config.signal_recorder->ConfigureGripper(
-        gripper_id, runtime->config.feedback_rate_hz);
+        gripper_id, *runtime->config.feedback_rate_hz);
   runtime->lifecycle_timeout_ns = lifecycle_timeout_ns;
   runtime->ros = std::make_shared<RosEntities>(create_ros_entities(resources_.load(), runtime));
   runtime->generation =
@@ -956,6 +993,9 @@ void Ros2GripperCommandBackend::configure_gripper_action(
       // Preserve the exact same-component journal binding across an internal
       // ROS reconfiguration; prior goal slots retain their captured hook.
       std::lock_guard runtime_lock(replaced_runtime->mutex);
+      // Readers pinned before the executor starts retain this same target.
+      runtime->band = replaced_runtime->band;
+      runtime->band->Clear();
       runtime->late_cancel_engine_identity = replaced_runtime->late_cancel_engine_identity;
       runtime->late_cancel_journal_hook = replaced_runtime->late_cancel_journal_hook;
       // Its admission too (under the authority lock held here).
@@ -1275,9 +1315,47 @@ void Ros2GripperCommandBackend::on_gripper_result(
     } else {
       switch (result.code) {
       case rclcpp_action::ResultCode::SUCCEEDED:
-        if (runtime_config.completion_policy == "driver_result" ||
-            runtime_config.completion_policy == "dwell_elapsed" ||
-            (result.result && result.result->reached_goal)) {
+        // Preserve the deployment window's driver_result path on legacy steps.
+        if (runtime->part_held || (result.result && result.result->stalled &&
+                                   !runtime_config.grasp_stall_window)) {
+          const auto &range = runtime->part_held;
+          if (!reported_position || result.result->state.position.size() != 1U) {
+            runtime->state = "failed";
+            runtime->failure = core::MakeError(core::error_codes::kGripperFeedbackUnavailable);
+          } else if (range && range->contains(*reported_position) &&
+                     (runtime_config.simulate_part_held
+                          ? result.result->reached_goal && !result.result->stalled
+                          : result.result->stalled && !result.result->reached_goal)) {
+            runtime->accepted_grip = core::AcceptedGripDTO{*range, clock_.now()};
+            runtime->band->Accept(command_id, *runtime->accepted_grip);
+            if (runtime_config.simulate_part_held)
+              add_unique_evidence(runtime->evidence, "mock_part_held_simulated");
+            runtime->state = "completed";
+            runtime->progress = 1.0;
+            runtime->failure.reset();
+          } else {
+            link::ErrorDetailsGripperOpeningT details;
+            details.target_position = runtime->target_position;
+            details.actual_position = *reported_position;
+            details.angular = runtime->actuation_kind == "angular";
+            auto reason = core::ErrorReason::gripper_stopped_short;
+            if (range) {
+              details.min_position = range->min_position;
+              details.max_position = range->max_position;
+              if (*reported_position < range->min_position)
+                reason = core::ErrorReason::gripper_opening_below_range;
+              else if (*reported_position > range->max_position)
+                reason = core::ErrorReason::gripper_opening_above_range;
+              else
+                reason = core::ErrorReason::gripper_no_contact;
+            }
+            runtime->state = "failed";
+            runtime->failure = core::MakeError(core::error_codes::kGripperPartNotHeld, reason,
+                                               std::move(details));
+          }
+        } else if (runtime_config.completion_policy == "driver_result" ||
+                   runtime_config.completion_policy == "dwell_elapsed" ||
+                   (result.result && result.result->reached_goal)) {
           runtime->state = "completed";
           runtime->progress = 1.0;
           runtime->failure.reset();
@@ -1650,6 +1728,14 @@ void Ros2GripperCommandBackend::invalidate_runtime_commands(
       lifecycle_handle = runtime->lifecycle_handle;
       runtime->lifecycle_handle.reset();
       ++runtime->lifecycle_schedule_generation;
+      // Stop fences the action generation even for an idle gripper.
+      // Keep only an already settled grip, including on repeated Stops.
+      if (reason != core::GripperInvalidationReason::kStop ||
+          status_state_locked(*runtime) == core::GripperCommandState::kExecuting) {
+        runtime->opening_known = false;
+        runtime->band->Clear();
+        runtime->accepted_grip.reset();
+      }
       runtime->generation =
           next_gripper_generation_.fetch_add(1, std::memory_order_relaxed);
       runtime->send_generation.store(runtime->generation, std::memory_order_release);
@@ -2019,6 +2105,10 @@ Ros2GripperCommandBackend::disable_lifecycle_gripper_until(
     runtime->motion_admission_blocked = true;
     ++runtime->authority_generation;
     ++runtime->lifecycle_generation;
+    runtime->opening_known = false;
+    runtime->band->Clear();
+    ++runtime->revision;
+    core::NotifyComponentChange();
     if (!runtime->executing && !runtime->goal_accepted &&
         !runtime->active_goal_handle) {
       immediate = Ros2GripperLifecycleResult{true, true, std::nullopt};
@@ -2545,6 +2635,7 @@ core::Result<void> Ros2GripperCommandBackend::validate_gripper_command(
   const double max_effort = request.max_effort.value_or(0.0);
   if (request.gripper_id.empty() || !std::isfinite(request.target_position) ||
       !std::isfinite(request.duration_s) || !std::isfinite(max_effort) ||
+      (request.part_held && !request.part_held->valid_for(request.target_position, 0.0)) ||
       request.duration_s < 0.0 ||
       !std::isfinite(request.completion_timeout_s) ||
       request.completion_timeout_s <= 0.0) {
@@ -2560,6 +2651,8 @@ core::Result<void> Ros2GripperCommandBackend::validate_gripper_command(
       return rejected(core::ErrorReason::gripper_not_configured);
     }
     runtime = configured->second;
+    if (request.part_held && !runtime->config.has_opening_source)
+      return core::Result<void>::Err(core::MakeError(core::error_codes::kGripperFeedbackUnavailable));
     if (runtime->admission_blocked) {
       return rejected(core::ErrorReason::gripper_command_not_authorized);
     }
@@ -2630,6 +2723,7 @@ core::GripperCommandResultDTO Ros2GripperCommandBackend::command_gripper(
   const double max_effort = request.max_effort.value_or(0.0);
   if (request.gripper_id.empty() || !std::isfinite(request.target_position) ||
       !std::isfinite(request.duration_s) || !std::isfinite(max_effort) ||
+      (request.part_held && !request.part_held->valid_for(request.target_position, 0.0)) ||
       request.duration_s < 0.0 ||
       !std::isfinite(request.completion_timeout_s) ||
       request.completion_timeout_s <= 0.0) {
@@ -2665,6 +2759,8 @@ core::GripperCommandResultDTO Ros2GripperCommandBackend::command_gripper(
       return rejected_gripper_command(core::MakeError(core::error_codes::kGripperNotConfigured));
     }
     runtime = it->second;
+    if (request.part_held && !runtime->config.has_opening_source)
+      return rejected_gripper_command(core::MakeError(core::error_codes::kGripperFeedbackUnavailable));
     if (runtime->admission_blocked) {
       return rejected_gripper_command(core::MakeError("gripper_command_not_authorized"));
     }
@@ -2775,6 +2871,9 @@ core::GripperCommandResultDTO Ros2GripperCommandBackend::command_gripper(
       next_gripper_generation_.fetch_add(1, std::memory_order_relaxed);
   std::shared_ptr<RosEntities> prior_goal_ros;
   // Called under runtime->mutex only before an SDK send has happened.
+  const double drive_target = runtime_config.simulate_part_held && request.part_held
+                                  ? request.part_held->expected_position
+                                  : request.target_position;
   const auto owner_closed_before_send = [&]() {
     if (!runtime->executing || runtime->command_id != command_id ||
         runtime->generation != generation)
@@ -2877,11 +2976,14 @@ core::GripperCommandResultDTO Ros2GripperCommandBackend::command_gripper(
     runtime->stop_lets_goal_finish = false;
     runtime->start_position = start_position;
     runtime->current_position = start_position;
-    runtime->target_position = request.target_position;
+    runtime->target_position = drive_target;
     runtime->duration_s = request.duration_s;
     runtime->wait_for_duration = request.wait_for_duration;
     runtime->controller_done = false;
     runtime->max_effort = request.max_effort;
+    runtime->opening_known = runtime_config.has_opening_source;
+    runtime->part_held = request.part_held;
+    runtime->accepted_grip.reset();
     runtime->started_at_ns = clock_.now();
     runtime->deadline_at_ns.reset();
     runtime->delivered_at_ns.reset();
@@ -3110,7 +3212,7 @@ core::GripperCommandResultDTO Ros2GripperCommandBackend::command_gripper(
   // One finger joint; an empty effort leaves the controller's configured
   // max_effort (used only when it claims a max_effort_interface).
   GripperCommand::Goal goal;
-  goal.command.position = {request.target_position};
+  goal.command.position = {drive_target};
   if (request.max_effort.has_value()) {
     goal.command.effort = {max_effort};
   }
@@ -3855,6 +3957,11 @@ Ros2GripperCommandBackend::GripperStatusChange Ros2GripperCommandBackend::status
                                 runtime.observed_position.has_value()
                             ? runtime.observed_position
                             : runtime.current_position;
+  if (runtime.part_held) {
+    if (runtime.accepted_grip && change.state == core::GripperCommandState::kCompleted)
+      change.grasp_confirmed = true;
+    return change;
+  }
   if (runtime.config.grasp_stall_window && change.state == core::GripperCommandState::kCompleted &&
       position.has_value())
     change.grasp_confirmed = *position >= runtime.config.grasp_stall_window->min_position &&
@@ -3885,6 +3992,9 @@ void Ros2GripperCommandBackend::note_status_change_locked(GripperRuntime &runtim
   // position sample) adds nothing. Nothing is dropped: the recording
   // thread drains the ring right after its locks are released.
   ++runtime.revision;
+  if (runtime.band->generation() != runtime.command_id ||
+      status_state_locked(runtime) == core::GripperCommandState::kFailed)
+    runtime.band->Clear();
   auto change = status_change_locked(runtime);
   // OD-499 (57) F11: the Kernel's pass reads this status (and an executing
   // command's progress): the host's lane runs on a change of it and while a
@@ -3961,6 +4071,40 @@ Ros2GripperCommandBackend::RuntimeStatusFlush::~RuntimeStatusFlush() {
   if (--status_flush_depth == 0 && runtime != nullptr) drain_status_changes(*runtime);
 }
 
+std::shared_ptr<const GripperOpeningBand>
+Ros2GripperCommandBackend::opening_band(const std::string &gripper_id) const {
+  std::lock_guard lock(gripper_map_mutex_);
+  const auto it = grippers_.find(gripper_id);
+  if (it == grippers_.end() ||
+      it->second->config.actuation_kind != core::GripperActuationKind::kPositionCommanded)
+    return {};
+  return it->second->band;
+}
+
+std::optional<std::uint64_t>
+Ros2GripperCommandBackend::held_command(const std::string &gripper_id) const {
+  std::shared_ptr<GripperRuntime> runtime;
+  {
+    std::lock_guard lock(gripper_map_mutex_);
+    const auto it = grippers_.find(gripper_id);
+    if (it == grippers_.end()) return std::nullopt;
+    runtime = it->second;
+  }
+  std::lock_guard lock(runtime->mutex);
+  if (runtime->admission_blocked || !runtime->opening_known)
+    return std::nullopt;
+  const auto state = status_state_locked(*runtime);
+  if (state == core::GripperCommandState::kCompleted ||
+      state == core::GripperCommandState::kIdle) {
+    if (runtime->accepted_grip && runtime->command_id &&
+        runtime->band->generation() == runtime->command_id)
+      return runtime->command_id;
+    if (runtime->accepted_grip)
+      return std::nullopt;
+  }
+  return 0;
+}
+
 core::GripperCommandStatusDTO Ros2GripperCommandBackend::get_gripper_status(
     const std::string &gripper_id) const {
   const StatusFlush status_flush(*this);  // OD-422 (1)
@@ -4028,6 +4172,13 @@ core::GripperCommandStatusDTO Ros2GripperCommandBackend::get_gripper_status(
   const auto terminal_position = status.observed_position.has_value()
                                      ? status.observed_position
                                      : runtime->current_position;
+  if (runtime->part_held) {
+    if (status.state == core::GripperCommandState::kCompleted ||
+        (status.state == core::GripperCommandState::kIdle &&
+         runtime->band->generation() == runtime->command_id))
+      status.accepted_grip = runtime->accepted_grip;
+    return status;
+  }
   if (runtime->config.grasp_stall_window &&
       status.state == core::GripperCommandState::kCompleted &&
       terminal_position.has_value()) {

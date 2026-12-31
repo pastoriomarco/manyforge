@@ -4,16 +4,16 @@
     "deployment_present": true,
     "program_present": true
   },
-  "description": "Isaac Sim UR10e example of a lost grasp: the cheese-box pose source reports the loss and a node-level Fallback recovers. Run the Program, then drop the part in Isaac to see the recovery.",
+  "description": "In Isaac Sim, run the UR10e Program and pull the box out of the closed fingers during a carry. The Robotiq gripper reports loss when its opening leaves the held range. The arm stops. Recovery checks whether the box is free, opens and detaches it if still carried by this gripper, then moves to the safe pose.",
   "members": {
-    "deployment.yaml": "sha256:ba6c12e2d3ad47b00064725f12e34d08ed9d06170ff6c2324cfd6436a863669d",
-    "program.yaml": "sha256:893f6514d72c63b51fe7cb59f52e99c3778b56a5e98abf6369bd0410d810d5b1"
+    "deployment.yaml": "sha256:63eab8204c4166151f23e3da79169341b7e47ff5089755b8767b5633b2d05b7d",
+    "program.yaml": "sha256:99a2ba437d6b3da0118aae6662d35827cc6e9dfbba410ac0391f79dad1d43bce"
   },
   "name": "sim_ur10e_grasp_lost_recovery",
   "saved_status": {
-    "checked_content_digest": "sha256:959acb99221adeb34b0157bfa3a6484e7eaca78ea43a9f70233dc40ba3628f21",
+    "checked_content_digest": "sha256:bcbc9f60a9ceb40984207b94180bfcac8b45973cb24f4f598cf939d5b7e5db82",
     "last_known_status": "unknown",
-    "manyforge_version": "0.5.0"
+    "manyforge_version": "0.5.1"
   },
   "scenario_id": "sim_ur10e_grasp_lost_recovery",
   "source_snapshot": {

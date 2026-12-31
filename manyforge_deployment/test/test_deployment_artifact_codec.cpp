@@ -1,4 +1,5 @@
 #include <gtest/gtest.h>
+#include <manyforge_deployment/io_signal_catalog.hpp>
 #include <manyforge_core/types/typed_error.hpp>
 
 #include <algorithm>
@@ -661,6 +662,47 @@ CanonicalValue authored_gripper_field(const CanonicalValue &value,
                                  : authored_gripper_field(item, field, replacement, remove_field));
   }
   return CanonicalValue(std::move(fields));
+}
+
+TEST(DeploymentArtifactCodec, OnlyPositionGrippersGainTheSystemGraspLevel) {
+  for (const std::string_view kind : {"pneumatic", "position_commanded"}) {
+    const auto fixture = test::make_lite_gripper_only_retention_fixture({}, kind);
+    auto graph = fixture.qualified.deployment().graph().graph();
+    const auto binding = std::find_if(graph.control_bindings.begin(), graph.control_bindings.end(),
+        [](const auto &b) { return b.capability_id.value() == kGripperCommandCapabilityId; });
+    ASSERT_NE(binding, graph.control_bindings.end());
+    const auto compiled = ResolveCompiledIoSignalCatalog(graph);
+    ASSERT_TRUE(compiled.ok());
+    const auto count = [&](std::string_view role) {
+      return std::count_if(compiled.value().begin(), compiled.value().end(), [&](const auto &r) {
+        return r.provider.profile == kSystemCarriedObjectProfile && r.resource_role_id.value() == role;
+      });
+    };
+    EXPECT_EQ(count(kCarriedObjectLostResourceRole), 1);
+    EXPECT_EQ(count(kWorkpieceGraspedResourceRole), kind == "position_commanded" ? 1 : 0);
+    if (kind != "pneumatic") continue;
+    const std::string name(kWorkpieceGraspedResourceRole);
+    core::JsonObjectDTO sensor{
+      {"controllable_component_id", core::JsonValueDTO{binding->controllable_component_id.value()}},
+      {"command_target_id", core::JsonValueDTO{binding->command_target_id.value()}},
+      {"resource_role_id", core::JsonValueDTO{name}},
+      {"signal_name", core::JsonValueDTO{name}},
+      {"source_id", core::JsonValueDTO{std::string("sensor.source")}},
+      {"value_type", core::JsonValueDTO{std::string("bool")}},
+      {"direction", core::JsonValueDTO{std::string("input")}},
+      {"update_mode", core::JsonValueDTO{std::string("change_only")}},
+      {"transition_capability", core::JsonValueDTO{std::string("sampled_only")}},
+      {"freshness",
+       core::JsonValueDTO{
+           core::JsonObjectDTO{{"mode", core::JsonValueDTO{std::string("provider_validity")}}}}},
+      {"provider",
+       core::JsonValueDTO{core::JsonObjectDTO{{"profile", core::JsonValueDTO{std::string("mock")}},
+                           {"initial_value", core::JsonValueDTO{false}},
+                           {"ingress_depth", core::JsonValueDTO{4.0}}}}}};
+    graph.runtime_units.front().configuration["io_signals"] =
+        core::JsonValueDTO{core::JsonValueDTO::Array{core::JsonValueDTO{std::move(sensor)}}};
+    EXPECT_TRUE(ResolveCompiledIoSignalCatalog(graph).ok());
+  }
 }
 
 TEST(DeploymentArtifactCodec, RosGripperDwellPreservesDraftAndRetainedBoundaries) {

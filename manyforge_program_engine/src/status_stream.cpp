@@ -81,7 +81,7 @@ namespace cat = lk::catalog;
 /// alone for its comparison and then the message, each a new message of the
 /// one encoder: the copies are made again right after each Begin (Recopy).
 /// Each set's count is fixed by the run's image and reserved at its opening
-/// (kErrorCopies, the offers' and the outcome's per leaf): Add never grows.
+/// (cycle, leaves and retained audit rows): Add never grows.
 class ErrorCopies {
  public:
   void Reserve(const std::size_t count) { entries_.reserve(count); }
@@ -506,6 +506,15 @@ class StatusView {
       c.capture_bytes += capture.node_policies.data[i].instance_id.size();
     for (std::size_t i = 0U; i < capture.owner_identities.size; ++i)
       c.capture_bytes += capture.owner_identities.data[i].application_start_id.size();
+    // Every target joint has a resource. Count all roles of a target
+    // together, since the planner can command the whole group.
+    if (o.setup_.target_bindings != nullptr)
+      for (const auto *binding : *o.setup_.target_bindings) {
+        std::size_t count = 0U;
+        for (const auto *role : *binding->resource_role_bindings())
+          count += role->resource_ids()->size();
+        c.target_joints = std::max(c.target_joints, count);
+      }
     c.error_bytes = o.error_bytes_;
     return c;
   }
@@ -900,7 +909,7 @@ class StatusView {
 
   /// The audit events after `after` (all: nullopt), oldest first; `last`:
   /// the newest event's revision.
-  [[nodiscard]] static lk::Seq<lk::P2AuditEventIn> Audit(Build &b, const RunOwner &o,
+  [[nodiscard]] static lk::Seq<lk::P2AuditEventIn> Audit(Build &b, si::ErrorCopies &copies, const RunOwner &o,
                                                        const std::optional<std::uint64_t> after,
                                                        std::optional<std::uint64_t> &last) {
     std::size_t first = 0U;
@@ -912,7 +921,8 @@ class StatusView {
     for (std::size_t i = 0U; i < count; ++i) {
       const AuditEvent &event = o.audit_[first + i];
       rows[i].event_revision = event.event_revision;
-      rows[i].facts = AuditFactsIn(b.arena, event);
+      const auto *error = event.error();
+      rows[i].facts = AuditFactsIn(b.arena, event, error != nullptr ? si::Whole(b, copies, *error) : nullptr);
     }
     last = o.audit_.empty() ? after : std::optional<std::uint64_t>(o.audit_.back().event_revision);
     return {rows, count};
@@ -1967,7 +1977,8 @@ inline constexpr std::size_t kAuditFactsBytes = std::max(
     {cat::kMinWireBytesP2AuditRecoveryActionApplied, cat::kMinWireBytesP2AuditHaltResumed,
      cat::kMinWireBytesP2AuditManualResultStaged, cat::kMinWireBytesP2AuditOperatorChoiceAnswered,
      cat::kMinWireBytesP2AuditHeldFailureResolutionRefused, cat::kMinWireBytesP2AuditMockSimulation,
-     cat::kMinWireBytesP2AuditRuntimeControlsReset, cat::kMinWireBytesP2AuditNodeRetry});
+     cat::kMinWireBytesP2AuditRuntimeControlsReset, cat::kMinWireBytesP2AuditNodeRetry,
+     cat::kMinWireBytesP2AuditMotionFailed});
 /// One Make of one `In`: its bytes and its alignment's padding.
 template <class In>
 inline constexpr std::size_t kMade = sizeof(In) + alignof(In) - 1U;
@@ -1975,7 +1986,8 @@ inline constexpr std::size_t kAuditFactsViews =
     std::max({kMade<lk::P2AuditRecoveryActionAppliedIn>, kMade<lk::P2AuditHaltResumedIn>,
               kMade<lk::P2AuditManualResultStagedIn>, kMade<lk::P2AuditOperatorChoiceAnsweredIn>,
               kMade<lk::P2AuditHeldFailureResolutionRefusedIn>, kMade<lk::P2AuditMockSimulationIn>,
-              kMade<lk::P2AuditRuntimeControlsResetIn>, kMade<lk::P2AuditNodeRetryIn>});
+              kMade<lk::P2AuditRuntimeControlsResetIn>, kMade<lk::P2AuditNodeRetryIn>,
+              kMade<lk::P2AuditMotionFailedIn>});
 [[nodiscard]] constexpr std::size_t PerWire(const std::size_t views, const std::size_t wire) {
   return (views + wire - 1U) / wire;
 }
@@ -2178,6 +2190,12 @@ struct Plan {
         .Make<lk::P2RetryCountChangeIn>(leaves)
         .Make<lk::P2AuditEventIn>(kAuditRows, cat::kElementBytesP2RuntimeControlsAudit + kAuditFactsBytes)
         .Views(kAuditRows * kAuditFactsViews)
+        // Each retained move failure carries its whole typed error.
+        .Each<lk::LinkErrorIn>(kAuditRows, c.error_bytes)
+        .Each<lk::RejectedPoseIn>(kAuditRows, cat::RejectedPoseMaxWireBytes(
+            cat::RuntimeCapacities{.target_joints = c.target_joints}))
+        .Each<lk::RejectedJointPositionsIn>(kAuditRows)
+        .Make<std::string_view>(kAuditRows * c.target_joints, 0U, kAuditRows)
         .Content(kAuditRows)
         // The delta's removed ranks.
         .Wire(2U * kVector + (leaves + waits) * cat::kElementBytesP2RunChangesRunningSinceRemoved)
@@ -2258,6 +2276,7 @@ struct StatusStream::State {
   si::ErrorCopies outcome_copies;
   /// The motion marks' miss errors (one per leaf).
   si::ErrorCopies mark_copies;
+  si::ErrorCopies audit_copies;
   std::uint64_t sequence{0U};
   lk::EncodeError refused{lk::EncodeError::kNone};
   si::Baseline base;
@@ -2301,6 +2320,7 @@ struct StatusStream::State {
     offer_copies.Clear();
     outcome_copies.Clear();
     mark_copies.Clear();
+    audit_copies.Clear();
     refused = lk::EncodeError::kNone;
     si::Pending &p = pending;
     p.cycle = false;
@@ -2443,7 +2463,7 @@ struct StatusStream::State {
         }
         p.retry_rows = {rows, count};
       }
-      p.audit_rows = StatusView::Audit(b, o, full ? std::nullopt : base.audit_last, p.audit_last);
+      p.audit_rows = StatusView::Audit(b, audit_copies, o, full ? std::nullopt : base.audit_last, p.audit_last);
     }
     // Offers and questions: when `offer_revision` or the shown set moved.
     p.offer_revision = StatusView::OfferRevision(o);
@@ -2553,6 +2573,7 @@ struct StatusStream::State {
       return;
     StatusView::Open(tables, *owner);
     ReserveLeaves(StatusView::LeafCount(*owner), p.since_ranks, p.wait_ranks, p.offer_entries);
+    audit_copies.Reserve(si::kAuditRows);
     offer_copies.Reserve(StatusView::LeafCount(*owner));
     mark_copies.Reserve(StatusView::LeafCount(*owner));
     outcome_copies.Reserve(si::kOutcomeErrors(StatusView::LeafCount(*owner)));
@@ -2703,6 +2724,7 @@ std::span<const std::uint8_t> StatusStream::Snapshot(const CycleOwner &cycle) {
   s.offer_copies.Recopy(*s.encoder);
   s.outcome_copies.Recopy(*s.encoder);
   s.mark_copies.Recopy(*s.encoder);
+  s.audit_copies.Recopy(*s.encoder);
   const auto root = lk::Encode(*s.encoder, frame);
   const auto bytes = s.encoder->Finish(root, lk::P2FrameIdentifier());
   if (bytes.empty())
@@ -2827,6 +2849,7 @@ std::span<const std::uint8_t> StatusStream::Encode() {
   s.offer_copies.Recopy(*s.encoder);
   s.outcome_copies.Recopy(*s.encoder);
   s.mark_copies.Recopy(*s.encoder);
+  s.audit_copies.Recopy(*s.encoder);
   const auto root = lk::Encode(*s.encoder, frame);
   const auto bytes = s.encoder->Finish(root, lk::P2FrameIdentifier());
   if (bytes.empty())

@@ -64,7 +64,7 @@ def _seal(payload: dict) -> dict:
             (
                 CONTENT_IDENTITY_PREFIX,
                 b"manyforge-source-model-projection-semantic",
-                b"manyforge.source_model_projection.v4",
+                b"manyforge.source_model_projection.v5",
                 canonical_json_bytes(semantic),
             )
         )
@@ -74,7 +74,7 @@ def _seal(payload: dict) -> dict:
 
 def _projection() -> dict:
     return _seal({
-        "schema_version": "manyforge.source_model_projection.v4",
+        "schema_version": "manyforge.source_model_projection.v5",
         "cell_id": "cell-a",
         "retained_bundle_id": "bundle.1",
         "graph_revision": "graph.1",
@@ -141,6 +141,9 @@ def _projection() -> dict:
                 "model_role_id": "arm_model",
                 "source_model_name": "lite6",
                 "source_robot_name": "lite6",
+                "collision_bodies": [
+                    {"collision_body_role_id": "arm_body", "source_link_names": ["link2", "link1"]}
+                ],
                 "srdf_end_effectors": [
                     {
                         "source_end_effector_name": "lite_gripper",

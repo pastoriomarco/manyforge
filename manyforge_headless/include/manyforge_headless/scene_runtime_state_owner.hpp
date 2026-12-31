@@ -242,45 +242,11 @@ struct SceneRuntimePoseDistance final {
   double rotation_rad{};
 };
 
-/// One actual attachment holder, including its ManyForge target and validated
-/// model gripper base link.
-struct SceneRuntimePoseHolder final {
-  manyforge::core::ControllableComponentId controllable_component_id;
-  manyforge::core::CommandTargetId command_target_id;
-  std::string gripper_link;
-  friend bool operator==(const SceneRuntimePoseHolder &,
-                         const SceneRuntimePoseHolder &) = default;
-};
-
-/// Rigid body used as the relative observation reference.
-struct SceneRuntimeMeasuredBody final {
-  std::string entity;
-  std::string link;
-  friend bool operator==(const SceneRuntimeMeasuredBody &,
-                         const SceneRuntimeMeasuredBody &) = default;
-};
-
-/// Read-only offset facts exposed beside the matching live pose-source row.
-/// `measured_against` is either a measured body or the literal "cell frame".
-struct SceneRuntimePoseMeasurement final {
-  std::optional<SceneRuntimePoseHolder> holder;
-  std::variant<std::string, SceneRuntimeMeasuredBody> measured_against;
-  std::optional<std::string> source_header_frame_id;
-  manyforge::core::ComponentSceneFrameRefDTO frame;
-  manyforge::core::Pose3DTO current_offset;
-  std::optional<manyforge::core::Pose3DTO> baseline_offset;
-  std::optional<SceneRuntimePoseDistance> drift;
-
-  friend bool operator==(const SceneRuntimePoseMeasurement &,
-                         const SceneRuntimePoseMeasurement &) = default;
-};
-
 struct SceneRuntimePoseApplicationResult final {
   SceneRuntimePoseApplicationStatus status;
   std::optional<manyforge::core::RequestKey> scene_request_key;
   std::optional<manyforge::core::ProjectionRevisionDTO> projection_revision;
   std::optional<manyforge::core::SceneUpdateStatusDTO> update_status;
-  std::optional<SceneRuntimePoseMeasurement> pose_measurement;
 
   [[nodiscard]] bool valid() const noexcept;
   friend bool operator==(const SceneRuntimePoseApplicationResult &,
@@ -428,8 +394,11 @@ struct PoseSessionObservationResult final {
   std::optional<PoseObservationReplay> replay;
 };
 
-/// The observer sessions, replays and provider origins read in one hold.
+/// The owner state with the observer sessions, replays and provider origins,
+/// read in one hold: a source's latest observation and its replay belong
+/// together.
 struct PoseSessionState final {
+  SceneRuntimeStateSnapshot owner;
   std::map<std::string, PoseObserverSession> sessions;
   std::map<PoseObservationKey, PoseObservationReplay> replays;
   std::map<PoseObservationKey, manyforge::core::SceneObjectProviderEvidenceDTO>
@@ -451,7 +420,6 @@ struct SceneRuntimeRead final {
   std::uint64_t read_sequence{};
   SceneRuntimeChangeMark change;
   SceneRuntimeStateSnapshot snapshot;
-  std::map<PoseObservationKey, PoseObservationReplay> measured_replays;
   std::vector<ConfiguredJointStateSource> joint_states;
 };
 

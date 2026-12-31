@@ -80,6 +80,12 @@ enum OperatorAlarmAttentionSchema : ubyte { v4 (json: "manyforge.operator_alarm_
 
 // --- Pick / place --------------------------------------------------------
 /// Consumer ECH:812 (exact 11). Producers PYM:3140, ENA:3503.
+table VerticalPlane {
+  include_straight_down:bool;
+  max_roll_deg:double;
+  roll_step_deg:double;
+}
+
 table PickSynthesis {
   pick_offset_envelope:PickOffsetEnvelope (required);
   approach_offset_envelope:PickOffsetEnvelope (required);
@@ -92,6 +98,7 @@ table PickSynthesis {
   min_tcp_z_m:double = null (nullable);
   maximum_candidate_count:ulong;
   search_strategy:PickSearchStrategy;
+  vertical_plane:VerticalPlane (nullable);
 }
 /// Consumer ECH:847 (exact 8, 9 with `selected_runtime_object_id`).
 /// Producers PYM:3223, ENA:3751.
@@ -644,9 +651,10 @@ table ResolveAttachActiveTcpCommand {
 table ReadActiveTcpCommand {
   ordered:bool = null (omittable);
 }
-/// ECH:1753 (root exact 3; internal). Producer ECO:1883.
+/// Internal. Only a verified Program Reset scene reload sets scene_reloaded.
 table ResetActiveTcpCommand {
   attribution:RequestAttribution (required);
+  scene_reloaded:bool = null (omittable);
 }
 /// ECH:1763 (root exact 3). Producers PYX:720, ENA:638/805/1050/1215/1305, EEL:308.
 /// The engine's Mock script rides beside it on its L1 row (l1_values.fbs
@@ -702,6 +710,21 @@ table ApplyOperationRecoveryCommand {
   operation_id:ulong;
   expected_operation_revision:ulong;
   request:OperationRecoveryRequest (required);
+}
+/// Retires the ownership of an ended operation: no motion, no Reset, no fault
+/// clearance.
+table CloseOperationCommand {
+  operation_id:ulong;
+  expected_operation_revision:ulong;
+  request_key:string (required);
+  principal_id:string (required);
+  /// The assessment revision the sender decided on, compared exactly when
+  /// present. Required while the operation is `intervention_required`, and
+  /// always sent before an automatic retry.
+  expected_assessment_revision:ulong = null (omittable);
+  expected_control_command_epoch:ulong;
+  expected_execution_id:ulong;
+  reason:string (required);
 }
 /// ECH:1931 (root exact 3). Producer PYX:1249.
 table GetRuntimeScaleControlCommand {
@@ -923,7 +946,8 @@ union Command {
   cell_admission_release:CellAdmissionReleaseCommand,
   cell_admission_recovery_receipt:CellAdmissionRecoveryReceiptCommand,
   cell_admission_publish_operator_alarm_attention:CellAdmissionPublishOperatorAlarmAttentionCommand,
-  mark_signal_recording:MarkSignalRecordingCommand
+  mark_signal_recording:MarkSignalRecordingCommand,
+  close_operation:CloseOperationCommand
 }
 
 /// The execution command socket request (execution-command.sock,
@@ -935,7 +959,7 @@ union Command {
 /// (manyforge_headless/include/manyforge_headless/gateway_core.hpp:122).
 /// path "hot": the urgent-control links carry stop, halt and cell_stop in it
 /// (urgent_control.fbs, OD-541).
-table ExecutionCommand (schema_version: "2", json_api_version: "manyforge.execution_command.v6",
+table ExecutionCommand (schema_version: "3", json_api_version: "manyforge.execution_command.v6",
                         request_bytes: "1048576", path: "hot") {
   /// OD-470 (j): the link's schema version (one request per packet, no Hello,
   /// as P3 and M3); a request of another version is answered

@@ -117,7 +117,7 @@ function parseCollisionBodyTarget(value: unknown, path: string): ComponentCollis
 function parseProfileFacts(value: unknown, path: string): ComponentProfileFacts {
   const record = objectAt(value, path);
   allowedKeysAt(record, ['tags', 'attachmentInterfaces', 'tcpTargets'],
-    ['title', 'payload', 'frameTargets', 'hasMotionTarget', 'lanes', 'collisionBodyTargets'], path);
+    ['title', 'payload', 'frameTargets', 'hasMotionTarget', 'lanes', 'collisionBodyTargets', 'jawSlots'], path);
   return {
     ...(record.title === undefined || record.title === null ? {} : {
       title: stringAt(record.title, `${path}.title`),
@@ -137,6 +137,17 @@ function parseProfileFacts(value: unknown, path: string): ComponentProfileFacts 
         return { commandTargetId: stringAt(target.commandTargetId, `${targetPath}.commandTargetId`),
           frameRoleIds: strings(target.frameRoleIds, `${targetPath}.frameRoleIds`) };
       }),
+    }),
+    ...(record.jawSlots === undefined ? {} : {
+      jawSlots: Object.fromEntries(Object.entries(objectAt(record.jawSlots, `${path}.jawSlots`)).map(([id, value]) => {
+        const slotPath = `${path}.jawSlots.${id}`;
+        const slot = objectAt(value, slotPath);
+        exactKeysAt(slot, ['finger', 'pad'], slotPath);
+        return [id, {
+          finger: stringAt(slot.finger, `${slotPath}.finger`),
+          pad: stringAt(slot.pad, `${slotPath}.pad`),
+        }];
+      })),
     }),
     ...(record.collisionBodyTargets === undefined ? {} : {
       collisionBodyTargets: arrayAt(record.collisionBodyTargets, `${path}.collisionBodyTargets`)

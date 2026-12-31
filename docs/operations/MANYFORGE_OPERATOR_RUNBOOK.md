@@ -421,9 +421,13 @@ Where Scenarios can be loaded and saved depends on the profile:
 
 1. In **Components**, check the camera and its colour and depth streams.
    Prepare the perception component, then Enable it before running a Program
-   with **Observe parts**. A perception component showing **Awaiting camera**
-   (`camera_stream: awaiting_camera`) during Prepare or Recover is waiting
-   for camera data. Check the named camera's streams. Stop ends the wait.
+   with **Observe parts**. On Sim and Real, Load, Prepare and Enable can
+   finish while the provider waits for camera data. On Isaac Sim, check
+   playback and joint feedback. Check the camera's CameraInfo topics and
+   synchronized colour and depth images. CameraInfo alone cannot confirm
+   image delivery. If **Observe parts** is waiting with
+   `perception_camera_unavailable`, resume the Program after the warning
+   clears. A provider configuration or model fault still requires repair.
 2. If **Observe parts** fails for lack of a fresh capture, restore the camera
    stream before retrying the node. If the provider exited or stopped
    answering while the camera stream was fresh, use **Recover** on the

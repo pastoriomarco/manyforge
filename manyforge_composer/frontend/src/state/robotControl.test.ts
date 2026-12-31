@@ -39,6 +39,10 @@ describe('addressed Robot Control state', () => {
       collision_body_a: 'arm_link', collision_body_b: 'table',
     }))).toBe(true);
     expect(robotControlHasTransientPreviewRefusal(refused('validation_collision'))).toBe(true);
+    for (const reason of ['native_ik_no_solution', 'native_ik_collision']) {
+      expect(robotControlHasTransientPreviewRefusal(refused('ik_failed', { reason }))).toBe(true);
+    }
+    expect(robotControlHasTransientPreviewRefusal(refused('ik_failed', { reason: 'native_ik_transport_failure' }))).toBe(false);
     expect(robotControlHasTransientPreviewRefusal(refused('planning_failed', { reason: 'worker_failure' }))).toBe(false);
     expect(robotControlHasTransientPreviewRefusal(refused('motion_preview_projection_unavailable'))).toBe(false);
     expect(robotControlHasTransientPreviewRefusal(refused('rule_holds'))).toBe(false);

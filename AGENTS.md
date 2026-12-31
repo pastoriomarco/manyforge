@@ -134,7 +134,8 @@ and the runbook's troubleshooting table before changing anything.
 
 - **Site settings** (machine facts, never in a Scenario): a JSON file
   `{"schema":"manyforge.site.v4","device_addresses":{"lite6_main":"192.168.1.31"}}`,
-  optionally with `project_folders` (absolute host paths) and the disk limits
+  optionally with `project_folders` (absolute host paths), `model_folders`
+  (read-only host folders for perception, v4), the disk limits
   (`disk_always_free_bytes`, `disk_machine_minimum_bytes`;
   built-in defaults apply when absent) and `core_dumps`
   (`{"enabled": true, "max_bytes": …}`; off when absent). Export its absolute

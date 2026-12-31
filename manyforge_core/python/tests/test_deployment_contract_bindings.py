@@ -1832,7 +1832,7 @@ target: 0.5
         ),
         (
             "manyforge.value_schema.runtime.ros2_control_execution.v1",
-            "sha256:119cae49ada8656bed681abfa60846b43a72237461b22b9165473cee767e39b3",
+            "sha256:f99b8af30888406de8af78568bde19a64a2979e5955fab053660322bb1e2e93e",
         ),
         (
             "manyforge.value_schema.runtime.io_provider_execution.v1",
@@ -1844,7 +1844,7 @@ target: 0.5
         ),
         (
             "manyforge.value_schema.runtime.pose_source.v2",
-            "sha256:a7e77850ee255f3bfc989e5105e1c37ca7c767fa63768160e75e81bb8e6e7173",
+            "sha256:0960c103a5bb7cf956cde720270b5aee95092ccd682b1fa2663589d3f000e51f",
         ),
     }
     assert (

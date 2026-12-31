@@ -1647,16 +1647,21 @@ std::variant<std::optional<intent::MotionReference>, NodeFailure> ProgramBinding
   const std::string at(field);
   if (!value.has_value())
     return Reference();
-  if (std::holds_alternative<params::CellFrameReference>(value->value))
-    return Reference(intent::CellFrameReference{});
-  if (const auto *frame = std::get_if<params::ComponentFrameReference>(&value->value)) {
+  const auto alignment = std::visit([](const auto &arm) -> std::optional<intent::VerticalAlignment> {
+    if (!arm.vertical_alignment) return std::nullopt;
+    const auto &a = *arm.vertical_alignment;
+    return intent::VerticalAlignment{a.axis, a.mode, a.roll_deg};
+  }, value->value);
+  if (std::holds_alternative<params::MotionCellFrameReference>(value->value))
+    return Reference(intent::CellFrameReference{alignment});
+  if (const auto *frame = std::get_if<params::MotionComponentFrameReference>(&value->value)) {
     if (auto refused = RequireReference(frame_references_, frame->frame.component_id, frame->frame.frame_id, field))
       return std::move(*refused);
     if (!NonEmptyText(frame->frame.component_id))
       return Port(ErrorReason::binding_invalid, at + ".frame.component_id", ProblemKind::invalid_value);
     if (!NonEmptyText(frame->frame.frame_id))
       return Port(ErrorReason::binding_invalid, at + ".frame.frame_id", ProblemKind::invalid_value);
-    return Reference(intent::ComponentFrameReference{{frame->frame.component_id, frame->frame.frame_id}});
+    return Reference(intent::ComponentFrameReference{{frame->frame.component_id, frame->frame.frame_id}, alignment});
   }
   if (const auto *body = std::get_if<params::ComponentBodyReference>(&value->value)) {
     if (auto refused = RequireReference(body_references_, body->body.component_id, body->body.collision_body_id, field))
@@ -1665,17 +1670,17 @@ std::variant<std::optional<intent::MotionReference>, NodeFailure> ProgramBinding
       return Port(ErrorReason::binding_invalid, at + ".body.component_id", ProblemKind::invalid_value);
     if (!NonEmptyText(body->body.collision_body_id))
       return Port(ErrorReason::binding_invalid, at + ".body.collision_body_id", ProblemKind::invalid_value);
-    return Reference(intent::ComponentBodyReference{{body->body.component_id, body->body.collision_body_id}});
+    return Reference(intent::ComponentBodyReference{{body->body.component_id, body->body.collision_body_id}, alignment});
   }
-  if (const auto *resource = std::get_if<params::SceneResourceReference>(&value->value)) {
+  if (const auto *resource = std::get_if<params::MotionSceneResourceReference>(&value->value)) {
     if (!NonEmptyText(resource->scene_resource_id))
       return Port(ErrorReason::binding_invalid, at + ".scene_resource_id", ProblemKind::invalid_value);
-    return Reference(intent::SceneResourceReference{resource->scene_resource_id});
+    return Reference(intent::SceneResourceReference{resource->scene_resource_id, alignment});
   }
   if (const auto *runtime = std::get_if<params::RuntimeObjectReference>(&value->value)) {
     if (!NonEmptyText(runtime->runtime_object_id))
       return Port(ErrorReason::binding_invalid, at + ".runtime_object_id", ProblemKind::invalid_value);
-    return Reference(intent::RuntimeObjectReference{runtime->runtime_object_id});
+    return Reference(intent::RuntimeObjectReference{runtime->runtime_object_id, alignment});
   }
   // A reference pose is the moving robot's base frame by contract.
   const params::MotionPose &pose = std::get<params::MotionReferenceParameterPose>(value->value).pose;
@@ -1684,7 +1689,7 @@ std::variant<std::optional<intent::MotionReference>, NodeFailure> ProgramBinding
   auto checked = CheckedPose(pose.position_m, pose.orientation, at + ".pose");
   if (auto *failure = std::get_if<NodeFailure>(&checked))
     return std::move(*failure);
-  return Reference(intent::PoseReference{IntentPose(std::get<PoseParts>(checked))});
+  return Reference(intent::PoseReference{IntentPose(std::get<PoseParts>(checked)), alignment});
 }
 
 namespace {

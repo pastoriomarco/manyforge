@@ -390,7 +390,7 @@
     ],
     "in_progress": null
   },
-  "runtime_control_revision": 1,
+  "runtime_control_revision": 3,
   "runtime_controls": {
     "execution_selections": {
       "groups": [
@@ -669,7 +669,40 @@
     ],
     "run_revision": 5,
     "runtime_controls": {
-      "audit": [],
+      "audit": [
+        {
+          "error": {
+            "code": "no_feasible_candidate",
+            "details": {
+              "sequence_id": "pick-sequence-1"
+            },
+            "producer": "kernel"
+          },
+          "event_revision": 1,
+          "kind": "program_motion_failed",
+          "node_attempt_id": 1,
+          "node_instance_id": "a",
+          "retry_limit": null,
+          "retry_number": null,
+          "scene_resource_id": null
+        },
+        {
+          "error": {
+            "code": "no_feasible_candidate",
+            "details": {
+              "sequence_id": "pick-sequence-1"
+            },
+            "producer": "kernel"
+          },
+          "event_revision": 2,
+          "kind": "program_motion_failed",
+          "node_attempt_id": 2,
+          "node_instance_id": "b",
+          "retry_limit": null,
+          "retry_number": null,
+          "scene_resource_id": null
+        }
+      ],
       "program_run_id": 1,
       "recovery_fences": {
         "deployment_generation": 5,
@@ -678,7 +711,7 @@
         "scene_admission_epoch": 41
       },
       "retry_counts": {},
-      "runtime_control_revision": 1,
+      "runtime_control_revision": 3,
       "schema_version": "manyforge.program_runtime_controls.v4"
     },
     "schema_version": "manyforge.program_runtime_control_projection.v11"

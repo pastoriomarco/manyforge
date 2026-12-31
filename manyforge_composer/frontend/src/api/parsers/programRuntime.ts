@@ -36,8 +36,9 @@ import type {
   ProgramRuntimeControlProjection,
   ProgramRuntimeControlsSnapshot,
   RuntimeControlAuditEvent,
-  AutomaticRetryAuditEvent,
-  AutomaticRetryAuditFacts,
+  MotionFailedAuditEvent,
+  MotionFailedAuditFacts,
+  RejectedPose,
   TakeoverFallbackAuditEvent,
   TakeoverFallbackAuditFacts,
 } from '../../types/api';
@@ -925,42 +926,53 @@ function requestKeyAt(value: unknown, path: string): string {
   return isRequestKey(value) ? value : fail(path, '32 lowercase hex characters');
 }
 
-/** The one event kind whose facts are parsed into typed fields. */
-export function isAutomaticRetryAuditEvent(
+export function isMotionFailedAuditEvent(
   event: RuntimeControlAuditEvent,
-): event is AutomaticRetryAuditEvent {
-  return event.kind === 'program_node_automatic_retry';
+): event is MotionFailedAuditEvent {
+  return event.kind === 'program_motion_failed';
 }
 
-function parseAutomaticRetryAuditFacts(
+export function parseRejectedPose(value: unknown, path: string): RejectedPose {
+  const pose = objectAt(value, path);
+  allowedKeysAt(pose, ['component_id', 'joints'], ['candidate_index', 'stage'], path);
+  const joints = objectAt(pose.joints, `${path}.joints`);
+  exactKeysAt(joints, ['joint_names', 'positions_rad'], `${path}.joints`);
+  const jointNames = arrayAt(joints.joint_names, `${path}.joints.joint_names`)
+    .map((name, i) => nonEmptyStringAt(name, `${path}.joints.joint_names[${i}]`));
+  const positionsRad = arrayAt(joints.positions_rad, `${path}.joints.positions_rad`)
+    .map((position, i) => numberAt(position, `${path}.joints.positions_rad[${i}]`));
+  if (jointNames.length === 0 || jointNames.length !== positionsRad.length
+    || new Set(jointNames).size !== jointNames.length) {
+    return fail(`${path}.joints`, 'one position for each distinct joint');
+  }
+  return {
+    componentId: nonEmptyStringAt(pose.component_id, `${path}.component_id`),
+    joints: { jointNames, positionsRad },
+    ...(pose.candidate_index === undefined ? {}
+      : { candidateIndex: integerAt(pose.candidate_index, `${path}.candidate_index`) }),
+    ...(pose.stage === undefined ? {} : { stage: nonEmptyStringAt(pose.stage, `${path}.stage`) }),
+  };
+}
+
+function parseMotionFailedAuditFacts(
   record: JsonObject,
   path: string,
-): AutomaticRetryAuditFacts {
-  const attempt = positiveIntegerAt(record.attempt, `${path}.attempt`);
-  const maxAttempts = positiveIntegerAt(record.max_attempts, `${path}.max_attempts`);
-  if (attempt < 2 || attempt > maxAttempts) {
-    return fail(path, 'attempt from 2 through max_attempts');
-  }
-  const delayS = numberAt(record.delay_s, `${path}.delay_s`);
-  if (delayS < 0) return fail(`${path}.delay_s`, 'a non-negative number');
-  const code = record.code === undefined || record.code === null
-    ? null
-    : nonEmptyStringAt(record.code, `${path}.code`);
-  const message = record.message === undefined || record.message === null
-    ? null
-    : nonEmptyStringAt(record.message, `${path}.message`);
-  if ((code === null) !== (message === null)) {
-    return fail(path, 'a Kernel failure with both code and message, or neither');
+): MotionFailedAuditFacts {
+  const retryNumber = nullablePositiveIntegerAt(record.retry_number, `${path}.retry_number`);
+  const retryLimit = nullablePositiveIntegerAt(record.retry_limit, `${path}.retry_limit`);
+  if (retryNumber === null ? retryLimit !== null : retryLimit === null || retryNumber > retryLimit) {
+    return fail(path, 'retry_number from 1 through retry_limit, or both null');
   }
   return {
     nodeInstanceId: nonEmptyStringAt(record.node_instance_id, `${path}.node_instance_id`),
-    attempt,
-    maxAttempts,
-    cause: nonEmptyStringAt(record.cause, `${path}.cause`),
-    delayS,
-    failure: code === null || message === null
-      ? null
-      : { code, message, details: null, origin: null },
+    nodeAttemptId: positiveIntegerAt(record.node_attempt_id, `${path}.node_attempt_id`),
+    sceneResourceId: record.scene_resource_id === null
+      ? null : nonEmptyStringAt(record.scene_resource_id, `${path}.scene_resource_id`),
+    error: parseTypedError(record.error, `${path}.error`),
+    retryNumber,
+    retryLimit,
+    ...(record.rejected_pose === undefined ? {}
+      : { rejectedPose: parseRejectedPose(record.rejected_pose, `${path}.rejected_pose`) }),
   };
 }
 
@@ -1022,11 +1034,11 @@ function parseRuntimeControlAuditEvent(
     `${path}.event_revision`,
   );
   const kind = stringAt(record.kind, `${path}.kind`);
-  if (kind === 'program_node_automatic_retry') {
+  if (kind === 'program_motion_failed') {
     return {
       eventRevision,
       kind,
-      facts: parseAutomaticRetryAuditFacts(record, path),
+      facts: parseMotionFailedAuditFacts(record, path),
     };
   }
   if (kind === 'program_node_takeover_fallback') {

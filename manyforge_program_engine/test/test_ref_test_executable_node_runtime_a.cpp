@@ -500,7 +500,7 @@ TEST(RefStoppedRun, AStoppedProgramRunCannotRestartEffects) {
   EXPECT_FALSE(run.tree_end().has_value());
   Deliver(tree.engine.loop, SettledAssessment());
   tree.engine.Settle();
-  ASSERT_EQ(tree.Count("apply_operation_recovery"), 1U);
+  ASSERT_EQ(tree.Count("close_operation"), 1U);
   tree.Answer(tree.engine.host.sent.back().request_id, {{"result", Obj({{"accepted", Flag(true)}})}});
   tree.engine.Settle();
   ASSERT_TRUE(run.tree_end().has_value());
@@ -568,7 +568,7 @@ TEST(RefStoppedRun, AStoppedRunPresentsRunningCancellableLeavesAsInterrupted) {
   tree.engine.Settle();
   Deliver(tree.engine.loop, SettledAssessment());
   tree.engine.Settle();
-  ASSERT_EQ(tree.Count("apply_operation_recovery"), 1U);
+  ASSERT_EQ(tree.Count("close_operation"), 1U);
   tree.Answer(tree.engine.host.sent.back().request_id, {{"result", Obj({{"accepted", Flag(true)}})}});
   tree.engine.Settle();
   ASSERT_TRUE(run.tree_end().has_value());

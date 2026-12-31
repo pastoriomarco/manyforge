@@ -91,10 +91,6 @@ describe('Object pose source card', () => {
     const other = { ...link, scene_resource_id: 'box', source_key: { simulation_entity: { entity: '/box' } } };
     const mounted = await mount({ scene_pose_sources: [other, link] });
     try {
-      await mounted.select('Pose apply policy', 'continuous_relative_to_attached');
-      expect(mounted.controller.mutate).toHaveBeenLastCalledWith(['policies'], 'set', {
-        scene_pose_sources: [other, { ...link, apply_policy: 'continuous_relative_to_attached' }],
-      });
       expect(mounted.control('Pose deadband mm').value).toBe('2');
       await mounted.type('Pose deadband mm', '');
       const { deadband_translation_m: _removed, ...exact } = link;

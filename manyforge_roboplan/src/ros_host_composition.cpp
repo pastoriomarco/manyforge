@@ -467,6 +467,7 @@ std::vector<core::CoordinatedComponent> CoordinatedComponentsOf(const Compositio
 
 std::shared_ptr<const core::CellModelStateSources> CellModelStateSourcesOf(
     const std::span<const CellFrameStateSource> sources,
+    const deployment::CellKinematicIndex &index,
     const std::function<std::shared_ptr<const core::ComponentStreamStaleFlag>(
         const core::ControllableComponentId &)> &stream_stale) {
   auto result = std::make_shared<core::CellModelStateSources>();
@@ -477,8 +478,21 @@ std::shared_ptr<const core::CellModelStateSources> CellModelStateSourcesOf(
         source.numeric_publication == nullptr)
       continue;
     const auto &component = source.frame_source.context.controllable_component_id;
-    result->push_back({component, source.numeric_publication,
-                       stream_stale ? stream_stale(component) : nullptr});
+    auto &row = result->emplace_back(core::CellModelStateSource{
+        component, source.numeric_publication, stream_stale ? stream_stale(component) : nullptr});
+    if (source.gripper) {
+      // The applied flange selection also resolves passive brackets. Only
+      // associate a gripper that has an actual coordinate publication.
+      for (const auto &candidate : sources) {
+        if (candidate.gripper) continue;
+        const auto &robot = candidate.frame_source.context.controllable_component_id;
+        const auto *tool = index.tool_on(robot, "flange");
+        if (tool && *tool == component) {
+          row.gripper_of = robot;
+          break;
+        }
+      }
+    }
   }
   return result;
 }

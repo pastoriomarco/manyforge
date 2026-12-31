@@ -287,7 +287,7 @@
       "identity": {
         "commit": "2a6b447e648b1a3337f10cbab995cda0c0a71d55",
         "source_content_sha256": "0c9037719c4b4b82d7f44f0fce846235248d8dc6f5cbe68b7e15a785c640d750",
-        "build_content_sha256": "b5c798026256172b14533606f91ff484ec7bd1394a428ea9b6a614b312358a4b",
+        "build_content_sha256": "64a66905fffe038af579dc3aa0bb51396a1465dd3401d5dc748f3376aedeaf95",
         "git_archive_sha256": "24fca37e25bfd5c57a69b23777873ce62f1a2db8daba84f000b3e3801b3a8c92",
         "tree": "56319fede36b09817b343eefdf43215ee0173f95",
         "version": "0.8.0"
@@ -1618,6 +1618,93 @@
         "selection": "submit_upstream_and_carry_until_released",
         "rationale": "The mismatch is created where timeBounded samples the resolved path. A finer resolution only shrinks it at the cost of more IK solves, and a caller cannot repair the output without solving the path again.",
         "upstream_dossier": "third_party/roboplan/upstream/roboplan-080-bounded-cartesian-consistent-samples.md",
+        "dossier_fields": [
+          "exact_upstream_source",
+          "dependency_closure",
+          "minimal_reproduction",
+          "impact",
+          "smallest_patch",
+          "focused_regression",
+          "sanitizer_evidence",
+          "compatibility_risk",
+          "intended_upstream_contract",
+          "removal_predicate"
+        ]
+      }
+    },
+    {
+      "id": "roboplan_patch_0022_simple_ik_first_collision",
+      "dependency": "RoboPlan",
+      "source_identity_refs": [
+        "roboplan_0_8_0_foundation"
+      ],
+      "local_sources": [
+        {
+          "kind": "repository_path",
+          "path": "third_party/roboplan/patches/0022-simple-ik-first-collision.patch",
+          "sha256": "01400582011f6350c54e9b7c0f8daaf275482b21fb59912564efc6d097a49b69"
+        }
+      ],
+      "guarantee": "SimpleIk keeps the first full configuration rejected by its existing collision check after convergence. Each solve starts with no rejection. The solver performs the same iterations, restarts and collision checks under the existing limits.",
+      "consuming_surfaces": [
+        "RoboPlan 0.8 SimpleIk::solveIk and SimpleIk::firstCollisionRejectedPositions",
+        "ManyForge RoboPlan candidate worker diagnosis of failed pose solves"
+      ],
+      "owner_gate": "RoboPlan 0.8 upgrade and failed motion diagnostics",
+      "acceptance_evidence": [
+        "RoboPlanSimpleIkTest.KeepsOnlyFirstCollisionRejectionPerSolve is included in the patch. Native execution is pending.",
+        "Patch applied with zero fuzz after the previous series. The resulting build content and license match roboplan_0_8_0_foundation."
+      ],
+      "rollback_source": "RoboPlan 0.8.0 with the series through 0021. The caller must drop the diagnostic accessor before removing this patch.",
+      "removal_condition": "Remove once an upstream release exposes equivalent collision rejection evidence and the solver and ManyForge blocked pose regressions pass against it.",
+      "disposition": {
+        "state": "frozen",
+        "selection": "defer_to_owner_gate",
+        "rationale": "Only the solver sees which converged candidate it rejected. A separate solve can find a different configuration and consume additional planning time.",
+        "upstream_dossier": "third_party/roboplan/upstream/roboplan-080-simple-ik-first-collision.md",
+        "dossier_fields": [
+          "exact_upstream_source",
+          "dependency_closure",
+          "minimal_reproduction",
+          "impact",
+          "smallest_patch",
+          "focused_regression",
+          "sanitizer_evidence",
+          "compatibility_risk",
+          "intended_upstream_contract",
+          "removal_predicate"
+        ]
+      }
+    },
+    {
+      "id": "roboplan_patch_0023_cartesian_stop_request",
+      "dependency": "RoboPlan",
+      "source_identity_refs": [
+        "roboplan_0_8_0_foundation"
+      ],
+      "local_sources": [
+        {
+          "kind": "repository_path",
+          "path": "third_party/roboplan/patches/0023-cartesian-stop-request.patch",
+          "sha256": "97c605159dc5a5f59a2e2cacf4c088892021c972a7a9b7aea03f5382116fb9c7"
+        }
+      ],
+      "guarantee": "Cartesian resolution, iterative IK and timing check the optional stop predicate. No polling changes sample spacing or timing formulas. Existing cancellation and deadline outcomes take priority over backend errors.",
+      "consuming_surfaces": [
+        "RoboPlan CartesianPathPlanner, Oink iterative IK and TOPPRA time parameterization",
+        "ManyForge straight-line candidate computation and stationary Cartesian timing"
+      ],
+      "owner_gate": "RoboPlan 0.8 upgrade and worker cancellation",
+      "acceptance_evidence": [
+        "Patch applies with zero fuzz after 0022. The native regression tests pass. The target cancellation latency is not measured."
+      ],
+      "rollback_source": "RoboPlan 0.8.0 through 0022. Drop the Cartesian and stationary timing stop bindings before removing this patch.",
+      "removal_condition": "Remove after equivalent upstream support passes the Cartesian stop, timing identity and warm worker regressions.",
+      "disposition": {
+        "state": "frozen",
+        "selection": "defer_to_owner_gate",
+        "rationale": "Only the solver can poll within one sample. Worker termination otherwise discards the loaded scene.",
+        "upstream_dossier": "third_party/roboplan/upstream/roboplan-080-cartesian-stop-request.md",
         "dossier_fields": [
           "exact_upstream_source",
           "dependency_closure",

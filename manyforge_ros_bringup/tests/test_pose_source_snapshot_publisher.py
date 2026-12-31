@@ -338,7 +338,7 @@ class _RecordingStreamSinks:
 
 
 @pytest.mark.parametrize("entity_stamp_ns", [None, 0])
-def test_relative_reference_is_read_with_its_object_in_one_batch(
+def test_simulation_poses_without_stamps_keep_advancing(
     tmp_path: Path,
     entity_stamp_ns: int | None,
 ) -> None:
@@ -354,7 +354,7 @@ def test_relative_reference_is_read_with_its_object_in_one_batch(
     batches: list[tuple[str, ...]] = []
 
     class _BatchClient:
-        def capture_entity_states(self, *, entity_names):
+        def capture(self, *, entity_names, **_kwargs):
             batches.append(tuple(entity_names))
             return SimpleNamespace(
                 errors=(),
@@ -381,9 +381,6 @@ def test_relative_reference_is_read_with_its_object_in_one_batch(
                     ),
                 ),
             )
-
-        def capture(self, **_kwargs: object) -> object:
-            raise AssertionError("a referenced poll must use the batch read")
 
     context = Context()
     rclpy.init(context=context)
@@ -435,21 +432,8 @@ def test_relative_reference_is_read_with_its_object_in_one_batch(
         for intent in dispatcher.intents
         if intent.object_id == "isaac_cheese_box"
     )
-    assert cheese["kind"] == "simulation_entity_pose_with_references.v1"
+    assert cheese["kind"] == "simulation_entity_pose"
     assert cheese["pose"]["position_m"] == [1.0, 0.02, 0.25]
-    assert len(cheese["references"]) == 1
-    reference = cheese["references"][0]
-    assert reference["controllable_component_id"] == "isaac_ur10e_light_robot"
-    assert reference["command_target_id"] == "gripper"
-    assert reference["gripper_link"] == "robotiq_base_link"
-    assert reference["coherent"] is True
-    assert reference["link"] == "robotiq_base_link"
-    assert reference["pose_in_reference"]["position_m"] == pytest.approx(
-        [0.02, 0.0, -0.25]
-    )
-    assert reference["pose_in_reference"]["orientation_xyzw"] == pytest.approx(
-        [0.0, 0.0, -(2.0**-0.5), 2.0**-0.5]
-    )
     tcp = next(
         intent.payload_value()
         for intent in dispatcher.intents
@@ -893,6 +877,6 @@ def test_pose_source_launch_runs_the_observer_with_the_host_parameters() -> None
     assert (
         "pose_source_snapshot_publisher = "
         "manyforge_ros_bringup.pose_source_snapshot_publisher:main"
-    ) in (_REPOSITORY_ROOT / "manyforge_ros_bringup/setup.py").read_text(
+    ) in (_REPOSITORY_ROOT / "manyforge_ros_bringup/setup.cfg").read_text(
         encoding="utf-8"
     )

@@ -664,10 +664,18 @@ constexpr std::int64_t kOperationJournalSchemaVersion042 = 24;
   if (reference->type == ReferenceDTO::Type::kSceneResource ||
       reference->type == ReferenceDTO::Type::kRuntimeObject)
     id = CanonicalValue(std::string(reference_identity_value(*reference)));
-  return CanonicalValue(CanonicalValue::Object{
+  CanonicalValue::Object fields{
       {"id", std::move(id)},
       {"pose", reference->pose.has_value() ? PoseValue(*reference->pose) : CanonicalValue(nullptr)},
-      {"type", CanonicalValue(std::string(type))}});
+      {"type", CanonicalValue(std::string(type))}};
+  if (const auto& a = reference->vertical_alignment) {
+    fields.emplace_back("vertical_alignment", CanonicalValue(CanonicalValue::Object{
+        {"axis", CanonicalValue(std::string(a->axis == VerticalAlignmentDTO::Axis::kX ? "x" : "y"))},
+        {"mode", CanonicalValue(std::string(a->mode == VerticalAlignmentDTO::Mode::kStraightDown
+                                                ? "straight_down" : "slope_matched"))},
+        {"roll_deg", CanonicalValue(a->roll_deg)}}));
+  }
+  return CanonicalValue(std::move(fields));
 }
 
 [[nodiscard]] CanonicalValue ActionSpanValue(const std::optional<ActionSpanDTO>& span) {
@@ -940,11 +948,18 @@ template <typename Motion>
 }
 
 [[nodiscard]] CanonicalValue CapabilityPayloadValue(const CapabilityCommandIntentDTO& command) {
-  CanonicalValue command_value(CanonicalValue::Object{
+  CanonicalValue::Object fields{
       {"kind", CanonicalValue("gripper_position")},
       {"max_effort", CoordinateEffortValue(command.command_value.max_effort)},
       {"position", CoordinatePositionValue(command.command_value.position)},
-  });
+  };
+  if (const auto& range = command.command_value.part_held) {
+    fields.emplace_back("part_held", CanonicalValue(CanonicalValue::Object{
+        {"min_position", CanonicalValue(range->min_position)},
+        {"max_position", CanonicalValue(range->max_position)},
+        {"expected_position", CanonicalValue(range->expected_position)}}));
+  }
+  CanonicalValue command_value(std::move(fields));
   CanonicalValue::Array options;
   options.reserve(command.caller_options.size());
   for (const auto& option : command.caller_options) {

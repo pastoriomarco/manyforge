@@ -74,9 +74,7 @@ flatbuffers::Offset<link::ExecutionEventState> WriteState(Builder &fbb, const st
   const auto holds = Empty<link::LinkError>(fbb);
   const auto faults = link::CreateRuntimeFaults(fbb);
   const auto samples = Empty<link::SignalSample>(fbb);
-  // health_revision 0; a typed zero, since a literal 0U is also a null
-  // StagingProjectionT pointer for the object-API overload.
-  const auto staging = link::CreateStagingProjection(fbb, std::uint64_t{0});
+  const auto staging = link::CreateStagingProjection(fbb, 0U);
   link::ExecutionEventStateBuilder state(fbb);
   state.add_active_tcp_baseline(tcp);
   state.add_carried_object_last_losses(losses);

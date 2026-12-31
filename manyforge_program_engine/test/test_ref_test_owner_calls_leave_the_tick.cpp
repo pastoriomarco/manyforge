@@ -562,10 +562,9 @@ struct RetryDue {
     EXPECT_TRUE(JudgeAct(*action, *context, CompleteResultOf(*context, first, {{"outcome", Text("failed")}})).running());
     // Its close is sent and accepted (the reference's drained close): the
     // retry then waits its (zero) delay.
-    EXPECT_EQ(context->Last().command, "apply_operation_recovery");
+    EXPECT_EQ(context->Last().command, "close_operation");
     EXPECT_TRUE(JudgeAct(*action, *context, CompleteResultOf(*context, context->LastRef(),
-                                                {{"result", Obj({{"action", Text("close_operation")},
-                                                                 {"accepted", Flag(true)},
+                                                {{"result", Obj({{"accepted", Flag(true)},
                                                                  {"resulting_assessment",
                                                                   Obj({{"status", Text("unavailable")}})}})}}))
                     .running());

@@ -10,6 +10,7 @@
 #include <vector>
 
 namespace manyforge::occupancy_map {
+class SceneMesh;
 
 // Prepared once per stamped cloud. No borrowed geometry survives Prepare().
 class SelfFilter {
@@ -17,7 +18,9 @@ public:
   [[nodiscard]] bool Prepare(std::span<const Body> bodies, double padding_m,
                              double scale);
   [[nodiscard]] bool Contains(const Point &point) const noexcept;
-  [[nodiscard]] bool ContainsRobot(std::size_t index,
+  // Scene bodies only, prepared without sensor padding or scale.
+  [[nodiscard]] bool TouchesVoxel(std::size_t index, const Point &centre, double half) const;
+  [[nodiscard]] bool ContainsBody(std::size_t index,
                                    const Point &point) const noexcept;
   [[nodiscard]] std::span<const std::array<Point, 2>> Bounds() const noexcept {
     return bounds_;
@@ -41,12 +44,12 @@ private:
   enum class Kind { kBox, kSphere, kCylinder, kHull };
   struct Mask {
     Kind kind = Kind::kBox;
-    bool clear_volume = true;
     Eigen::Vector3d center;
     Eigen::Matrix3d cell_to_local;
     Eigen::Vector3d half_size = Eigen::Vector3d::Zero();
     double radius_squared = 0.0;
     std::shared_ptr<const PreparedHull> hull;
+    std::shared_ptr<const SceneMesh> scene;
     bool Contains(const Eigen::Vector3d &cell) const noexcept;
   };
   std::shared_ptr<const PreparedHull>

@@ -1392,3 +1392,15 @@ def test_portable_active_tcp_key_is_declared_for_planning_target():
         {}, [{"node_id": "planning.plan_place_sequence",
               "parameters": {"target": {"component_id": "robot"}}, "children": []}],
     ) == {}
+
+
+def test_vertical_plane_is_opt_in_for_a_saved_marker_pick() -> None:
+    catalog = _catalog()
+    source = load_strict_json_yaml(
+        _ROOT / "examples/bin_pick_parts.program.yaml"
+    )
+    old = _with_catalog_version(source, "5.2.0")
+    loaded = Program.from_dict(old, catalog, authoring_load=True)
+    active = Program.from_dict(_with_catalog_version(source, catalog.content_version), catalog)
+    assert loaded.to_dict() == active.to_dict()
+    assert "vertical_plane" not in str(loaded.to_dict())

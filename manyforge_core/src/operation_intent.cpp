@@ -32,6 +32,8 @@ namespace {
 }
 
 [[nodiscard]] bool valid_reference(const ReferenceDTO& reference) noexcept {
+  if (reference.vertical_alignment && !std::isfinite(reference.vertical_alignment->roll_deg))
+    return false;
   if (reference.type == ReferenceDTO::Type::kPose) {
     return reference_identity_matches_type(reference) && reference.pose.has_value() &&
            finite_pose(*reference.pose);
@@ -154,7 +156,7 @@ namespace {
   if ((motion.target_reference.has_value() && !valid_reference(*motion.target_reference)) ||
       (motion.offset_reference.has_value() && !valid_reference(*motion.offset_reference)) ||
       (motion.goal_frame_reference.has_value() &&
-       !valid_reference(*motion.goal_frame_reference))) {
+       (motion.goal_frame_reference->vertical_alignment || !valid_reference(*motion.goal_frame_reference)))) {
     return invalid(ErrorReason::motion_reference_invalid);
   }
   if (motion.runtime_object_bindings.size() > kMaxOperationRuntimeObjectBindings ||
@@ -218,7 +220,7 @@ namespace {
   const double position = position_kind == CoordinateKind::kAngular
                               ? std::get<AngularPositionDTO>(value.position).value_rad
                               : std::get<LinearPositionDTO>(value.position).value_m;
-  if (!std::isfinite(position)) {
+  if (!std::isfinite(position) || (value.part_held && !value.part_held->valid_for(position, 0.0))) {
     return invalid(ErrorReason::gripper_command_position_invalid);
   }
   if (value.max_effort.has_value()) {

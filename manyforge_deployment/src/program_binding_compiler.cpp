@@ -1211,7 +1211,7 @@ make_direct_control_gripper_contract(
     const core::RetainedNodeEnvironmentDTO &node_environment,
     const core::ControllableComponentDTO &component,
     const core::ComponentTypeCommandTargetDTO &target,
-    const std::set<std::string> &collision_role_names) {
+    const CompositionTargetResolution *composed) {
   const auto *command_capability =
       find_target_capability(target, "tool.gripper.command");
   if (command_capability == nullptr) {
@@ -1246,7 +1246,9 @@ make_direct_control_gripper_contract(
   require_direct_control_model_roles(component, model_role_names);
 
   const auto model_roles = sorted_ids<core::ModelRoleId>(model_role_names);
-  std::set<std::string> frame_role_names;
+  // The direct owner must cover each Program's choice of an instance TCP.
+  auto frame_role_names = target_tcp_roles(target, composed, false);
+  const auto collision_role_names = target_collision_roles(composed);
   for (const auto& frame : target.frame_roles) {
     frame_role_names.insert(frame.frame_role_id.value());
   }
@@ -1575,8 +1577,7 @@ compile_direct_control_gripper_program_binding(
     const auto& target = require_target_type(component_type, command_target_id);
     auto contract = make_direct_control_gripper_contract(
         bundle.catalogs.node_environment, component, target,
-        target_collision_roles(
-            retained_model_map.find_target(controllable_component_id, command_target_id)));
+        retained_model_map.find_target(controllable_component_id, command_target_id));
     const DirectControlResourceRequirements resources{
         {{controllable_component_id, command_target_id}, direct_control_resource_roles(target)}};
     auto binding = compile_program_binding_contract(
@@ -1711,8 +1712,7 @@ compile_direct_control_program_binding_inventory(
         if (find_target_capability(target, "tool.gripper.command") != nullptr) {
           auto contract = make_direct_control_gripper_contract(
               bundle.catalogs.node_environment, component, target,
-              target_collision_roles(retained_model_map.find_target(
-                  component.controllable_component_id, target.command_target_id)));
+              retained_model_map.find_target(component.controllable_component_id, target.command_target_id));
           const DirectControlResourceRequirements resources{
               {{component.controllable_component_id, target.command_target_id},
                direct_control_resource_roles(target)}};

@@ -292,16 +292,22 @@ PerceptionRequests::PerceptionRequests(PerceptionSettings settings,
         "the perception requests need the provider's action and the host's transforms");
 }
 
-bool PerceptionRequests::Enabled() const noexcept {
+PerceptionAvailability PerceptionRequests::Availability() const noexcept {
+  Enable mode;
   {
     const std::lock_guard lock(mutex_);
-    if (!enabled_) return false;
+    mode = enable_;
   }
-  // The provider's echo, read outside this lock (the link has its own).
+  // Read the link outside the requests lock. Only an Enable acknowledged
+  // during bootstrap can outlive its action before the server is ready.
   try {
-    return link_->Accepting();
+    if (mode == Enable::kBeforeCamera) {
+      if (link_->ConfigurationInvalid()) return {};
+      return {true, !Reports(true)};
+    }
+    return {mode == Enable::kNormal && link_->Accepting(), link_->AwaitingCamera()};
   } catch (...) {
-    return false;
+    return {};
   }
 }
 
@@ -328,12 +334,20 @@ void PerceptionRequests::SetEnabled(const bool enabled) {
   // Published outside the lock (a ROS call).
   link_->SetEnabled(enabled);
   const std::lock_guard lock(mutex_);
-  enabled_ = enabled;
+  enable_ = enabled ? Enable::kNormal : Enable::kDisabled;
+}
+
+void PerceptionRequests::EnabledBeforeCamera() noexcept {
+  {
+    const std::lock_guard lock(mutex_);
+    enable_ = Enable::kBeforeCamera;
+  }
+  core::NotifyComponentChange();
 }
 
 void PerceptionRequests::DisableForRetirement() noexcept {
   const std::lock_guard lock(mutex_);
-  enabled_ = false;
+  enable_ = Enable::kDisabled;
 }
 
 bool PerceptionRequests::Reports(const bool enabled) const {
@@ -602,13 +616,11 @@ core::ComponentState PerceptionComponentAdapter::State(const std::int64_t now_ns
   std::shared_ptr<const core::ErrorDTO> stop_failure;
   std::shared_ptr<IComponentProcess> process;
   std::string engine_build;
-  bool preparing_provider;
   {
     const std::lock_guard lock(mutex_);
     process = process_;
     stop_failure = stop_failure_;
     engine_build = engine_build_;
-    preparing_provider = preparing_provider_;
   }
   if (stop_failure) {
     core::ComponentState state;
@@ -619,24 +631,24 @@ core::ComponentState PerceptionComponentAdapter::State(const std::int64_t now_ns
     return state;
   }
   // The process is read without the adapter's lock (it takes its own).
-  auto exit_reason = process ? process->exited() : std::nullopt;
+  auto exit_reason = process ? process->unexpected_exit() : std::nullopt;
   if (exit_reason) {
     // Only the current process's exit counts: one that Prepare or Recover
     // replaced meanwhile reads as the current slot.
     const std::lock_guard lock(mutex_);
     if (process_ != process) {
       process = process_;
-      preparing_provider = preparing_provider_;
       exit_reason.reset();
     }
   }
+  const auto availability = requests_->Availability();
   auto state = PerceptionComponentState(
       process != nullptr, exit_reason, exit_reason ? process->output_tail() : core::ExternalText{},
       requests_->NotAnswering(), process ? requests_->ConfigurationInvalid() : std::nullopt,
-      requests_->Enabled(), now_ns);
+      availability.enabled, now_ns);
   if (exit_reason) WithExitVendorCode(state, *process);
-  if (preparing_provider && process && !state.fault && requests_->AwaitingCamera())
-    state.details.push_back({"camera_stream", "awaiting_camera"});
+  if (process && !state.fault && availability.camera_unavailable)
+    state.reason = core::ComponentStateReason{"perception_camera_unavailable"};
   if (!engine_build.empty())
     state.details.push_back({std::string(kPerceptionEngineBuildDetail), std::move(engine_build)});
   return state;
@@ -750,7 +762,6 @@ core::ActionResult PerceptionComponentAdapter::Run(const core::ComponentAction a
         requests_->SetProvider(started);
         const std::lock_guard lock(mutex_);
         process_ = started;
-        preparing_provider_ = static_cast<bool>(started);
       } catch (const ContainerStarterError &error) {
         {
           const std::lock_guard lock(mutex_);
@@ -775,10 +786,8 @@ core::ActionResult PerceptionComponentAdapter::Run(const core::ComponentAction a
       if (!started) break;
       // A latched AWAITING_CAMERA may have preceded process adoption.
       core::NotifyComponentChange();
-      // OD-478 (Q2): the provider's first normal status report (its model is loaded,
-      // or its configuration is invalid), on this (the action's) thread with
-      // no time limit (OD-214, OD-240): it ends on the report, the provider's
-      // exit or a Stop, each an event that wakes it.
+      // A live provider waiting for the camera is prepared. Its sequencer
+      // reports readiness or a configuration fault on the same status link.
       WaitForProvider(*requests_, started.get(), stop, [&] {
         if (auto reason = requests_->ConfigurationInvalid()) {
           fail("perception_configuration_invalid", *reason);
@@ -793,13 +802,8 @@ core::ActionResult PerceptionComponentAdapter::Run(const core::ComponentAction a
           fail("component_action_result_not_observed");
           return true;
         }
-        return false;
+        return requests_->AwaitingCamera();
       });
-      {
-        const std::lock_guard lock(mutex_);
-        preparing_provider_ = false;
-      }
-      core::NotifyComponentChange();
       break;
     }
     case core::ComponentAction::kEnable:
@@ -835,6 +839,10 @@ core::ActionResult PerceptionComponentAdapter::Run(const core::ComponentAction a
         }
         if (!process || process->exited()) {
           fail("component_action_result_not_observed");
+          return true;
+        }
+        if (enable && requests_->AwaitingCamera()) {
+          requests_->EnabledBeforeCamera();
           return true;
         }
         return false;

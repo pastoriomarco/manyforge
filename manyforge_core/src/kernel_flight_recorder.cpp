@@ -68,6 +68,7 @@ const char* kernel_event_type_name(KernelEventType type) {
     case kParticipantDispatchOutcome: return "participant_dispatch_outcome";
     case kReplacementSourceReported: return "replacement_source_reported";
     case kReplacementSourceEnded: return "replacement_source_ended";
+    case kRecoveryObservationExtended: return "recovery_observation_extended";
   }
   return "unknown";
 }

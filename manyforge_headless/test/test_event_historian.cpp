@@ -2588,6 +2588,56 @@ std::uint64_t PartCount(const CanonicalValue &retention, const std::size_t index
   return std::stoull(Field(RetentionPart(retention, index), name).as_string());
 }
 
+TEST(EventHistorian, NodeAttemptSummaryKeepsTypeAndResultAndAcceptsOnlyTheExactEarlierProjection) {
+  TemporaryDirectory directory;
+  const auto event = MakeHistorianEvent(
+      "manyforge.program_runner", "program_node_attempt_finished", "ERROR", 1,
+      Utc("2026-11-24T00:00:00Z"),
+      content_identity::parse_canonical_json(
+          R"({"attempt":{"node_attempt_id":8,"program_run_id":7},"kind":"program_node_attempt",)"
+          R"("outcome":"failed","subject":"planning.plan_pick_sequence"})"));
+  {
+    SqliteEventHistoryStore store(directory.path(), kStart);
+    ASSERT_EQ(store.Append(event), IEventHistoryStore::AppendStatus::kStored);
+  }
+  const auto read = [&] {
+    SqliteEventHistoryStore store(directory.path(), kStart);
+    const auto page = store.QuerySummaries({});
+    return Field(Field(page, "events").as_array().at(0), "event");
+  };
+  const auto row = read();
+  EXPECT_EQ(Field(row, "subject").as_string(), "planning.plan_pick_sequence");
+  EXPECT_EQ(Field(row, "outcome").as_string(), "failed");
+  EXPECT_EQ(Field(row, "program_run_id").as_string(), "7");
+  const auto other = MakeHistorianEvent("manyforge.test", "command_finished", "ERROR", 1,
+                                        event.occurred_at_utc_ns, event.payload);
+  const auto unrelated = HistorianSummaryEventValue(other, event.occurred_at_utc_ns, std::nullopt, false);
+  EXPECT_EQ(unrelated.find_object_member("subject"), nullptr);
+  EXPECT_EQ(unrelated.find_object_member("outcome"), nullptr);
+
+  // Recreate a pre-existing store, then remove only one field. Even a
+  // matching digest must not make a partial projection pass verification.
+  const auto replace = [&](const CanonicalValue::Object& fields) {
+    const auto json = content_identity::canonical_json(CanonicalValue(fields));
+    const auto digest = content_identity::sha256_digest(
+        "manyforge.historian-summary.v1\n1\n" + content_identity::sha256_digest(HistorianPersistenceJson(event)) +
+        "\n" + json);
+    sqlite3* database = nullptr;
+    const auto path = SqliteEventHistoryStore::DatabasePath(directory.path());
+    ASSERT_EQ(sqlite3_open(path.c_str(), &database), SQLITE_OK);
+    const auto sql = "UPDATE historian_events SET summary_json='" + json + "',summary_digest='" + digest + "'";
+    ASSERT_EQ(sqlite3_exec(database, sql.c_str(), nullptr, nullptr, nullptr), SQLITE_OK);
+    ASSERT_EQ(sqlite3_close(database), SQLITE_OK);
+  };
+  auto earlier = row.as_object();
+  std::erase_if(earlier, [](const auto& field) { return field.first == "subject" || field.first == "outcome"; });
+  replace(earlier);
+  EXPECT_EQ(read(), CanonicalValue(earlier));
+  earlier.emplace_back("outcome", CanonicalValue("failed"));
+  replace(earlier);
+  ExpectHistorianError([&] { (void)read(); }, "historian_storage_corrupt");
+}
+
 TEST(EventHistorian, NodeAttemptInputsDoNotContributeHistoryIdentities) {
   TemporaryDirectory directory;
   {

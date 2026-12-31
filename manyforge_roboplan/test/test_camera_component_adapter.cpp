@@ -4,8 +4,9 @@
 #include <gtest/gtest.h>
 
 #include <manyforge_content_identity/canonical_value.hpp>
-#include <manyforge_roboplan/camera_component_adapter.hpp>
+#include <manyforge_core/execution_event_change_signal.hpp>
 #include <manyforge_core/types/typed_error.hpp>
+#include <manyforge_roboplan/camera_component_adapter.hpp>
 #include <manyforge_roboplan/container_starter_client.hpp>
 
 #include <memory>
@@ -353,6 +354,66 @@ TEST(CameraComponentAdapter, AStaleStreamIsFreshnessNeverAFault) {
   EXPECT_FALSE(static_cast<bool>(state.fault));
 }
 
+TEST(CameraComponentAdapter, CameraInfoWakesOnFirstArrivalAndRecoveryAndExpiresEachStream) {
+  struct Link final : ICameraStreamLink {
+    CameraInfoArrival color;
+    CameraInfoArrival depth;
+    CameraStreamObservation Observed() const override { return {color.Last(), depth.Last()}; }
+  };
+  auto link = std::make_shared<Link>();
+  const auto settings = camera_settings(IsaacRow(), kNamespace);
+  const auto budget = settings.StreamBudgetNs();
+  ASSERT_EQ(budget, kSecond);
+  CameraComponentAdapter adapter{settings, {}, link};
+  ASSERT_EQ(RunAction(adapter, core::ComponentAction::kPrepare).outcome,
+            core::ActionOutcome::kSucceeded);
+  EXPECT_FALSE(adapter.NextStateChangeAt(0));
+  auto &wake = core::reconcile_wake();
+  const auto before = wake.Generation();
+  link->color.Record(0, budget);
+  const auto color = wake.Generation();
+  EXPECT_NE(color, before);
+  EXPECT_EQ(adapter.NextStateChangeAt(0), kSecond + 1);
+  link->depth.Record(kSecond / 2, budget);
+  const auto both = wake.Generation();
+  EXPECT_NE(both, color);
+  EXPECT_EQ(adapter.NextStateChangeAt(kSecond / 2), kSecond + 1);
+
+  // The boundary is still fresh. Another report extends the deadline
+  // without a host wake, even when it arrives at that boundary.
+  EXPECT_EQ(StreamOf(adapter.State(kSecond), kCameraColorStreamId).freshness,
+            core::StreamFreshness::kFresh);
+  link->color.Record(kSecond, budget);
+  EXPECT_EQ(wake.Generation(), both);
+  const auto depth_expiry = kSecond + kSecond / 2 + 1;
+  EXPECT_EQ(adapter.NextStateChangeAt(kSecond + 1), depth_expiry);
+  EXPECT_EQ(StreamOf(adapter.State(depth_expiry), kCameraDepthStreamId).freshness,
+            core::StreamFreshness::kStale);
+  EXPECT_EQ(adapter.NextStateChangeAt(depth_expiry), 2 * kSecond + 1);
+  EXPECT_FALSE(adapter.NextStateChangeAt(2 * kSecond + 1));
+
+  ASSERT_EQ(RunAction(adapter, core::ComponentAction::kEnable).outcome,
+            core::ActionOutcome::kSucceeded);
+  const auto expired = wake.Generation();
+  link->depth.Record(2 * kSecond + 1, budget);
+  EXPECT_NE(wake.Generation(), expired);
+  EXPECT_EQ(adapter.NextStateChangeAt(2 * kSecond + 1), 3 * kSecond + 2);
+  const auto recovered = adapter.State(2 * kSecond + 1);
+  EXPECT_EQ(StreamOf(recovered, kCameraDepthStreamId).freshness, core::StreamFreshness::kFresh);
+  EXPECT_EQ(StreamOf(recovered, kCameraColorStreamId).freshness, core::StreamFreshness::kStale);
+}
+
+TEST(CameraComponentAdapter, RealSchedulesOnlyWhileTheDriverIsPreparedOrEnabled) {
+  RealFixture fixture;
+  fixture.link->observed = {0, 0};
+  EXPECT_FALSE(fixture.adapter.NextStateChangeAt(0));
+  ASSERT_EQ(RunAction(fixture.adapter, core::ComponentAction::kPrepare).outcome,
+            core::ActionOutcome::kSucceeded);
+  EXPECT_EQ(fixture.adapter.NextStateChangeAt(0), kSecond + 1);
+  fixture.log->exit = "exit code 1";
+  EXPECT_FALSE(fixture.adapter.NextStateChangeAt(0));
+}
+
 TEST(CameraComponentAdapter, IsaacWatchesAndStartsNothing) {
   auto link = std::make_shared<FakeLink>();
   CameraComponentAdapter adapter{camera_settings(IsaacRow(), kNamespace), {}, link};
@@ -369,6 +430,7 @@ TEST(CameraComponentAdapter, IsaacWatchesAndStartsNothing) {
 TEST(CameraComponentAdapter, MockIsPassiveWithoutStreams) {
   CameraComponentAdapter adapter{camera_settings(MockRow(), kNamespace), {}, nullptr};
   EXPECT_TRUE(adapter.capabilities().empty());
+  EXPECT_FALSE(adapter.NextStateChangeAt(0));
   EXPECT_EQ(RunAction(adapter, core::ComponentAction::kStartHandEyeCalibration).outcome,
             core::ActionOutcome::kFailed);
   EXPECT_EQ(RunAction(adapter, core::ComponentAction::kPrepare).outcome, core::ActionOutcome::kSucceeded);

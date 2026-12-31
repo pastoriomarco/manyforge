@@ -437,7 +437,7 @@ def test_launch_rejects_bad_device():
 
 
 def test_setup_registers_console_script():
-    assert "sim_plc = manyforge_ros_bringup.sim_plc:main" in (ROOT / "setup.py").read_text()
+    assert "sim_plc = manyforge_ros_bringup.sim_plc:main" in (ROOT / "setup.cfg").read_text()
 
 
 # --------------------------------------------------------------------------- real rclpy

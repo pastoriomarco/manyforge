@@ -98,7 +98,7 @@ def _sized_context_payload(size: int, *, native: bool = False) -> bytes:
         b'{"schema_version":"manyforge.source_model_context.v1",'
         b'"node_environment":{"schema_version":"manyforge.'
         b'node_environment_projection.v2"},'
-        b'"source_model":{"schema_version":"manyforge.source_model_projection.v4",'
+        b'"source_model":{"schema_version":"manyforge.source_model_projection.v5",'
         b'"padding":"'
     )
     suffix = b'"}}' + (b"}" if native else b"")
@@ -285,7 +285,7 @@ def test_client_uses_the_dedicated_source_model_route() -> None:
         requests.append(request)
         return httpx.Response(
             200,
-            json={"schema_version": "manyforge.source_model_projection.v4"},
+            json={"schema_version": "manyforge.source_model_projection.v5"},
             request=request,
         )
 
@@ -295,7 +295,7 @@ def test_client_uses_the_dedicated_source_model_route() -> None:
     )
     client = HeadlessHttpClient("http://unused.test", client=raw)
     try:
-        assert client.source_model()["schema_version"].endswith("projection.v4")
+        assert client.source_model()["schema_version"].endswith("projection.v5")
     finally:
         raw.close()
     assert [request.url.path for request in requests] == ["/api/source-model"]

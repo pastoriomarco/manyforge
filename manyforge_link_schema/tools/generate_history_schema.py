@@ -126,6 +126,7 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 
 from fbs_model import Schema, load  # noqa: E402
+from retired_fields import reserve_fields  # noqa: E402
 
 PACKAGE = HERE.parent
 SCHEMA_DIR = PACKAGE / "schema"
@@ -155,6 +156,8 @@ MAXIMUM_ERROR_MEMBERS = 64  # OD-511 (b)
 # a total (lean_cut).
 LEAN_WHOLE_ENTRIES = 4
 MAXIMUM_UNION_ARMS = 255  # a union's type is a ubyte, 0 = NONE
+# The last arm of the first release, 0.5.0. `none` follows it in the union.
+LAST_ARM_BEFORE_NONE = "host_event"
 MAXIMUM_REASONS = 0xFFFF  # ErrorReason : ushort
 CODE = re.compile(r"[a-z][a-z0-9]*(?:_[a-z0-9]+)+")
 JOURNAL_SHAPE = "journal_payload"
@@ -695,7 +698,10 @@ class Generator:
         self.lean_cut(where)
         none = self.new("ErrorDetailsNone", where)
         self.decls[none] = TableDecl(none, [], ["/// The details of a code without members."])
-        union_arms.append(("none", none, {"json": ""}))
+        # `none` keeps its released number, so later arms follow it.
+        names = [name for name, _, _ in union_arms]
+        at = names.index(LAST_ARM_BEFORE_NONE) + 1 if LAST_ARM_BEFORE_NONE in names else len(names)
+        union_arms.insert(at, ("none", none, {"json": ""}))
         self.decls[self.new(ERROR_UNION, where)] = UnionDecl(ERROR_UNION, union_arms, [
             "/// A typed error's details by its `code` (json_discriminator): the arm whose",
             "/// json lists the code; `none` (json \"\") for every code without members."])
@@ -832,7 +838,8 @@ def render(gen: Generator, includes: list[str], about: list[str], verbatim: str 
         else:
             lines.append(f"table {d.name}{attrs_text(d.attrs)} {{")
             names = {f.name for f in d.fields}
-            for f in d.fields:
+            for index, f in enumerate(d.fields):
+                reserve_fields(lines, d.name, index)
                 lines.extend("  " + x for x in f.doc)
                 ftype = f"[{f.type}]" if f.vector else f.type
                 default = f" = {f.default}" if f.default is not None else ""

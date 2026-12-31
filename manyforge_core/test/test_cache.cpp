@@ -1,5 +1,7 @@
 #include <gtest/gtest.h>
 
+#include <cmath>
+
 #include <manyforge_core/cache/trajectory_cache.hpp>
 #include <manyforge_core/cache/trajectory_cache_intent.hpp>
 #include <manyforge_core/testing/addressed_request_fixtures.hpp>
@@ -300,6 +302,30 @@ TEST(TrajectoryCacheIntentTest,
       std::get<CartesianPathDTO>(rhs.motion).waypoints.back().position_m.x_m);
   EXPECT_NE(trajectory_cache_intent_identity(lhs),
             trajectory_cache_intent_identity(rhs));
+}
+
+TEST(TrajectoryCacheIntentTest, RelativeAlignmentSeparatesCacheEntries) {
+  using A = VerticalAlignmentDTO;
+  auto request = make_cartesian_request();
+  request.target_mode = MotionTargetModeDTO::kRelative;
+  request.target_reference = ReferenceDTO(ReferenceDTO::Type::kCellFrame, "");
+  const auto original = trajectory_cache_intent_identity(request);
+  std::set<std::string> identities{original};
+  for (const auto axis : {A::Axis::kX, A::Axis::kY}) {
+    for (const auto mode : {A::Mode::kSlopeMatched, A::Mode::kStraightDown}) {
+      for (const double roll : {-5., 0., 5.}) {
+        request.target_reference->vertical_alignment = A{axis, mode, roll};
+        EXPECT_TRUE(identities.insert(trajectory_cache_intent_identity(request)).second);
+      }
+    }
+  }
+  request.target_reference->vertical_alignment = A{A::Axis::kX, A::Mode::kSlopeMatched, -0.0};
+  EXPECT_FALSE(std::signbit(request.target_reference->vertical_alignment->roll_deg));
+  const auto negative_zero = trajectory_cache_intent_identity(request);
+  request.target_reference->vertical_alignment = A{A::Axis::kX, A::Mode::kSlopeMatched, 0.0};
+  EXPECT_EQ(negative_zero, trajectory_cache_intent_identity(request));
+  request.target_reference->vertical_alignment.reset();
+  EXPECT_EQ(original, trajectory_cache_intent_identity(request));
 }
 
 TEST(TrajectoryCacheIntentTest, GoalFrameAndReferenceRobotChangeIdentity) {

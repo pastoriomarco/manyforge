@@ -150,7 +150,7 @@
       "target_settings": {
         "arm": {
           "controlled_stop": {
-            "allow_natural_completion_on_short_path": false,
+            "allow_natural_completion_on_short_path": true,
             "deceleration_time_s": 1.0,
             "jerk_limits_enabled": true,
             "per_joint_limits": [

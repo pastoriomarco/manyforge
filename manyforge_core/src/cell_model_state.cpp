@@ -6,6 +6,39 @@
 
 namespace manyforge::core {
 
+std::vector<std::uint64_t> rejected_gripper_indices(
+    const CellModelStateSources& sources, const ControllableComponentId& robot,
+    const std::span<const std::string> sample_names) {
+  const ObservedRobotStatePublication* gripper = nullptr;
+  for (const auto& source : sources) {
+    if (source.gripper_of != robot) continue;
+    if (gripper || !source.publication) return {};
+    gripper = source.publication.get();
+  }
+  if (!gripper) return {};
+  std::vector<std::uint64_t> indices;
+  for (const auto& name : gripper->canonical_joint_names()) {
+    const auto it = std::find(sample_names.begin(), sample_names.end(), name);
+    if (it == sample_names.end()) return {};
+    indices.push_back(static_cast<std::uint64_t>(it - sample_names.begin()));
+  }
+  return indices;
+}
+
+std::optional<std::size_t> preview_tool_index(
+    std::span<const BoundCellModelStateSource> sources, const PreviewToolPosition& tool) {
+  for (const auto& source : sources) {
+    if (source.component_id != tool.component_id || !source.publication) continue;
+    const auto names = source.publication->canonical_joint_names();
+    for (std::size_t i = 0; i < names.size(); ++i) {
+      if (names[i] == tool.compiled_joint_name && i < source.target_indices.size() &&
+          source.target_indices[i] != BoundCellModelStateSource::kNotBound)
+        return source.target_indices[i];
+    }
+  }
+  return std::nullopt;
+}
+
 std::vector<BoundCellModelStateSource> bind_cell_model_state(
     const CellModelStateSources& sources, const std::span<const std::string> coordinate_names,
     const std::span<const std::string> own_coordinate_names) {

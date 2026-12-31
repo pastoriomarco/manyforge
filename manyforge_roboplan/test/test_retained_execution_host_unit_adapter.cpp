@@ -1807,13 +1807,15 @@ TEST(RetainedExecutionHostUnitAdapter,
   NativeFixture fixture;
   auto adapter = MakeAdapter(fixture, MANYFORGE_EXECUTION_HOST_TARGET_ROOT);
   // OD-541: every Stop form goes on an urgent link (here Headless's); the
-  // Stop status read on the observation socket.
+  // Stop status read on the component socket.
   const UrgentLinks links(adapter);
   const auto process = adapter.EnsureRunning(*fixture.query);
   ASSERT_EQ(process.state(), component_manager::ProcessPresenceState::kPresent);
   const host_detail::UrgentClient urgent(links.headless());
   const auto ordinary =
       fixture.execution_run_root.path() / "execution-command.sock";
+  const auto component =
+      fixture.execution_run_root.path() / "execution-component.sock";
   const auto observation =
       fixture.execution_run_root.path() / "execution-observation.sock";
   const auto identity = ExecutionPacket(
@@ -1864,7 +1866,7 @@ TEST(RetainedExecutionHostUnitAdapter,
     ASSERT_NE(event_id, nullptr) << encoded;
     ASSERT_TRUE(event_id->is_number()) << encoded;
     const auto read = ExecutionPacket(
-        observation, "{\"api_version\":\"manyforge.execution_command.v6\","
+        component, "{\"api_version\":\"manyforge.execution_command.v6\","
                   "\"command\":\"read_stop\",\"event_id\":" +
                       std::to_string(
                           static_cast<std::uint64_t>(event_id->as_number())) +
@@ -1991,14 +1993,12 @@ TEST(RetainedExecutionHostUnitAdapter,
   const auto routed = [&](const content_identity::CanonicalValue &reply) {
     const auto refusal = code(reply);
     return refusal != "execution_component_command_unsupported" &&
-           refusal != "execution_control_command_unsupported" &&
+           refusal != "execution_observation_command_unsupported" &&
            refusal != "execution_ordinary_command_unsupported" &&
            refusal != "execution_command_invalid";
   };
 
-  // Every Stop form (urgent links, OD-541), the Stop status read
-  // (observation socket) and carried-object-lost (ordinary socket): the
-  // component socket refuses them unexecuted.
+  // The component socket refuses urgent Stop commands and carried-object-lost.
   const std::vector<std::string> stop_lane{
       packet("stop_program_run", "{\"request_context\":" + context() +
                                      ",\"program_run_id\":154}"),
@@ -2017,8 +2017,6 @@ TEST(RetainedExecutionHostUnitAdapter,
           core::RequestKeyText(TestRequestKey(++request_sequence)) +
           "\",\"recognized_route\":\"/api/execution/stops\",\"reason\":"
           "\"recognized_stop_payload_invalid\",\"source_label\":null," + attribution + "}",
-      "{\"api_version\":\"manyforge.execution_command.v6\",\"command\":"
-      "\"read_stop\",\"event_id\":1," + attribution + "}",
       packet("set_carried_object_lost",
              "{\"controllable_component_id\":\"robot\",\"command_target_id\":"
              "\"arm\",\"level\":false,\"carried_object_attachment_id\":null,"
@@ -2029,9 +2027,13 @@ TEST(RetainedExecutionHostUnitAdapter,
               "execution_component_command_unsupported");
   }
 
-  // Component actions (plain and recover-enable), their preflight and the
-  // component model are served on the component socket only.
+  // Only the component socket serves these commands.
   const std::vector<std::string> component_lane{
+      "{\"api_version\":\"manyforge.execution_command.v6\",\"command\":"
+      "\"read_stop\",\"event_id\":1," + attribution + "}",
+      R"({"api_version":"manyforge.execution_command.v6","command":"read_planning_job","job_id":"missing"})",
+      R"({"api_version":"manyforge.execution_command.v6","command":"cancel_planning_job","job_id":"missing"})",
+      R"({"api_version":"manyforge.execution_command.v6","command":"release_planning_job","job_id":"missing"})",
       R"({"api_version":"manyforge.execution_command.v6","command":"read_component_model"})",
       R"({"api_version":"manyforge.execution_command.v6","command":"component_recovery_preflight","request":{"component_id":"absent.component"}})",
       R"({"api_version":"manyforge.execution_command.v6","command":"component_action","request":{"action":"enable","component_id":"absent.component"}})",
@@ -2107,7 +2109,7 @@ TEST(RetainedExecutionHostUnitAdapter,
     const auto *id = accepted->find_object_member("event_id");
     ASSERT_NE(id, nullptr);
     event_id = static_cast<std::uint64_t>(id->as_number());
-    const auto read = ExecutionPacket(observation, read_stop());
+    const auto read = ExecutionPacket(component, read_stop());
     EXPECT_NE(read.find_object_member("stop_status"), nullptr)
         << content_identity::canonical_json(read);
     const auto admission = ExecutionPacket(ordinary, admission_get);
@@ -2157,7 +2159,7 @@ TEST(RetainedExecutionHostUnitAdapter,
     { const LaneClient closed(ordinary); }
     { const LaneClient closed(observation); }
     EXPECT_TRUE(routed(ExecutionPacket(component, model_read)));
-    EXPECT_NE(ExecutionPacket(observation, read_stop()).find_object_member("stop_status"),
+    EXPECT_NE(ExecutionPacket(component, read_stop()).find_object_member("stop_status"),
               nullptr);
     EXPECT_TRUE(routed(ExecutionPacket(ordinary, admission_get)));
     EXPECT_TRUE(observed(ExecutionPacket(observation, observation_read)));
@@ -2169,7 +2171,7 @@ TEST(RetainedExecutionHostUnitAdapter,
   const LaneClient waiting_ordinary(ordinary);
   const LaneClient waiting_observation(observation);
   EXPECT_TRUE(routed(ExecutionPacket(component, model_read)));
-  EXPECT_NE(ExecutionPacket(observation, read_stop()).find_object_member("stop_status"),
+  EXPECT_NE(ExecutionPacket(component, read_stop()).find_object_member("stop_status"),
             nullptr);
   EXPECT_TRUE(routed(ExecutionPacket(ordinary, admission_get)));
   EXPECT_TRUE(observed(ExecutionPacket(observation, observation_read)));

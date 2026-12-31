@@ -87,6 +87,47 @@ previewed pose. Which bodies may touch a held object is set on the attach
 node (`touch_bodies`), and which may touch an object before it is attached by
 a [collision rule](COLLISION_RULES.md).
 
+## Change PincOpen fingers or add pads
+
+Select the PincOpen component in **Components** and open **Jaw geometry**.
+Configure either jaw independently, even when two grippers use the same
+card. Leave a side alone to keep its stock finger.
+
+1. Choose **Replace finger** for the rigid support or **Replace pad** for
+   the gripping face. A replacement finger keeps its pad. Choose **Remove
+   pad** for a one-piece jaw.
+2. Select both the visual and collision meshes, then **Use both meshes**.
+   Use STL or DAE files under an allowed folder. Relative paths start at
+   the Scenario folder. Set the scale of each mesh separately, for example
+   0.001 on all three axes for an STL drawn in millimetres.
+3. Enter each pad's position in metres and roll, pitch and yaw in degrees
+   relative to the moving jaw. The replacement finger uses that frame
+   directly. See the [pivot locations and axes](../../manyforge_example_models/models/pincopen/README.md#jaw-mesh-coordinates).
+4. **Apply** and check both jaws throughout their travel. The closed
+   position, payload and TCP stay as configured. You are responsible for
+   mechanical clearance, including the jaw and pad pairs excluded from
+   self-collision checks. Verify the grip centre at the intended opening.
+5. The stock TCP selects `gripper_pads`. The Mock bin-picking example uses
+   it for planning and descent; the Isaac example uses its own `long_pad_tcp`
+   with the same pads. Attach names the pads separately.
+   For a one-piece jaw, select `gripper_fingers` on a [custom TCP](TCPS.md)
+   and update Attach. Select both groups only if both should touch the part.
+   Removing a pad grants no permission to the support.
+
+Save the Scenario to keep the selection. Export includes the stock model
+and the selected meshes. **Restore stock finger** and **Restore stock pad** work
+independently. Update TCPs and rules referencing pads before removing the
+last pad.
+
+For Isaac Sim, make a separate USD layer over the example. Under
+`/World/lite6_grf_ros2/po_left_jaw` or `po_right_jaw`, replace `visual0`
+and `segment0` through `segment7` for the finger. For the pad, replace
+`pad_visual` and `pad_segment0` through `pad_segment7`. Disable superseded
+shapes. Keep each pad beneath its rigid jaw with the same local transform, units
+and scale as in Composer. Keep the existing joint and drive. Check the
+collision overlay, jaw opening and closing, then verify the camera mask
+and contacts in simulation. Editing the Scenario leaves the USD unchanged.
+
 ## Pneumatic grippers
 
 Start from one of the Mock or Real pneumatic example Scenarios below; each has
@@ -177,6 +218,85 @@ For a tool with its own ros2_control lane, each independently commanded
 target has its own joint and stock gripper controller. These controllers
 share one controller manager and switch together. The parameterized tool
 described above uses pneumatic wiring.
+
+## PincOpen stall detection
+
+PincOpen uses a 0.5 s stall timeout in both Mock and Isaac. The stock Mock
+controller starts its timer at goal acceptance and resets it on movement.
+Isaac starts only after the drive joint moves toward the target. It counts
+simulation time from fresh, advancing joint samples. The drive joint must stay
+within a total spread of 0.001 rad for the full interval. All six joints must
+be present. Normal completion checks each joint against its target. A retry
+of the same target immediately after a confirmed cancel or stall may start
+stationary if the measured opening has stayed within 0.001 rad of the hold. A missing joint, a repeated timestamp or stale feedback interrupts
+the check. If motion never starts, the overall command timeout still applies.
+
+The timeout is set in the tool's `mock_controllers.yaml` (`stall_timeout`)
+and in the Isaac lane's `gripper_bridges/pincopen.yaml` (`stall_timeout_s`).
+In Isaac, 0 disables stall detection. Other tools keep their controller settings.
+A stall reports the measured position and keeps the original drive target.
+The Program step decides whether that stop is acceptable. Cancellation
+holds the measured opening when available.
+
+## Part held range
+
+For a position gripper, the optional `part_held` step setting uses the joint's
+unit (rad or m). `min_position` and `max_position` are inclusive.
+`expected_position` is the opening for planning the retreat with the part.
+It must lie in the range. The drive target must be outside the range.
+Use `tool_part_held` in the pick
+template to set the plan and the close together.
+
+In Mock the controller moves to `expected_position` instead of the drive
+target. Arrival with measured feedback inside the range gives a simulated
+hold (`mock_part_held_simulated`). This checks withdrawal at the planned
+opening. It does not check whether a part is present or simulate contact.
+Steps without a range keep their commanded position.
+
+In Isaac and Real a range requires the controller to report a stall with a measured position
+inside the range. Reaching the target without contact fails. So do missing
+measurements, a timeout and an abort. A stalled jaw can be jammed against
+another object. Acceptance alone cannot prove which object is held.
+The range replaces the deployment stall window for this step only.
+Without a step range, an existing deployment stall window still checks a
+completed Close as before. With neither setting, an early stall now fails
+even if an external controller reports success under `driver_result`.
+
+### Monitoring the grip
+
+Read the position tool's system input `workpiece_grasped.<command_target_id>`
+in a node or rule. For example, a target named `gripper` exposes
+`workpiece_grasped.gripper`. The signal becomes true after an accepted
+range step with fresh feedback. Passing through the range during a move
+does not confirm a grip.
+
+An arm Stop, pause or Resume preserves a completed grip. Missing feedback
+makes the reading unavailable. When fresh feedback returns, monitoring
+continues. A canceled close cannot establish a grip. Disable, Reset and
+replacement of the gripper owner invalidate the watch without reporting a drop.
+
+The first measured position outside the range clears the signal. Returning
+inside the range cannot restore it. Run a new range step to confirm a new
+grip. If the part is attached, the configured grasp loss response applies.
+By default the part stays attached in the Scene. This is the recommended
+setting. After the arm has stopped, open the gripper, detach the part and
+then move to a safe pose. The
+[UR10e recovery example](INTERRUPTS.md#grasp-lost-as-a-program-event)
+does these steps in its Program.
+
+On **Attach object**, enable **Detach if fingers close past the held range**
+to use the last carried Scene pose as an estimate. Only the first departure
+counts. Opening too far, an unknown closing direction or an unavailable pose
+leaves the part attached. The gripper's open and closed presets determine
+which side means closed. The estimated pose cannot tell you where a dropped
+part landed. Check the cell before continuing.
+
+This option detaches while the arm is still slowing down. In the Scene the
+part is then a free object between the closed fingers. The collision check
+can turn the Stop into a fault, and the next move can be refused because it
+starts in a collision. Use the option only if your recovery handles both.
+
+A deliberate release command ends monitoring of the previous grip.
 
 ## Grasp confirmation
 
@@ -292,7 +412,7 @@ commanded position, the command finishes and the controller's own result
 settles it, instead of the fingers being held short of the target. The tolerance is in the gripper's position unit (m
 or rad) and deliberately wide. Its default is the tool's lane row
 `gripper_stop_finish_tolerance` (about 5% of the stroke: Robotiq 2F-85
-0.04 rad, 2F-140 0.035 rad, xArm gripper 0.04 rad, Lite gripper 0.0004 m on
+0.04 rad, 2F-140 0.035 rad, PincOpen 0.055 rad, xArm gripper 0.04 rad, Lite gripper 0.0004 m on
 Mock). A position gripper's row can override it, from the Deployment's
 gripper settings ("Stop finish tolerance"; blank keeps the default) or as
 `"stop_finish_tolerance": <value>` (0 or more; 0 always cancels). Like other
@@ -306,13 +426,15 @@ tool has no controller manager of its own. Its launch
 (`isaac_gripper.launch.py`) publishes the tool's description. The tool's
 `lanes.isaac` row picks the transport (`gripper_transport`):
 
-- `ros_gripper_command` (Robotiq 2F-140): a ParallelGripperCommand action
+- `ros_gripper_command` (Robotiq 2F-140 and PincOpen): a ParallelGripperCommand action
   `<controller>/gripper_cmd`, served by a bridge that the tool's launch also
   runs; its parameters are the lane's `gripper_bridges/<model>.yaml`, named
   by the row's `gripper_bridge`. The row also has
   `gripper_stop_finish_tolerance`.
 - `isaac_joint_state_effort` (Lite gripper): an effort written straight to
-  the joint command topic, completion after the dwell, no bridge.
+  the joint command topic, completion after the dwell, no bridge. The row
+  can state `state_rate_hz`, the nominal rate of its state topic: with it,
+  signal recordings include the gripper's position.
 
 The row also names the command and state topics, the completion policy and
 the open/closed positions and efforts; `manyforge_isaac_adapter/lane/README.md`

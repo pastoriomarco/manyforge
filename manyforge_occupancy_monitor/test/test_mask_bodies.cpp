@@ -70,8 +70,19 @@ TEST(OccupancyMask, KeepsEveryShapeAndLooksUpEachFrameOnce) {
   EXPECT_NE(mesh.identity, nullptr);
   EXPECT_DOUBLE_EQ(bodies[2].pose.position_m.z_m, 0.1);
   EXPECT_DOUBLE_EQ(bodies[2].pose.position_m.x_m, 0.5);
-  EXPECT_TRUE(bodies[0].clear_volume);
-  EXPECT_FALSE(bodies[3].clear_volume);  // a scene object is only masked
+  EXPECT_TRUE(bodies[0].robot_body);
+  EXPECT_FALSE(bodies[3].robot_body);
+}
+
+TEST(OccupancyMask, ImmediateClearUsesOnlySceneObjectsInTheMapFrame) {
+  auto mask = World();
+  mask.bodies.push_back({"scene/other", OccupancyMaskRole::kSceneObject, "link", {},
+                         roboplan_backend::OccupancyMaskSphere{0.05}});
+  std::vector<occupancy_map::Body> bodies;
+  FixedSceneBodies(mask, "world", bodies);
+  ASSERT_EQ(bodies.size(), 1U);
+  EXPECT_FALSE(bodies.front().robot_body);
+  EXPECT_DOUBLE_EQ(bodies.front().pose.position_m.x_m, 1.0);
 }
 
 TEST(OccupancyMask, LeavesSceneObjectsOutWhenTheSettingIsOff) {

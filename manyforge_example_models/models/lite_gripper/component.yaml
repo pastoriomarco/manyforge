@@ -39,6 +39,7 @@ lanes:
     controller: lite_gripper_controller   # its ParallelGripperCommand action is <controller>/gripper_cmd
     command_topic: /isaac_joint_commands_gripper
     state_topic: /isaac_joint_states
+    state_rate_hz: 150            # nominal rate of state_topic; sizes the motion trace, does not limit the simulator
     completion_policy: dwell_elapsed
     open_position: 0.0081
     closed_position: 0.0

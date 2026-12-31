@@ -27,9 +27,11 @@
 //   - masks: the query's mask logits, bilinear (half-pixel centres, no
 //     antialias) straight to the crop size, foreground = logit > 0, stored as
 //     the tight rectangle around the foreground (`roi`);
-//   - tiles: each tile decoded into the full frame, then a greedy per-class
-//     merge across tiles by mask IoU in the tiles' shared region (candidates
-//     not cut by an inner tile side first, then by score).
+//   - repeats: one object reported twice (under two classes, by two queries or
+//     by two tiles) is kept once: candidates not cut by an inner crop side
+//     first, then by score, are dropped when their mask IoU with a kept
+//     instance of any class exceeds `duplicate_iou`. Between tiles the IoU
+//     counts only the region both see.
 // Arithmetic is float32 in the reference's order; the library is built with
 // -ffp-contract=off so the masks match the reference bit for bit.
 //
@@ -49,7 +51,7 @@ namespace manyforge::perception::rfdetr
 // How the camera image enters the network (the export is static, one image per
 // run): `Stretch` resizes the whole image to the input (rfdetr's own predict());
 // `CenterCrop` takes the central square; `Tiles` the overlapping squares of side
-// min(width, height) along the long axis (1280x720: x 0 and 560), merged.
+// min(width, height) along the long axis (1280x720: x 0 and 560).
 enum class Fit : std::uint8_t { Stretch, CenterCrop, Tiles };
 
 struct PixelRect
@@ -82,8 +84,9 @@ struct DecoderConfig
   // Upper bound of the export's queries (Seg Medium 200, XLarge 300).
   std::uint32_t max_queries{300};
   float score_threshold{0.5F};
-  // Tiles only: merge mask-IoU threshold and the inner-edge tolerance (pixels).
-  double tile_iou{0.5};
+  // Mask IoU above which two instances are the same object, and the tolerance
+  // (pixels) for a box cut by an inner side of its crop.
+  double duplicate_iou{0.5};
   double edge_tolerance_px{2.0};
 };
 
@@ -136,7 +139,7 @@ private:
     std::uint32_t flat;
   };
   void DecodeRun(const RawOutputs & run, std::uint32_t tile, std::vector<Instance> & out);
-  void Merge(std::vector<Instance> & instances);
+  void RemoveRepeats(std::vector<Instance> & instances);
 
   DecoderConfig config_;
   std::vector<Placement> placements_;

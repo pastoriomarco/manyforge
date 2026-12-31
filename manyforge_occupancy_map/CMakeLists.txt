@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.15)
-project(manyforge_occupancy_map VERSION 0.5.0 LANGUAGES CXX)
+project(manyforge_occupancy_map VERSION 0.5.1 LANGUAGES CXX)
 
 option(BUILD_TESTING "Build unit tests" ON)
 find_package(Eigen3 REQUIRED)
@@ -12,6 +12,7 @@ set(core_include "${CMAKE_CURRENT_SOURCE_DIR}/../manyforge_core/include")
 add_library(manyforge_occupancy_map STATIC
   src/occupancy_map.cpp
   src/self_filter.cpp
+  src/scene_mesh.cpp
   src/serialization.cpp
   src/tree_copy.cpp
   src/removal.cpp

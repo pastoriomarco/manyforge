@@ -239,7 +239,7 @@ describe('Program parameter binding continuity', () => {
     const program: ProgramAuthoringDocument = {
       api_version: 'manyforge.program.v5',
       program_profile: 'manyforge-cell-v1',
-      catalog: { api_version: 'manyforge.node_catalog.v4', content_version: '5.2.0' },
+      catalog: { api_version: 'manyforge.node_catalog.v4', content_version: '5.3.0' },
       blackboard: { namespaces: [], keys: [
         { key: 'selection', type: 'scene_selection_result', access: 'write', persistence: 'run' },
         { key: 'wrong_type', type: 'bool', access: 'write', persistence: 'run' },
@@ -260,12 +260,12 @@ describe('Program parameter binding continuity', () => {
     };
     const selected = tree({
       node_id: 'scene.attach_carried_object',
-      parameters: { on_grasp_lost: { raise_alarm: false, stop_motion: false, set_key: null, detach: true } },
+      parameters: { on_grasp_lost: { raise_alarm: false, stop_motion: false, set_key: null } },
     });
     const program: ProgramAuthoringDocument = {
       api_version: 'manyforge.program.v5',
       program_profile: 'manyforge-cell-v1',
-      catalog: { api_version: 'manyforge.node_catalog.v4', content_version: '5.2.0' },
+      catalog: { api_version: 'manyforge.node_catalog.v4', content_version: '5.3.0' },
       blackboard: {
         namespaces: [],
         keys: [

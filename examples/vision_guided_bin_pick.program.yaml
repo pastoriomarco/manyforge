@@ -97,9 +97,9 @@ blackboard:
     owner: program
 catalog:
   api_version: manyforge.node_catalog.v4
-  content_version: 5.2.0
+  content_version: 5.3.0
 program_profile: manyforge-cell-v1
-program_revision: sha256:314395b6d72ccc5d46dfb59cb219b362bc9eaa968d7dafc52adc88d999419716
+program_revision: sha256:057cbee64e9db5846424b2f8819b06a88545ab89881a9e44a03018a5c1ba4282
 scene:
 - pose:
     frame_ref:

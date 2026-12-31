@@ -97,6 +97,7 @@ enum class CommandKind {
   kReadStop,
   kGetOperationRecovery,
   kApplyOperationRecovery,
+  kCloseOperation,
   kReset,
   kStop,
   kStopProgramRun,
@@ -133,7 +134,7 @@ enum class CommandKind {
   /// submission-ordered lane (OD-213 (1)).
   kPlanPick,
   kPlanPlace,
-  /// Planning-job read, cancel and release (observation socket); memory only.
+  /// Planning-job read, cancel and release (component socket); memory only.
   kReadPlanningJob,
   kCancelPlanningJob,
   kReleasePlanningJob,
@@ -178,7 +179,7 @@ DecodeProgramMockSimulationSignals(const CanonicalValue& rows);
 [[nodiscard]] bool ReadsManagerScene(const CommandKind kind) noexcept;
 
 /// The in-memory Stop-progression read of the stable Kernel. It is served on
-/// the observation socket (OD-537), never on the ordinary one.
+/// the component socket, never on the ordinary one.
 [[nodiscard]] bool IsStopStatusRead(const CommandKind kind) noexcept;
 
 /// Component actions (plain and recover-enable), their recovery preflight and
@@ -189,7 +190,7 @@ DecodeProgramMockSimulationSignals(const CanonicalValue& rows);
 [[nodiscard]] bool IsPlanningJobCommand(const CommandKind kind) noexcept;
 
 /// `read_planning_job`, `cancel_planning_job`, `release_planning_job`: memory
-/// only, served on the observation socket (OD-537).
+/// only, served on the component socket.
 [[nodiscard]] bool IsPlanningJobControl(const CommandKind kind) noexcept;
 
 /// Every Stop form preempts advisory planning before it is dispatched: a
@@ -306,6 +307,7 @@ struct Command final {
   std::optional<core::OperationControlRequestDTO> control;
   std::optional<core::OperationRevision> expected_operation_revision;
   std::optional<core::KernelRecoveryActionRequestDTO> operation_recovery;
+  std::optional<core::KernelCloseRequestDTO> operation_close;
   std::optional<core::StopIntentDTO> stop;
   const core::StopIntentView *stop_view{};
   /// Body of `stop_all`, `halt` and `cell_stop`.

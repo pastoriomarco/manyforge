@@ -523,8 +523,7 @@ ProviderModel::ProviderModel(
 {
   if (config_.model_id.empty() || config_.model_revision.empty() ||
     config_.provider_session.empty() || config_.capture_wait_ns <= 0 ||
-    config_.buffer_frames == 0 || !config_.settle_frames || !config_.duplicate_iou ||
-    !Fraction(*config_.duplicate_iou) || config_.mesh_count == 0 ||
+    config_.buffer_frames == 0 || !config_.settle_frames || config_.mesh_count == 0 ||
     std::any_of(config_.class_mesh.begin(), config_.class_mesh.end(),
       [&](std::uint32_t mesh) {return mesh >= config_.mesh_count;}) ||
     next_stamp_ <= 0 || next_stamp_ > kMaxProcessingStamp)
@@ -760,13 +759,7 @@ Update ProviderModel::ReceiveDetections(
   std::stable_sort(filtered.begin(), filtered.end(), [](const Detection & a, const Detection & b) {
       return a.score > b.score;
     });
-  for (const auto & detection : filtered) {
-    if (std::none_of(job.result.detections.begin(), job.result.detections.end(),
-      [&](const Detection & existing) {
-        return existing.class_id == detection.class_id &&
-               IntersectionOverUnion(existing.box, detection.box) > *config_.duplicate_iou;
-      })) {job.result.detections.push_back(detection);}
-  }
+  job.result.detections = std::move(filtered);
   if (job.request.order == Order::TopToBottom) {
     std::stable_sort(job.result.detections.begin(), job.result.detections.end(),
       [](const Detection & a, const Detection & b) {

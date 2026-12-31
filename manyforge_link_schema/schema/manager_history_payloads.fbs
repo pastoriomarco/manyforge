@@ -200,6 +200,10 @@ table ManagerHistoryAttemptFacts {
   /// As the v5 P4 attempt batch carries it: the node instance whose motion
   /// joined this motion's blend; absent when none did.
   blend_joined_into:string (omittable);
+  /// The failed attempt's rejected joint configuration, as carried by P4.
+  rejected_pose:RejectedPose (omittable);
+  pick_evidence:PickEvidence (omittable);
+  applied_model:P4AppliedModel (omittable);
 }
 
 /// A scene change's facts: exactly 7 members (scene_change_record

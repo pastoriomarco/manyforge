@@ -1147,11 +1147,11 @@ class DiskLimits:
 
 
 # The site settings file (machine facts). The launchers read only its disk
-# members, `core_dumps`, `ros` and `client_origins`; the Manager and the
+# members, folders, `core_dumps`, `ros` and `client_origins`; the Manager and the
 # execution host read the file themselves.
 SITE_SETTINGS_SCHEMA = "manyforge.site.v4"
 SITE_SETTINGS_MAX_BYTES = 1024 * 1024
-_SITE_MEMBERS = frozenset({"schema", "device_addresses", "project_folders",
+_SITE_MEMBERS = frozenset({"schema", "device_addresses", "project_folders", "model_folders",
                            "disk_always_free_bytes", "disk_machine_minimum_bytes",
                            "core_dumps", "ros", "client_origins"})
 # The largest integer a JSON number carries exactly.
@@ -1326,6 +1326,28 @@ def _site_integer(site: Mapping[str, object], name: str, low: int, high: int, de
     return int(value)
 
 
+def site_folders(site: Mapping[str, object], member: str) -> list[str]:
+    """Validate host path spelling here. Only the host launcher can check existence."""
+    folders = site.get(member, [])
+    if not isinstance(folders, list):
+        raise ValueError(f"{member} must be a list of absolute host paths")
+    label = "model" if member == "model_folders" else "project"
+    seen: set[str] = set()
+    for folder in folders:
+        if not isinstance(folder, str) or not os.path.isabs(folder) or "\0" in folder:
+            raise ValueError(f"{label} folder must be an existing absolute directory: {folder!r}")
+        if folder in seen:
+            raise ValueError(f"{member} repeats {folder!r}")
+        seen.add(folder)
+        name = os.path.basename(os.path.normpath(folder)) or "/"
+        if ":" in folder or "," in name or name != name.strip():
+            raise ValueError(
+                f"unsupported {label} folder {folder!r}: paths cannot contain ':', "
+                "and folder names cannot contain ',' or start or end with whitespace; rename the folder"
+            )
+    return folders
+
+
 def _checked_site(site: object) -> dict:
     """A decoded site settings document whose schema line, members and ``core_dumps`` shape are valid."""
     if not isinstance(site, dict):
@@ -1339,6 +1361,10 @@ def _checked_site(site: object) -> dict:
                 raise ValueError(f"site settings {name} needs schema manyforge.site.v2: change the first "
                                  "line's schema to manyforge.site.v2; no other change is needed")
     site_client_origins(site)
+    if "model_folders" in site:
+        if site["schema"] != SITE_SETTINGS_SCHEMA:
+            raise ValueError("site settings model_folders needs schema manyforge.site.v4")
+        site_folders(site, "model_folders")
     if "core_dumps" in site:
         core_dumps = site["core_dumps"]
         if (not isinstance(core_dumps, dict) or set(core_dumps) != {"enabled", "max_bytes"}

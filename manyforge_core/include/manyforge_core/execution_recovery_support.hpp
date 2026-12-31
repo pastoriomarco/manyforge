@@ -196,10 +196,18 @@ RecoveryAdmissionDecision evaluate_recovery_admission(
     const KernelRecoveryActionRequestDTO& request, const RecoveryAuthorityCapture& capture,
     const KernelRecoveryAssessmentDTO& assessment);
 
+/// The same for a close of the execution `assessment` describes: decided on
+/// `eligible_close`, whatever the recovery status offers.
+RecoveryAdmissionDecision evaluate_close_admission(const KernelCloseRequestDTO& request,
+                                                   const KernelRecoveryAssessmentDTO& assessment);
+
 /// Rejection error construction (allocates; call after the authority lock
 /// is released or on the already-rejected path).
 ErrorDTO recovery_action_rejection_error(const KernelRecoveryActionRequestDTO& request,
                                          const KernelRecoveryAssessmentDTO& assessment,
                                          std::string_view rejection_reason);
+ErrorDTO close_rejection_error(const KernelCloseRequestDTO& request,
+                               const KernelRecoveryAssessmentDTO& assessment,
+                               std::string_view rejection_reason);
 
 }  // namespace manyforge::core

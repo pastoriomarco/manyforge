@@ -191,6 +191,8 @@ IsaacGripperFacts isaac_gripper_facts(const roboplan_backend::ModelLaneRow &row,
   const bool has_bridge = row.adapter_keys.contains("gripper_bridge");
   if (facts.transport_kind == kGripperCommandTransport) {
     if (!has_bridge) fail("lanes.isaac.gripper_bridge", core::ProblemKind::missing);
+    if (row.adapter_keys.contains("state_rate_hz"))
+      fail("lanes.isaac.state_rate_hz", core::ProblemKind::not_allowed);
     facts.stop_finish_tolerance = positive(row, "gripper_stop_finish_tolerance");
     facts.bridge_parameters_file =
         settings.lane_dir / "gripper_bridges" / key(row, "gripper_bridge");
@@ -199,15 +201,18 @@ IsaacGripperFacts isaac_gripper_facts(const roboplan_backend::ModelLaneRow &row,
            core::ProblemKind::missing);
     try {
       const auto bridge = YAML::Load(read_file(*facts.bridge_parameters_file));
-      const auto params = bridge["manyforge_isaac_gripper_action_bridge"]["ros__parameters"];
-      facts.feedback_rate_hz = 1.0 / params["publish_period_s"].as<double>(0.05);
+      const auto node = bridge["/**/manyforge_isaac_gripper_action_bridge"];
+      if (!node) fail("lanes.isaac.gripper_bridge", core::ProblemKind::missing);
+      const auto params = node["ros__parameters"];
+      facts.feedback_rate_hz = 1.0 / params["publish_period_s"].as<double>();
     } catch (const YAML::Exception &error) {
       fail("lanes.isaac.gripper_bridge", core::ProblemKind::syntax, error.what());
     }
   } else if (facts.transport_kind == kEffortTransport) {
     if (has_bridge) fail("lanes.isaac.gripper_bridge", core::ProblemKind::not_allowed);
-    // TODO-measure: declare the measured Isaac joint-state publisher rate here.
-    // The simulator publishes independently of the controller manager.
+    // The simulator publishes `state_topic` at its own rate, not the controller manager's.
+    if (row.adapter_keys.contains("state_rate_hz"))
+      facts.feedback_rate_hz = positive(row, "state_rate_hz");
   } else {
     fail("lanes.isaac.gripper_transport", core::ProblemKind::unsupported);
   }

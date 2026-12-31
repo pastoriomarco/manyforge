@@ -50,7 +50,7 @@ const std::string kStart = "3f9a00000000002a";
   return Obj({{"api_version", Text("manyforge.program.v5")},
               {"program_profile", Text("manyforge-cell-v1")},
               {"blackboard", Obj({{"keys", Arr({})}, {"namespaces", Arr({})}})},
-              {"catalog", Obj({{"api_version", Text("manyforge.node_catalog.v4")}, {"content_version", Text("5.2.0")}})},
+              {"catalog", Obj({{"api_version", Text("manyforge.node_catalog.v4")}, {"content_version", Text("5.3.0")}})},
               {"program_revision", Text(kRevision)},
               {"tree", tree}});
 }

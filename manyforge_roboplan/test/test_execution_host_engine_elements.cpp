@@ -10,6 +10,7 @@
 // command body it hands to the host. No sleeps: waits are bounded condition
 // waits; operation and Stop ends are pumped explicitly.
 #include "execution_host_engine_elements.hpp"
+#include "execution_host_typed_values.hpp"
 #include "urgent_stop_element_test_support.hpp"
 
 #include <flatbuffers/flatbuffers.h>
@@ -21,6 +22,7 @@
 #include <manyforge_core/resource_addressed_execution_kernel.hpp>
 #include <manyforge_core/types/io_motion_rule.hpp>
 #include <manyforge_core/types/request_key.hpp>
+#include <manyforge_core/types/typed_error.hpp>
 #include <manyforge_link_schema/execution_command_generated.h>
 #include <manyforge_link_schema/execution_reply_generated.h>
 #include <manyforge_link_schema/l1_generated.h>
@@ -371,6 +373,23 @@ Body ApplyRecovery() {
     const auto request = link::CreateOperationRecoveryRequest(b, key, link::RecoveryAction::replan_from_stopped_state,
                                                               principal, 5U, 6U, 4242U, reason);
     return link::CreateApplyOperationRecoveryCommand(b, 7U, 3U, request).Union();
+  };
+}
+Body CloseOperation(const std::optional<std::uint64_t> assessment_revision) {
+  return [assessment_revision](Fbb &b) {
+    const auto key = b.CreateString("88000000000000070000000000000041");
+    const auto principal = b.CreateString("program_runner");
+    const auto reason = b.CreateString("close");
+    link::CloseOperationCommandBuilder command(b);
+    command.add_operation_id(7U);
+    command.add_expected_operation_revision(3U);
+    command.add_request_key(key);
+    command.add_principal_id(principal);
+    if (assessment_revision) command.add_expected_assessment_revision(*assessment_revision);
+    command.add_expected_control_command_epoch(6U);
+    command.add_expected_execution_id(4242U);
+    command.add_reason(reason);
+    return command.Finish().Union();
   };
 }
 Body Cancel(const std::uint64_t target) {
@@ -826,6 +845,10 @@ class FakeHost final : public EngineHost {
   std::map<std::uint64_t, ControlEndRead> controls_ended;  // operation -> end
   Gate *submit_gate{};
   /// The Active TCP reset's tool-offset send (a wait on ROS).
+  std::atomic<int> scene_reloads{0};
+  void ClosePerceptionRun(bool scene_reloaded) noexcept override {
+    if (scene_reloaded) ++scene_reloads;
+  }
   Gate *reset_active_tcp_gate{};
   Gate *valve_gate{};
   std::optional<Gate> planning_gate;
@@ -969,6 +992,12 @@ class FakeHost final : public EngineHost {
         const auto result = link::CreateRecoveryActionResult(b, true, link::RecoveryAction::replan_from_stopped_state,
                                                              0, key, assessment);
         return ok(link::CreateApplyOperationRecoveryReply(b, result).Union());
+      }
+      case link::Command::close_operation: {
+        const auto key = b.CreateString(call.at("request_key"));
+        const auto assessment = Assessment(b, offered, execution_id);
+        const auto result = link::CreateCloseOperationResult(b, true, 0, key, assessment);
+        return ok(link::CreateCloseOperationReply(b, result).Union());
       }
       case link::Command::register_io_watch: {
         std::uint64_t id{};
@@ -1365,6 +1394,14 @@ class FakeHost final : public EngineHost {
         }
         break;
       }
+      case link::Command::close_operation: {
+        const auto *close = static_cast<const link::CloseOperationCommand *>(body);
+        fields["operation_id"] = std::to_string(close->operation_id());
+        fields["request_key"] = Str(close->request_key());
+        const auto revision = close->expected_assessment_revision();
+        fields["expected_assessment_revision"] = revision ? std::to_string(*revision) : "absent";
+        break;
+      }
       case link::Command::register_io_watch: {
         const auto *watch = static_cast<const link::RegisterIoWatchCommand *>(body);
         if (watch->request() != nullptr) {
@@ -1461,7 +1498,7 @@ struct Facts {
       discarded_preparations.emplace_back(request, reason);
     };
     hooks.blend_status = [this](std::uint64_t request, link::P2BlendStatus status,
-                                std::optional<link::P2BlendReasonT> reason) {
+                                std::optional<engine_facts::BlendReason> reason) {
       if (status == link::P2BlendStatus::ready)
         log.Add("blend ready " + std::to_string(request));
       else if (reason)
@@ -1989,6 +2026,7 @@ TEST(EngineElementsCatalog, EveryRowHasItsBodyAndE4Class) {
       {{EK::kTarget, "cancel"}, E4::kCompletes},
       {{EK::kTarget, "reset"}, E4::kCompletes},
       {{EK::kTarget, "apply_operation_recovery"}, E4::kCompletes},
+      {{EK::kTarget, "close_operation"}, E4::kCompletes},
       {{EK::kTarget, "gripper_command"}, E4::kOpens},
       {{EK::kTarget, "query_target"}, E4::kCompletes},
       {{EK::kDataExchange, "exchange"}, E4::kCompletes},
@@ -2672,6 +2710,245 @@ TEST_F(Bench, RobotStartIsAcceptedOnThePoolThenItsOneResult) {
   EXPECT_EQ(value->terminal_error(), nullptr);
 }
 
+core::ErrorDTO BlockedTarget(const bool ik) {
+  link::ErrorDetailsPlanningFailureT details;
+  details.component_id = "r1";
+  details.collision_body_a = "jaw";
+  details.collision_body_b = "bin";
+  details.rejected_joint_names = {"j2", "j1"};
+  details.rejected_positions_rad = {-0.25, 0.5};
+  details.rejected_gripper_joint_names = {"jaw_b", "jaw_a"};
+  details.rejected_gripper_positions_si = {0.003, -0.002};
+  return ik ? core::MakeError("ik_failed", core::ErrorReason::native_ik_collision, std::move(details))
+            : core::MakeError("planning_failed", core::ErrorReason::native_goal_state_collision, std::move(details));
+}
+
+void CheckRejectedTarget(const link::RejectedPose &pose) {
+  EXPECT_EQ(Str(pose.component_id()), "r1");
+  const auto *joints = pose.joints();
+  ASSERT_NE(joints, nullptr);
+  ASSERT_EQ(joints->joint_names()->size(), 2U);
+  ASSERT_EQ(joints->positions_rad()->size(), 2U);
+  EXPECT_EQ(Str(joints->joint_names()->Get(0)), "j2");
+  EXPECT_EQ(Str(joints->joint_names()->Get(1)), "j1");
+  EXPECT_EQ(joints->positions_rad()->Get(0), -0.25);
+  EXPECT_EQ(joints->positions_rad()->Get(1), 0.5);
+  const auto *gripper = pose.gripper_joints();
+  ASSERT_NE(gripper, nullptr);
+  ASSERT_EQ(gripper->joint_names()->size(), 2U);
+  ASSERT_EQ(gripper->positions_si()->size(), 2U);
+  EXPECT_EQ(Str(gripper->joint_names()->Get(0)), "jaw_b");
+  EXPECT_EQ(Str(gripper->joint_names()->Get(1)), "jaw_a");
+  EXPECT_EQ(gripper->positions_si()->Get(0), 0.003);
+  EXPECT_EQ(gripper->positions_si()->Get(1), -0.002);
+}
+
+TEST_F(Bench, ABlockedTargetCarriesItsRejectedJointsBesideTheTerminalError) {
+  Route(11U, Row::target_submit, Robot(), Submit(11U));
+  Expect(11U, Frame::kAccepted);
+  MotionEndRead end;
+  end.state = OperationState(100U, core::OperationStateKind::kFailed, BlockedTarget(false));
+  host.ended[100U] = std::move(end);
+  EXPECT_TRUE(PumpUntilEnded());
+  const auto result = Expect(11U, Frame::kResult);
+  const auto *value = result.Result<link::SubmitResult>(link::L1Result::target_submit);
+  ASSERT_NE(value, nullptr);
+  EXPECT_EQ(value->outcome(), link::MotionOutcome::failed);
+  ASSERT_NE(value->terminal_error(), nullptr);
+  EXPECT_EQ(value->terminal_error()->reason(), link::ErrorReason::native_goal_state_collision);
+  const auto *pose = value->rejected_pose();
+  ASSERT_NE(pose, nullptr);
+  CheckRejectedTarget(*pose);
+  EXPECT_FALSE(pose->candidate_index().has_value());
+  EXPECT_FALSE(pose->stage().has_value());
+}
+
+TEST(RejectedPose, NoPoseForStartCollisionPathFailureOrUnsolvedIk) {
+  Fbb fbb;
+  auto planning = BlockedTarget(false);
+  for (const auto reason : {core::ErrorReason::native_start_state_collision, core::ErrorReason::native_rrt_failed}) {
+    planning.reason = reason;
+    EXPECT_TRUE(typed_values::WriteRejectedPose(fbb, planning).IsNull());
+  }
+  auto unsolved = BlockedTarget(true);
+  unsolved.reason = core::ErrorReason::native_ik_no_solution;
+  EXPECT_TRUE(typed_values::WriteRejectedPose(fbb, unsolved).IsNull());
+}
+
+TEST(RejectedPose, GripperEvidenceIsOptionalAndMustBeComplete) {
+  auto error = BlockedTarget(true);
+  auto *details = core::DetailsOf<link::ErrorDetailsPlanningFailureT>(error);
+  ASSERT_NE(details, nullptr);
+  details->rejected_gripper_positions_si.pop_back();
+  Fbb fbb;
+  const auto offset = typed_values::WriteRejectedPose(fbb, error);
+  ASSERT_FALSE(offset.IsNull());
+  EXPECT_EQ(flatbuffers::GetTemporaryPointer(fbb, offset)->gripper_joints(), nullptr);
+}
+
+TEST(RejectedPose, CheckedPathSampleKeepsTheGripperSeparateFromTheArmAndPrecedesLaterIk) {
+  link::ErrorDetailsCollisionT details;
+  details.component_id = "r1";
+  details.first_failure_joint_names = {"j1", "peer", "j2", "jaw_a", "jaw_b"};
+  details.first_failure_positions_rad = {0.5, 0.8, -0.25, -0.002, 0.003};
+  details.collision_result = std::make_unique<link::ErrorDetailsCollisionCollisionResultT>();
+  details.collision_result->first_failure_pair = {"jaw", "neighbour"};
+  details.collision_result->rejected_joint_indices = {2, 0};
+  details.collision_result->rejected_gripper_joint_indices = {4, 3};
+  auto error = core::MakeError("validation_collision", std::move(details));
+  Fbb fbb;
+  const auto ordinary = typed_values::WriteRejectedPose(fbb, error);
+  ASSERT_FALSE(ordinary.IsNull());
+  CheckRejectedTarget(*flatbuffers::GetTemporaryPointer(fbb, ordinary));
+  fbb.Clear();
+  using Stage = core::PickCandidateStageDTO;
+  core::PickPlacePlanningResultDTO result;
+  result.selected_object_id = core::SceneResourceId("part");
+  result.reports.push_back({0U, {{Stage::kDescend, false, std::move(error)}}});
+  result.reports.push_back({1U, {{Stage::kApproach, false, BlockedTarget(true)}}});
+  result.attempted_candidate_count = result.reports.size();
+  const PlanningJobSnapshot job{"sequence", true, PlanningJobState::kDone,
+                                std::make_shared<const PlanningJobOutcome>(result)};
+  fbb.Finish(typed_values::WritePlanningJob(fbb, job));
+  const auto *pose = flatbuffers::GetRoot<link::PlanningJob>(fbb.GetBufferPointer())->planning_result()->rejected_pose();
+  ASSERT_NE(pose, nullptr);
+  CheckRejectedTarget(*pose);
+  EXPECT_EQ(pose->stage(), link::PickCandidateStage::descend);
+  EXPECT_EQ(pose->candidate_index(), 0U);
+}
+
+TEST(PlanningJobResult, FailedPickRecordsTargetAndDistinctBlockingPartFromThePlanningScene) {
+  core::PickPlacePlanningResultDTO result;
+  result.selected_object_id = core::SceneResourceId("part");
+  result.candidate_count = 8U;
+  result.attempted_candidate_count = 1U;
+  auto error = BlockedTarget(true);
+  auto *details = core::DetailsOf<link::ErrorDetailsPlanningFailureT>(error);
+  ASSERT_NE(details, nullptr);
+  details->collision_body_b = "scene/other/shape/0";
+  result.reports.push_back({1U, {{core::PickCandidateStageDTO::kDescend, false, std::move(error)}},
+                            core::PickDirectionDTO{false, -5.0}});
+  core::LogicalSceneSnapshotDTO scene{{}, core::CellId("cell:test"), 1U, 1U, 1U, {}, {}, {}};
+  scene.revision.revision_id = 42U;
+  for (const auto *name : {"part", "other"}) {
+    scene.objects.push_back({core::SceneResourceId(name), {core::BoxShapeDTO{{0.1, 0.2, 0.3}}},
+                             core::CellFixedSceneObjectPlacementDTO{scene.cell_id, core::Pose3DTO{}},
+                             std::nullopt, {}});
+  }
+  result.failed_pick_scene = std::make_shared<const core::LogicalSceneSnapshotDTO>(std::move(scene));
+  Fbb fbb;
+  const PlanningJobSnapshot job{"sequence", true, PlanningJobState::kDone,
+                                std::make_shared<const PlanningJobOutcome>(result)};
+  fbb.Finish(typed_values::WritePlanningJob(fbb, job));
+  const auto *failed = flatbuffers::GetRoot<link::PlanningJob>(fbb.GetBufferPointer())->planning_result();
+  ASSERT_NE(failed, nullptr);
+  const auto *evidence = failed->pick_evidence();
+  ASSERT_NE(evidence, nullptr);
+  EXPECT_EQ(evidence->scene_revision_id(), 42U);
+  EXPECT_EQ(evidence->candidate_count(), 8U);
+  EXPECT_EQ(evidence->attempted_count(), 1U);
+  ASSERT_TRUE(evidence->roll_deg().has_value());
+  EXPECT_EQ(*evidence->roll_deg(), -5.0);
+  ASSERT_NE(evidence->target(), nullptr);
+  ASSERT_NE(evidence->blocker(), nullptr);
+  EXPECT_EQ(Str(evidence->target()->scene_resource_id()), "part");
+  EXPECT_EQ(Str(evidence->blocker()->scene_resource_id()), "other");
+  ASSERT_NE(evidence->blocker()->box_dimensions_m(), nullptr);
+  EXPECT_EQ(evidence->blocker()->box_dimensions_m()->z_m(), 0.3);
+}
+
+TEST(PlanningJobResult, PreviewTimeoutKeepsItsBudgetAndCauseOnThePickAndPlaceWire) {
+  for (const bool pick : {true, false}) {
+    link::ErrorDetailsPlanningJobT timing;
+    timing.planning_elapsed_ns = 2'250'000'001;
+    timing.planning_budget_ns = 2'000'000'000;
+    auto error = core::MakeError("planning_timeout", core::ErrorReason::motion_preview_planning_timeout,
+                                 std::move(timing));
+    error.producer = "kernel";
+    auto cause = core::MakeError("planning_failed", core::ErrorReason::planning_cancelled_by_interrupt);
+    cause.producer = "kernel";
+    core::SetCause(error, std::move(cause));
+    core::PickPlacePlanningResultDTO result;
+    result.selected_object_id = core::SceneResourceId("part");
+    result.attempted_candidate_count = 1U;
+    result.reports.push_back({1U, {{core::PickCandidateStageDTO::kApproach, false, std::move(error)}}});
+    const PlanningJobSnapshot job{"sequence", pick, PlanningJobState::kDone,
+                                  std::make_shared<const PlanningJobOutcome>(result)};
+    Fbb fbb;
+    ::testing::internal::CaptureStderr();
+    fbb.Finish(typed_values::WritePlanningJob(fbb, job));
+    const auto output = ::testing::internal::GetCapturedStderr();
+    EXPECT_EQ(output.find("manyforge_typed_error_schema_mismatch code=planning_timeout"), std::string::npos)
+        << output;
+    const auto *planned = flatbuffers::GetRoot<link::PlanningJob>(fbb.GetBufferPointer())->planning_result();
+    ASSERT_NE(planned, nullptr);
+    ASSERT_EQ(planned->reports()->size(), 1U);
+    const auto *stages = planned->reports()->Get(0)->stages();
+    ASSERT_EQ(stages->size(), 1U);
+    const auto *sent = stages->Get(0)->error();
+    ASSERT_NE(sent, nullptr);
+    EXPECT_EQ(Str(sent->code()), "planning_timeout");
+    EXPECT_EQ(sent->reason(), link::ErrorReason::motion_preview_planning_timeout);
+    const auto *budget = sent->details_as_planning_job();
+    ASSERT_NE(budget, nullptr);
+    EXPECT_EQ(budget->planning_elapsed_ns(), 2'250'000'001);
+    EXPECT_EQ(budget->planning_budget_ns(), 2'000'000'000);
+    ASSERT_NE(sent->cause(), nullptr);
+    EXPECT_EQ(sent->cause()->reason(), link::ErrorReason::planning_cancelled_by_interrupt);
+    EXPECT_EQ(planned->rejected_pose(), nullptr);
+  }
+}
+
+TEST(PlanningJobResult, PickAndPlaceUseOnlyTheFirstNamedCollisionForTheRejectedPose) {
+  using Stage = core::PickCandidateStageDTO;
+  for (const bool pick : {true, false}) {
+    core::PickPlacePlanningResultDTO result;
+    result.selected_object_id = core::SceneResourceId("part");
+    if (pick) {
+      result.reports.push_back({1U, {{Stage::kApproach, false,
+                                      core::MakeError("ik_failed", core::ErrorReason::native_ik_no_solution)}}});
+    }
+    const auto index = pick ? 2U : 1U;
+    result.reports.push_back({index, {{Stage::kApproach, true, std::nullopt},
+                                      {Stage::kDescend, false, BlockedTarget(true)}}});
+    if (pick) result.reports.push_back({3U, {{Stage::kApproach, false, BlockedTarget(false)}}});
+    result.attempted_candidate_count = result.reports.size();
+    Fbb fbb;
+    const auto write = [&]() {
+      fbb.Clear();
+      const PlanningJobSnapshot job{"sequence", pick, PlanningJobState::kDone,
+                                    std::make_shared<const PlanningJobOutcome>(result)};
+      fbb.Finish(typed_values::WritePlanningJob(fbb, job));
+      return flatbuffers::GetRoot<link::PlanningJob>(fbb.GetBufferPointer())->planning_result();
+    };
+    const auto *failed = write();
+    ASSERT_NE(failed, nullptr);
+    const auto *pose = failed->rejected_pose();
+    ASSERT_NE(pose, nullptr);
+    CheckRejectedTarget(*pose);
+    EXPECT_EQ(pose->candidate_index(), index);
+    EXPECT_EQ(pose->stage(), link::PickCandidateStage::descend);
+
+    // A named collision without joint evidence must not inherit the next candidate's pose.
+    auto &first_pair = *result.reports[index - 1U].stages.back().error;
+    auto *details = core::DetailsOf<link::ErrorDetailsPlanningFailureT>(first_pair);
+    ASSERT_NE(details, nullptr);
+    details->rejected_joint_names.clear();
+    details->rejected_positions_rad.clear();
+    EXPECT_EQ(write()->rejected_pose(), nullptr);
+
+    if (!pick) continue;
+    // A later successful candidate suppresses the failed attempts' pose.
+    result.plan.emplace();
+    result.plan->selected_object_id = result.selected_object_id;
+    result.status = core::PickPlacePlanningStatusDTO::kPlanned;
+    result.reports.back().stages.back().error.reset();
+    result.reports.back().stages.back().succeeded = true;
+    first_pair = BlockedTarget(true);
+    EXPECT_EQ(write()->rejected_pose(), nullptr);
+  }
+}
+
 TEST_F(Bench, AFailedMotionCarriesItsTypedTerminalError) {
   Route(11U, Row::target_submit, Robot(), Submit(11U));
   Expect(11U, Frame::kAccepted);
@@ -2693,6 +2970,7 @@ TEST_F(Bench, AFailedMotionCarriesItsTypedTerminalError) {
   // The typed error round-trips: its reason and its details arm.
   EXPECT_EQ(value->terminal_error()->reason(), link::ErrorReason::tracking_error_exceeded);
   EXPECT_NE(value->terminal_error()->details_as_execution_abort(), nullptr);
+  EXPECT_EQ(value->rejected_pose(), nullptr);
 }
 
 TEST_F(Bench, AnUnreadableMotionEndIsUnknownWithItsTypedError) {
@@ -2892,6 +3170,25 @@ TEST_F(Bench, ServoGripperResetAndRecoveryAreServedAsTheRobots) {
   const auto *value = result.Result<link::ResetResult>(link::L1Result::target_reset);
   ASSERT_NE(value, nullptr);
   EXPECT_EQ(value->outcome(), link::ControlOutcome::succeeded);
+}
+
+TEST_F(Bench, ACloseIsServedWithAndWithoutAnAssessment) {
+  std::uint64_t id = 81U;
+  for (const auto revision : {std::optional<std::uint64_t>{}, std::optional<std::uint64_t>{5U}}) {
+    Route(id, Row::target_close_operation, Robot(), CloseOperation(revision));
+    const auto closed = Expect(id, Frame::kResult);
+    const auto *reply = closed.Result<link::CloseOperationReply>(link::L1Result::target_close_operation);
+    ASSERT_NE(reply, nullptr);
+    EXPECT_TRUE(reply->result()->accepted());
+    EXPECT_EQ(Str(reply->result()->request_key()), "88000000000000070000000000000041");
+    const auto calls = host.CallsOf(link::Command::close_operation);
+    ASSERT_FALSE(calls.empty());
+    EXPECT_EQ(calls.back().lane, Lane::kPlanning);
+    EXPECT_EQ(calls.back().at("operation_id"), "7");
+    EXPECT_EQ(calls.back().at("expected_assessment_revision"), revision ? "5" : "absent");
+    ++id;
+  }
+  EXPECT_TRUE(host.CallsOf(link::Command::apply_operation_recovery).empty());
 }
 
 // ---------------------------------------------------------------------------
@@ -3296,6 +3593,19 @@ TEST_F(Bench, AnActiveTcpResetRunsOnTheRunsLineNeverOnTheLinkThread) {
   EXPECT_EQ(calls.front().lane, Lane::kPlanning);
   gate.Open();
   static_cast<void>(Expect(170U, Frame::kResult));
+  EXPECT_EQ(host.scene_reloads.load(), 0);
+}
+
+TEST_F(Bench, VerifiedSceneReloadClearsPerceptionBeforeTheTcpServiceReturns) {
+  Gate gate;
+  host.reset_active_tcp_gate = &gate;
+  Route(170U, Row::run_reset_active_tcp, Kind(),
+        [](Fbb &b) { return link::CreateResetActiveTcpCommand(b, Attribution(b), true).Union(); }, std::nullopt);
+  ASSERT_TRUE(gate.Entered());
+  EXPECT_EQ(host.scene_reloads.load(), 1);
+  gate.Open();
+  static_cast<void>(Expect(170U, Frame::kResult));
+  EXPECT_EQ(host.scene_reloads.load(), 1);
 }
 
 TEST_F(Bench, OpenRunRechecksReferencedDevicesBeforeOpeningRoutes) {

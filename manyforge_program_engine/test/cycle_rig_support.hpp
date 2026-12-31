@@ -948,7 +948,7 @@ struct CycleRig {
   /// before its `accepted`, event_loop.cpp Admit; before S9b: F4 first).
   /// `resident`: the Kernel still holds each operation (its F4's `resident`;
   /// absent reads false): an operator Continue then closes it with
-  /// `apply_operation_recovery` (run_owner.cpp `_close_task`).
+  /// `close_operation` (run_owner.cpp `_close_task`).
   /// `details`: the refusal's typed details, as the code's details table
   /// requires them (error_details.fbs; e.g. `sequence_id` for
   /// no_feasible_candidate).
