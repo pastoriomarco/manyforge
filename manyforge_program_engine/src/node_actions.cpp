@@ -3306,7 +3306,9 @@ class MotionAction final : public ActionBase {
           return DescribeMapped(Result(), AssessmentFact(), pending_interrupt_trip_.value_or(false),
                                 pending_interrupt_outcome_, close_accepted_);
         case Step::kDrainingInterruption: {
-          PendingEffect effect = Effect(PendingEffectKind::kFailurePending, PendingOutcome::kInterrupted);
+          const bool late = drained_interruption_.has_value() && drained_interruption_->stopped_by_earlier_failure();
+          PendingEffect effect = Effect(PendingEffectKind::kFailurePending,
+                                        late ? PendingOutcome::kStoppedByEarlierFailure : PendingOutcome::kInterrupted);
           if (drained_interruption_.has_value() && drained_interruption_->failure().has_value())
             effect.code = drained_interruption_->failure()->code();
           return effect;
@@ -3352,7 +3354,7 @@ class MotionAction final : public ActionBase {
     if (step_ == Step::kClosingForInterrupt)
       return AfterInterruptClose(context);
     if (step_ == Step::kDrainingInterruption)
-      return std::move(*drained_interruption_);
+      return EndStopped(context, std::move(*drained_interruption_));
     if (const link::LinkError *error = refused())
       return OnRefusal(context, *error);
     const link::SubmitResult *result = Result();
@@ -3378,24 +3380,13 @@ class MotionAction final : public ActionBase {
       case ResultPath::kHeld:
         return LeafStep::NotStarted(
             TypedError::Make(codes::kProgramNodeStopFenceActive, ErrorReason::held_before_admission));
-      case ResultPath::kStoppedByEarlierFailure: {
-        link::NodeAddressIn caused;
-        link::ErrorDetailsExecutionAbortIn details;
-        if (const link::NodeAddress *by = value.caused_by(); by != nullptr) {
-          caused.node_attempt_id = by->node_attempt_id();
-          caused.node_instance_id = View(by->node_instance_id());
-          details.caused_by = &caused;
-        }
-        // Spec 400 §7.4.5 (D33): its outcome key says so; not a failure.
-        return Outcome(context, LeafStep::StoppedByEarlierFailure(TypedError::Encode(codes::kStoppedByEarlierFailure, details)),
-                       "stopped_by_earlier_failure");
-      }
       case ResultPath::kInterruptRule:
         return InterruptResult(context, value.outcome(), EndedBy(value));
       case ResultPath::kInterruptStopFailed:
         // A trip contained beyond the rule's threshold: the rule failed.
         return InterruptResult(context, value.outcome(), link::MotionEndedBy::rule_failed);
       case ResultPath::kInterrupted:
+      case ResultPath::kStoppedByEarlierFailure:
         return FinishInterruption(context, value);
       case ResultPath::kPreempted: {
         const std::string_view outcome = link::EnumNameMotionOutcome(value.outcome());
@@ -3773,8 +3764,41 @@ class MotionAction final : public ActionBase {
                    "failed");
   }
 
+  [[nodiscard]] static bool StoppedByLateFailure(const link::SubmitResult &value) noexcept {
+    return value.outcome() == link::MotionOutcome::stopped_by_earlier_failure;
+  }
+  /// A stopped motion's own end. One stopped by an earlier failure names the
+  /// node that failed; it is no failure of its own.
+  [[nodiscard]] LeafStep StoppedStep(const link::SubmitResult &value) const {
+    if (!StoppedByLateFailure(value))
+      return LeafStep::Interrupted(InterruptedReason(&value));
+    link::NodeAddressIn caused;
+    link::ErrorDetailsExecutionAbortIn details;
+    if (const link::NodeAddress *by = value.caused_by(); by != nullptr) {
+      caused.node_attempt_id = by->node_attempt_id();
+      caused.node_instance_id = View(by->node_instance_id());
+      details.caused_by = &caused;
+    }
+    return LeafStep::StoppedByEarlierFailure(TypedError::Encode(codes::kStoppedByEarlierFailure, details));
+  }
+  /// The outcome key says that an earlier failure stopped the motion; an
+  /// interruption writes none.
+  LeafStep EndStopped(LeafContext &context, LeafStep step) {
+    if (!step.stopped_by_earlier_failure())
+      return step;
+    const auto *details = step.failure()->error().details_as_execution_abort();
+    const link::NodeAddress *by = details != nullptr ? details->caused_by() : nullptr;
+    const bool own_trigger = by != nullptr && by->node_attempt_id() == attempt_.node_attempt_id &&
+                             View(by->node_instance_id()) == attempt_.node_instance_id;
+    return Outcome(context, std::move(step), "stopped_by_earlier_failure", {}, own_trigger);
+  }
+
   LeafStep FinishInterruption(LeafContext &context, const link::SubmitResult &value) {
-    if (!IsInterruptMotion(kind()) && request().has_value()) {
+    // The cause's node fails, not this one: the motion's own retry and
+    // `pause_for_operator` do not apply, and its operation is closed before
+    // the tree goes on, so the next branch may use the same participant.
+    const bool late = StoppedByLateFailure(value);
+    if ((late || !IsInterruptMotion(kind())) && request().has_value()) {
       // A motion its parent ended (v2_owner.py `drain_invalidated`,
       // 1909-1980, with `_close_decidable` 560-640): it waits, resident, until
       // the Kernel's current assessment of THIS stopped execution decides
@@ -3790,7 +3814,7 @@ class MotionAction final : public ActionBase {
           step_ = Step::kWaitingAssessment;
           return LeafStep::Running(Wait::ForRequest(*request()));
         }
-        if (RetryCollision(current)) return CloseForRetry(context, &value);
+        if (!late && RetryCollision(current)) return CloseForRetry(context, &value);
         // Decided: an operator hold stays resident for its Resume; an ended
         // child (drain_invalidated) and a Program-requested Stop, fault or
         // collision (`_fail_to_tree`: the run owner records its failure) are
@@ -3800,23 +3824,23 @@ class MotionAction final : public ActionBase {
         const bool operator_hold =
             current != nullptr && current->recovery_class() == link::RecoveryClass::ordinary_operator_stop;
         const bool program_stop = !ending() && !operator_hold;
-        LeafStep final_step = LeafStep::Interrupted(InterruptedReason(&value));
-        if (close && (ending() || (program_stop && !capture_.holds_failure))) {
+        LeafStep final_step = StoppedStep(value);
+        if (close && (ending() || late || (program_stop && !capture_.holds_failure))) {
           CloseRequest request;
           BuildClose(request, &value, false);
           ForgetRequest();
           step_ = Step::kDrainingInterruption;
           auto sent = SendAndWait(context, request.out);
           if (!sent.running())
-            return final_step;  // An impossible close leaves the operation for Reset.
+            return EndStopped(context, std::move(final_step));  // An impossible close leaves the operation for Reset.
           drained_interruption_ = std::move(final_step);
           return sent;
         }
       }
     }
-    if (ending() && IsInterruptMotion(kind()) && Assessment() != nullptr && CloseEligible())
+    if (!late && ending() && IsInterruptMotion(kind()) && Assessment() != nullptr && CloseEligible())
       SendCloseAfter(context, &value);
-    return LeafStep::Interrupted(InterruptedReason(&value));
+    return EndStopped(context, StoppedStep(value));
   }
 
   /// FinishInterruption's first question: the stopped operation is still
@@ -3854,7 +3878,8 @@ class MotionAction final : public ActionBase {
   /// FinishInterruption waits for a later F4 row (pending_ordinary_stop_).
   [[nodiscard]] bool OrdinaryStopWaits(const link::SubmitResult &value,
                                        const link::OperationAssessmentValue *fact) const {
-    return !IsInterruptMotion(kind()) && request().has_value() && Resident(value, fact) && StoppedUndecided(fact);
+    return (StoppedByLateFailure(value) || !IsInterruptMotion(kind())) && request().has_value() &&
+           Resident(value, fact) && StoppedUndecided(fact);
   }
   /// A failed result waits for a decidable assessment (retry budget left)
   /// only while its operation is resident, as OrdinaryStopWaits (OD-503): a
@@ -3960,6 +3985,7 @@ class MotionAction final : public ActionBase {
       case ResultPath::kInterruptOther:
         return InterruptWait(value, fact);
       case ResultPath::kInterrupted:
+      case ResultPath::kStoppedByEarlierFailure:
         return OrdinaryStopWaits(value, fact) ? RowWait::kOrdinaryStop : RowWait::kNone;
       case ResultPath::kFailed:
         return FailureWaits(value, fact) ? RowWait::kFailureDecidable : RowWait::kNone;
@@ -4019,6 +4045,7 @@ class MotionAction final : public ActionBase {
       case ResultPath::kInterruptStopFailed:
         return DescribeInterrupt(value, fact, value->outcome(), link::MotionEndedBy::rule_failed);
       case ResultPath::kInterrupted:
+      case ResultPath::kStoppedByEarlierFailure:
         return DescribeInterrupted(value, fact);
       case ResultPath::kPreempted: {
         if (PreemptedSuccess()) {
@@ -4034,11 +4061,6 @@ class MotionAction final : public ActionBase {
       case ResultPath::kHeld: {
         PendingEffect effect = Effect(PendingEffectKind::kResultReady, PendingOutcome::kNotStarted);
         effect.code = codes::kProgramNodeStopFenceActive;
-        return effect;
-      }
-      case ResultPath::kStoppedByEarlierFailure: {
-        PendingEffect effect = Effect(PendingEffectKind::kFailurePending, PendingOutcome::kStoppedByEarlierFailure);
-        effect.code = codes::kStoppedByEarlierFailure;
         return effect;
       }
       case ResultPath::kSucceeded: {
@@ -4067,19 +4089,25 @@ class MotionAction final : public ActionBase {
     effect.code = codes::kNodeRequestInterrupted;
     if (value == nullptr)
       return effect;
-    if (const auto snapshot = OperationSnapshotFromFacts(0U, RequestFacts{fact, value});
-        snapshot.has_value() && snapshot->state == OperationState::kInterrupted)
+    const bool late = StoppedByLateFailure(*value);
+    if (late) {
+      effect = Effect(PendingEffectKind::kFailurePending, PendingOutcome::kStoppedByEarlierFailure);
+      effect.code = codes::kStoppedByEarlierFailure;
+    } else if (const auto snapshot = OperationSnapshotFromFacts(0U, RequestFacts{fact, value});
+               snapshot.has_value() && snapshot->state == OperationState::kInterrupted) {
       effect.code = snapshot->reason_code;
-    else
+    } else {
       effect.code = TerminalCode(value, codes::kNodeRequestInterrupted);
-    if (!IsInterruptMotion(kind()) && request().has_value() && Resident(*value, fact) && !StoppedUndecided(fact)) {
+    }
+    if ((late || !IsInterruptMotion(kind())) && request().has_value() && Resident(*value, fact) &&
+        !StoppedUndecided(fact)) {
       const link::RecoveryAssessment *current = CurrentInterruptedAssessment(fact);
-      if (RetryCollision(current)) return std::nullopt;
+      if (!late && RetryCollision(current)) return std::nullopt;
       const bool operator_hold =
           current != nullptr && current->recovery_class() == link::RecoveryClass::ordinary_operator_stop;
       effect.sends_close = current != nullptr && current->eligible_close() &&
-                           (ending() || (!ending() && !operator_hold && !capture_.holds_failure));
-    } else if (ending() && IsInterruptMotion(kind())) {
+                           (ending() || late || (!operator_hold && !capture_.holds_failure));
+    } else if (!late && ending() && IsInterruptMotion(kind())) {
       effect.sends_close = CloseEligible(fact);
     }
     return effect;
@@ -4911,9 +4939,11 @@ class MotionAction final : public ActionBase {
   /// entering it again starts a new execution. A failure held for the
   /// operator (`pause_for_operator`) is still the same execution: an
   /// operator Retry keeps the fired triggers and the travelled distance.
+  /// `own_trigger`: the motion was stopped because its own trigger failed,
+  /// which is this node's failure.
   LeafStep Outcome(LeafContext &context, LeafStep step, const std::string_view outcome,
-                   std::vector<KeyWrite> writes = {}) {
-    if (!step.failed() || !capture_.holds_failure)
+                   std::vector<KeyWrite> writes = {}, const bool own_trigger = false) {
+    if (!(step.failed() || own_trigger) || !capture_.holds_failure)
       carry_.triggers.Reset();
     if (store().program().Find(NodeOutcomeKey(attempt_.node_instance_id)) != nullptr)
       writes.push_back(KeyWrite{NodeOutcomeKey(attempt_.node_instance_id), Str(outcome)});

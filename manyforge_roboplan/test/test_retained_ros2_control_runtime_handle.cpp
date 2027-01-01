@@ -5425,7 +5425,11 @@ TEST(RetainedRos2ControlRuntimeHandle, TheLaunchExitEndsItsLoadAtOnce) {
   world.handle->StartBackend();
   ASSERT_TRUE(AwaitLoadState(*load, ControllerLoad::kLoading));
   auto pending = std::async(std::launch::async, [&] { return world.handle->AwaitControllerLoad({}); });
-  EXPECT_TRUE(LoadStaysFor(*load, std::chrono::milliseconds(100)));
+  // The exit meets a load the manager holds.
+  for (const auto end = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+       world.manager.load_history().empty() && std::chrono::steady_clock::now() < end;)
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+  ASSERT_FALSE(world.manager.load_history().empty());
   *exited = true;
   (*world.handle->ControllerLaunchExitWatch())();  // as the launch process does
   ASSERT_EQ(pending.wait_for(std::chrono::seconds(10)), std::future_status::ready);

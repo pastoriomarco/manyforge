@@ -20,7 +20,7 @@ domain: the example uses domain 42 on both machines.
 ## 1. Get ManyForge and build the perception image (Jetson)
 
 ```bash
-git clone --branch v0.5.1 https://github.com/pastoriomarco/manyforge.git
+git clone --branch v0.5.2 https://github.com/pastoriomarco/manyforge.git
 cd manyforge
 ./scripts/compose-dev.sh pull
 docker buildx build -f Dockerfile.perception-isaac-ros \

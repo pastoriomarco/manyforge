@@ -88,9 +88,12 @@ GitHub Actions runs in two tiers. Superseded runs on the same ref are cancelled.
   version) and by hand (`gh workflow run ros-image.yml --ref <ref>`); a run
   whose image inputs are already published builds nothing. When it succeeds,
   `ros-integration` runs the ROS integration and ros2_control Mock-lane suites
-  (`test-all.sh ros` and `ros-e2e`) in that image on the same commit; it never
-  builds the image and does not run nightly on `dev`. Between releases, run the
-  same suites locally (`local-ci`, below).
+  (`test-all.sh ros` and `ros-e2e`) in that image on the same commit. Four
+  runners first compile a quarter of the code each (`test-all.sh ros-compile`),
+  starting from the compiler cache the last run published as the image tag
+  `manyforge-ros:ccache-amd64`; the test runners reuse their objects. It never
+  builds the image. A push to `dev` or `main` runs a short selection of suites;
+  the nightly run on `dev`, a release tag and a manual run do all of them.
 - **Release candidate image:** `manyforge-image` also runs by hand on `dev`
   (`gh workflow run manyforge-image.yml --ref dev`) and publishes
   `manyforge:dev-<12-char sha>`; see [Release candidate image](#release-candidate-image).
@@ -131,12 +134,13 @@ without explicit authorization.
 3. Check the companion pins: the xArm driver fork commit
    (`XARM_SOURCE_COMMIT` in `Dockerfile.ros-lyrical-full`, the same commit in
    `manyforge_xarm_control/vendor/driver.yaml`) is on the fork's
-   `lyrical-no-gazebo` branch. For `v0.5.1`:
+   `lyrical-no-gazebo` branch. For `v0.5.2`:
    `3654c9afef9c51c3bd6723d65ccecca166bc38b0`.
 4. Build a release candidate and run the gates on it (below), then merge `dev`
    into `main` with a merge commit (never a squash, which would cut the link
    between the two branches) and tag
-   `vX.Y.Z` (for this release `v0.5.1`; `v0.5.0` is `main` at `463a7d02`,
+   `vX.Y.Z` (for this release `v0.5.2`; `v0.5.1` is `main` at `90655009`,
+   `v0.5.0` is `main` at `463a7d02`,
    `v0.4.2` is `main` at `c901004b`,
    `v0.4.1` is `main` at `15609ff5`,
    `v0.4.0` is `main` at `805df228`,

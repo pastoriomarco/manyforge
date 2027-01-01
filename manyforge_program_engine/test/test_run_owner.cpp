@@ -18,6 +18,7 @@
 //   defect class), re-expressed on pushed facts.
 
 #include "real_producer_fixtures.hpp"
+#include "execution_host_support.hpp"
 #include "owner_rig_support.hpp"
 #include "p1_request_support.hpp"
 #include "manyforge_program_engine/captured_program.hpp"
@@ -1418,7 +1419,7 @@ TEST(MotionWarnings, CollisionStopHandledByFallbackStillWarnsOnce) {
 }
 
 // D35: a motion's record lists every trigger, fired or not; an answer that
-// follows the result (F15) is History's `trigger_answers` entry, and the
+// follows the result (F15) is History's `motion_trigger_answered` event, and the
 // motion's route ends once nothing more can arrive on it.
 TEST(LateAnswers, ATriggerAnswerAfterTheResultCompletesTheRecordAndEndsTheRoute) {
   OwnerRig rig(RecoveryPolicy::kFail, false, {}, false, LateRigOptions());
@@ -1443,9 +1444,11 @@ TEST(LateAnswers, ATriggerAnswerAfterTheResultCompletesTheRecordAndEndsTheRoute)
   rig.engine.Settle();
   ASSERT_EQ(rig.records.trigger_answers.size(), 1U);
   const CanonicalValue &answer = rig.records.trigger_answers.front();
-  EXPECT_EQ(*answer.find_object_member("node_instance_id"), Text("arm_move"));
-  EXPECT_EQ(*answer.find_object_member("node_attempt_id"), *record->find_object_member("node_attempt_id"));
-  EXPECT_EQ(*answer.find_object_member("index"), CanonicalValue(0.0));
+  EXPECT_EQ(*answer.find_object_member("event"), Text("motion_trigger_answered"));
+  const CanonicalValue &facts = *answer.find_object_member("facts");
+  EXPECT_EQ(*facts.find_object_member("node_instance_id"), Text("arm_move"));
+  EXPECT_EQ(*facts.find_object_member("node_attempt_id"), *record->find_object_member("node_attempt_id"));
+  EXPECT_EQ(*facts.find_object_member("index"), CanonicalValue(0.0));
   EXPECT_EQ(*answer.find_object_member("outcome"), Text("succeeded"));
   // Nothing follows a succeeded write: the route ended, a later F4 of it
   // reaches nothing.
@@ -1460,7 +1463,7 @@ TEST(LateAnswers, ATriggerAnswerAfterTheResultCompletesTheRecordAndEndsTheRoute)
 // `tool_move` is recorded `stopped_by_earlier_failure` caused by
 // `arm_move`, which fails in its place; the Sequence fails and the Fallback
 // takes `free_move`. `arm_move`'s own record is not rewritten (a committed
-// row never changes); its trigger's failure is its `trigger_answers` entry.
+// row never changes); its trigger's failure is its `motion_trigger_answered` event.
 TEST(LateAnswers, ALateTriggerFailureFailsItsMotionInPlaceAndTheFallbackGoesOn) {
   OwnerRig rig(RecoveryPolicy::kFail, false, {}, false, LateRigOptions());
   const std::uint64_t arm = rig.Submit("arm_move");
@@ -1498,8 +1501,8 @@ TEST(LateAnswers, ALateTriggerFailureFailsItsMotionInPlaceAndTheFallbackGoesOn) 
 
 /// `node`'s result after its motion fired trigger 0 and its write is not
 /// answered yet (D35).
-[[nodiscard]] Object FiredUnanswered() {
-  return {{"outcome", Text("succeeded")},
+[[nodiscard]] Object FiredUnanswered(const char *outcome = "succeeded") {
+  return {{"outcome", Text(outcome)},
           {"triggers", Arr({Obj({{"index", IntegerValue(0)}, {"fired", CanonicalValue(true)}})})}};
 }
 
@@ -1522,6 +1525,203 @@ void LateTriggerAnswer(OwnerRig &rig, const std::uint64_t motion, const std::str
   return {{"outcome", Text("stopped_by_earlier_failure")},
           {"caused_by", Obj({{"node_instance_id", Text(cause)},
                              {"node_attempt_id", *AttemptOf(rig, cause)->find_object_member("node_attempt_id")}})}};
+}
+
+/// The settled F4 of a motion the host stopped for a late failure: classed as
+/// an operator's Stop, its operation resident and closable.
+void LateStopAssessment(OwnerRig &rig, const std::uint64_t request) {
+  const auto id = IntegerValue(static_cast<std::int64_t>(request));
+  rig.Accept(request);
+  PostFact(rig.engine, "operation_assessment", {{"request_id", id}},
+           {{"operation_id", id},
+            {"resident", CanonicalValue(true)},
+            {"operation", Obj({{"operation_id", id}, {"operation_revision", IntegerValue(4)},
+                               {"state", Text("stopped")}, {"stop_event_id", IntegerValue(2)}})},
+            {"recovery_assessment", Obj({{"recovery_class", Text("ordinary_operator_stop")},
+                                         {"execution_state", Text("Stopped")},
+                                         {"status", Text("action_required")},
+                                         {"stop_event_id", IntegerValue(2)},
+                                         {"eligible_close", CanonicalValue(true)},
+                                         {"assessment_revision", IntegerValue(6)},
+                                         {"control_command_epoch", IntegerValue(3)},
+                                         {"execution_id", IntegerValue(19)}})}});
+  rig.engine.Settle();
+}
+
+// The stopped motion is no operator hold, whatever the class of its Stop, the
+// order of its assessment and the late failure, and its own recovery policy:
+// nothing to resume, its operation is closed, then the Fallback goes on.
+TEST(LateAnswers, AStoppedMotionsOperationIsClosedBeforeTheFallbackGoesOn) {
+  for (const auto policy : {RecoveryPolicy::kFail, RecoveryPolicy::kPauseForOperator})
+    for (const bool assessed_first : {false, true}) {
+      SCOPED_TRACE(std::string(policy == RecoveryPolicy::kFail ? "fail" : "pause") +
+                   (assessed_first ? ", assessed first" : ", failure first"));
+      OwnerRig rig(policy, false, {}, false, LateRigOptions());
+      const std::uint64_t arm = rig.Submit("arm_move");
+      rig.Result(arm, FiredUnanswered());
+      const std::uint64_t tool = rig.Submit("tool_move");
+      if (assessed_first)
+        LateStopAssessment(rig, tool);
+      LateTriggerAnswer(rig, arm, "failed", tool);
+      if (!assessed_first)
+        LateStopAssessment(rig, tool);
+      EXPECT_EQ(rig.Hold("tool_move"), nullptr);
+      EXPECT_TRUE(rig.owner->Offers().empty());
+      EXPECT_EQ(rig.owner->state(), RunState::kRunning);
+
+      rig.Result(tool, StoppedBy(rig, "arm_move"));
+      const auto closes = rig.Sent("close_operation");
+      ASSERT_EQ(closes.size(), 1U);
+      EXPECT_EQ(rig.Submits("free_move"), 0U);
+      EXPECT_EQ(rig.owner->NodeStatuses().at("arm_move"), "succeeded");
+      rig.Result(closes.front()->request_id, {{"result", Obj({{"accepted", CanonicalValue(true)}})}});
+      EXPECT_EQ(OutcomesOf(rig, "tool_move"), std::vector<std::string>{"stopped_by_earlier_failure"});
+      EXPECT_EQ(rig.owner->NodeStatuses().at("tool_move"), "stopped");
+      EXPECT_EQ(rig.owner->NodeStatuses().at("arm_move"), "failed");
+      EXPECT_EQ(rig.Hold("tool_move"), nullptr);
+      ASSERT_EQ(rig.Submits("free_move"), 1U);
+      rig.Result(rig.Submit("free_move"), {{"outcome", Text("succeeded")}});
+      EXPECT_EQ(rig.owner->state(), RunState::kSucceeded);
+    }
+}
+
+// Two of `arm_move`'s triggers fail and stop `tool_move` once: the first is
+// the failure, both answers are settled and the run ends.
+TEST(LateAnswers, TheFirstOfTwoLateFailuresOfOneStoppedMotionCounts) {
+  OwnerRig rig(RecoveryPolicy::kFail, false, {}, false, LateRigOptions());
+  const std::uint64_t arm = rig.Submit("arm_move");
+  rig.Result(arm, {{"outcome", Text("succeeded")},
+                   {"triggers", Arr({Obj({{"index", IntegerValue(0)}, {"fired", CanonicalValue(true)}}),
+                                     Obj({{"index", IntegerValue(1)}, {"fired", CanonicalValue(true)}})})}});
+  const std::uint64_t tool = rig.Submit("tool_move");
+  const CanonicalValue *armed = AttemptOf(rig, "arm_move");
+  ASSERT_NE(armed, nullptr);
+  const CanonicalValue arm_attempt = *armed->find_object_member("node_attempt_id");
+  const auto fail = [&](const std::int64_t index, const CanonicalValue &error) {
+    const Object subject{{"request_id", IntegerValue(static_cast<std::int64_t>(arm))}, {"index", IntegerValue(index)}};
+    PostFact(rig.engine, "trigger_result", subject, {{"outcome", Text("failed")}, {"error", error}});
+    PostFact(rig.engine, "late_failure", subject,
+             {{"error", error}, {"stopped_request_id", IntegerValue(static_cast<std::int64_t>(tool))}});
+    rig.engine.Settle();
+  };
+  fail(1, Obj({{"code", Text("io_device_write_failed")}, {"details", Obj({})}, {"producer", Text("kernel")}}));
+  fail(0, TriggerWriteFailed());
+  EXPECT_EQ(rig.records.trigger_answers.size(), 2U);
+
+  rig.Result(tool, StoppedBy(rig, "arm_move"));
+  ExpectOnlyArmWarning(rig, arm_attempt, "io_device_write_failed");
+  ASSERT_EQ(rig.Submits("free_move"), 1U);
+  rig.Result(rig.Submit("free_move"), {{"outcome", Text("succeeded")}});
+  EXPECT_EQ(rig.owner->state(), RunState::kSucceeded);
+}
+
+// An operator Stop of the robot had `tool_move` before the failure came, so no
+// motion was stopped for it. `arm_move` fails in its place at once; Resume
+// recovers the stopped operation and goes on with the Fallback's motion, never
+// with `tool_move`.
+TEST(LateAnswers, ALateFailureUnderAnOperatorStopKeepsTheStoppedMotionFromGoingOn) {
+  auto options = LateRigOptions();
+  options.builtin_all = true;
+  OwnerRig rig(RecoveryPolicy::kFail, false, {}, false, options);
+  const std::uint64_t arm = rig.Submit("arm_move");
+  rig.Result(arm, FiredUnanswered());
+  const std::uint64_t tool = rig.Submit("tool_move");
+  const std::set<std::string> held{"tool_move", "free_move"};
+  rig.Scope(held, {"tool_move"}, 2U);
+  rig.Assessment(tool, "stopped", "ordinary_operator_stop");
+  rig.Result(tool, {{"outcome", Text("interrupted")}});
+  rig.Scope(held, {}, 2U);
+  ASSERT_NE(rig.Hold("tool_move"), nullptr);
+
+  LateTriggerAnswer(rig, arm, "failed");
+  EXPECT_EQ(rig.owner->NodeStatuses().at("arm_move"), "failed");
+  EXPECT_EQ(rig.Submits("free_move"), 0U);  // held
+  rig.Command(1U, "resume_motion",
+              {{"group_id", Text("all")},
+               {"expected_hold_revision", IntegerValue(2)},
+               {"request_key", Text("0123456789abcdef0123456789abcd02")}});
+  rig.AnswerAttention();
+  const auto recoveries = rig.Sent("apply_operation_recovery");
+  ASSERT_EQ(recoveries.size(), 1U);
+  rig.Result(recoveries.front()->request_id, {{"result", Obj({{"accepted", CanonicalValue(true)}})}});
+  const auto releases = rig.Sent("release_program_selection");
+  ASSERT_EQ(releases.size(), 1U);
+  rig.engine.Answer(releases.front()->request_id);
+  rig.engine.Settle();
+  rig.Scope({}, {}, 3U);
+  EXPECT_EQ(rig.Submits("tool_move"), 1U);
+  EXPECT_EQ(rig.Submits("free_move"), 1U);
+}
+
+// The failure comes when the motion it belonged to has ended and a Parallel
+// after it runs: no motion was stopped for it, and the tree ends the whole
+// Parallel, both its motions, as a parent does.
+TEST(LateAnswers, ALateFailureEndsAParallelThatRunsAfterItsMotion) {
+  OwnerRigOptions options;
+  options.tree = OwnerRigOptions::Tree::kThenParallel;
+  options.free_move = true;
+  options.history = true;
+  OwnerRig rig(RecoveryPolicy::kFail, false, {}, false, options);
+  const std::uint64_t arm = rig.Submit("arm_move");
+  rig.Result(arm, FiredUnanswered());
+  ASSERT_EQ(rig.Submits("tool_move"), 1U);
+  ASSERT_EQ(rig.Submits("free_move"), 1U);
+  LateTriggerAnswer(rig, arm, "failed");
+  EXPECT_EQ(rig.owner->NodeStatuses().at("arm_move"), "failed");
+  ASSERT_EQ(rig.Sent("cancel").size(), 2U);
+  for (std::size_t i = 0U; i < 2U; ++i)
+    rig.Result(SentAt(rig, "cancel", i)->request_id, {{"outcome", Text("cancelling")}});
+  for (const auto *node : {"tool_move", "free_move"}) {
+    rig.Result(rig.Submit(node), {{"outcome", Text("interrupted")}});
+    rig.SettleInterrupted(node);
+    EXPECT_EQ(OutcomesOf(rig, node), std::vector<std::string>{"interrupted"});
+  }
+  EXPECT_EQ(rig.owner->state(), RunState::kFailed);
+}
+
+// A late failure ends its own branch first. Only a failure propagated to
+// Parallel ends its sibling. A held cause leaves that sibling running.
+void CheckLateFailureBesideMotion(const bool pause) {
+  OwnerRigOptions options;
+  options.tree = OwnerRigOptions::Tree::kBesideMotion;
+  options.free_move = true;
+  if (pause) options.arm_policy = RecoveryPolicy::kPauseForOperator;
+  options.history = true;
+  OwnerRig rig(RecoveryPolicy::kFail, false, {}, false, options);
+  const std::uint64_t arm = rig.Submit("arm_move");
+  const std::uint64_t free = rig.Submit("free_move");
+  rig.Result(arm, FiredUnanswered());
+  const std::uint64_t tool = rig.Submit("tool_move");
+  ASSERT_NE(tool, 0U);
+  LateTriggerAnswer(rig, arm, "failed");
+  ASSERT_EQ(rig.Sent("cancel").size(), 1U);
+  EXPECT_EQ(Member(rig.Sent("cancel").front()->members, "target_request_id"),
+            IntegerValue(static_cast<std::int64_t>(tool)));
+  rig.Result(SentAt(rig, "cancel", 0)->request_id, {{"outcome", Text("cancelling")}});
+  rig.Result(tool, {{"outcome", Text("interrupted")}});
+  rig.SettleInterrupted("tool_move");
+  EXPECT_EQ(rig.owner->NodeStatuses().at("free_move"), "running");
+  if (pause) {
+    EXPECT_EQ(rig.owner->NodeStatuses().at("arm_move"), "held");
+    EXPECT_EQ(rig.Sent("cancel").size(), 1U);
+    return;
+  }
+  EXPECT_EQ(rig.owner->NodeStatuses().at("arm_move"), "failed");
+  ASSERT_EQ(rig.Sent("cancel").size(), 2U);
+  const auto *cancel = SentAt(rig, "cancel", 1);
+  EXPECT_EQ(Member(cancel->members, "target_request_id"), IntegerValue(static_cast<std::int64_t>(free)));
+  rig.Result(cancel->request_id, {{"outcome", Text("cancelling")}});
+  rig.Result(free, {{"outcome", Text("interrupted")}});
+  rig.SettleInterrupted("free_move");
+  EXPECT_EQ(rig.owner->state(), RunState::kFailed);
+}
+
+TEST(LateAnswers, ALateFailureLeavesTheMotionOfAnotherBranchRunningWhileHeld) {
+  CheckLateFailureBesideMotion(true);
+}
+
+TEST(LateAnswers, ALateFailurePropagatedToParallelEndsTheOtherBranch) {
+  CheckLateFailureBesideMotion(false);
 }
 
 TEST(MotionWarnings, PausedLateFailureWarnsOnlyForTheCausingAttempt) {
@@ -1595,6 +1795,180 @@ TEST(LateAnswers, ALateFailureWithNoMotionStoppedEndsTheRunningNodeAndFailsTheCa
   ExpectOnlyArmWarning(rig, Member(record->as_object(), "node_attempt_id"), "motion_trigger_write_failed");
 }
 
+// The parent already took the first child's failure. A later write failure
+// completes History but must not end the Fallback's next child.
+TEST(LateAnswers, AFailedOrInterruptedMotionDoesNotRestartItsFallback) {
+  for (const auto *outcome : {"failed", "interrupted"}) {
+    SCOPED_TRACE(outcome);
+    OwnerRig rig(RecoveryPolicy::kFail, false, {}, false, LateRigOptions());
+    const auto arm = rig.Submit("arm_move");
+    rig.Result(arm, FiredUnanswered(outcome));
+    ASSERT_EQ(rig.Submits("free_move"), 1U);
+    const auto next = rig.Submit("free_move");
+    LateTriggerAnswer(rig, arm, "failed");
+    ASSERT_EQ(rig.records.trigger_answers.size(), 1U);
+    EXPECT_EQ(Member(rig.records.trigger_answers.front().as_object(), "outcome"), Text("failed"));
+    EXPECT_TRUE(rig.Sent("cancel").empty());
+    rig.Result(next, {{"outcome", Text("succeeded")}});
+    EXPECT_EQ(rig.Submits("free_move"), 1U);
+    EXPECT_EQ(rig.sink.ended, std::optional<RunState>(RunState::kSucceeded));
+  }
+}
+
+// A Halt lets the owner receive the motion result and both trigger facts
+// before the tree takes another step. Each delivery advances the event
+// loop, but the tree judges the successful pass at Execute.
+TEST(LateAnswers, AFailureInTheResultsTurnSurvivesUntilTheMotionIsDecided) {
+  for (const bool history : {false, true}) {
+    SCOPED_TRACE(history);
+    auto options = LateRigOptions();
+    options.history = history;
+    OwnerRig rig(RecoveryPolicy::kFail, false, {}, false, options);
+    const auto arm = rig.Submit("arm_move");
+    rig.Scope(std::set<std::string>(rig.nodes.begin(), rig.nodes.end()), {}, 2U, "halt");
+    ASSERT_TRUE(rig.run->halted());
+    rig.Arrive(arm, FiredUnanswered());
+    LateTriggerAnswer(rig, arm, "failed");
+    EXPECT_EQ(rig.Submits("tool_move"), 0U);
+    EXPECT_EQ(rig.Submits("free_move"), 0U);
+    rig.Scope({}, {}, 3U, "none");
+    ASSERT_FALSE(rig.run->halted());
+    EXPECT_EQ(rig.Submits("tool_move"), 0U);
+    ASSERT_EQ(rig.Submits("free_move"), 1U);
+    rig.Result(rig.Submit("free_move"), {{"outcome", Text("succeeded")}});
+    EXPECT_EQ(rig.sink.ended, std::optional<RunState>(RunState::kSucceeded));
+  }
+}
+
+void FailHeldTriggerAndResume(OwnerRig &rig) {
+  const auto arm = rig.Submit("arm_move");
+  const std::set<std::string> held(rig.nodes.begin(), rig.nodes.end());
+  rig.Scope(held, {"arm_move"}, 2U);
+  rig.Assessment(arm, "stopped", "ordinary_operator_stop");
+  auto stopped = FiredUnanswered("interrupted");
+  stopped.emplace_back("travelled", Obj({{"distance_m", Num(0.2)}, {"time_s", Num(0.5)}}));
+  rig.Result(arm, std::move(stopped));
+  rig.Scope(held, {}, 2U);
+  ASSERT_NE(rig.Hold("arm_move"), nullptr);
+  LateTriggerAnswer(rig, arm, "failed");
+  EXPECT_EQ(rig.Submits("arm_move"), 1U);
+  EXPECT_EQ(rig.Submits("free_move"), 0U);
+  rig.Command(1U, "resume_motion",
+              {{"group_id", Text("all")},
+               {"expected_hold_revision", IntegerValue(2)},
+               {"request_key", Text("0123456789abcdef0123456789abcd02")}});
+  rig.AnswerAttention();
+  ASSERT_EQ(rig.Sent("apply_operation_recovery").size(), 1U);
+  rig.Result(SentAt(rig, "apply_operation_recovery")->request_id, {{"result", Obj({{"accepted", CanonicalValue(true)}})}});
+  ASSERT_EQ(rig.Sent("release_program_selection").size(), 1U);
+  rig.engine.Answer(SentAt(rig, "release_program_selection")->request_id);
+  rig.engine.Settle();
+  rig.Scope({}, {}, 3U);
+}
+
+// An operator-held interruption has not yet been given to the parent.
+// Resume must not continue an arm move whose output was never set.
+TEST(LateAnswers, AFailedTriggerWhileHeldSendsResumeToTheFallback) {
+  auto options = LateRigOptions();
+  options.builtin_all = true;
+  OwnerRig rig(RecoveryPolicy::kFail, false, {}, false, options);
+  ASSERT_NO_FATAL_FAILURE(FailHeldTriggerAndResume(rig));
+  EXPECT_EQ(rig.Submits("arm_move"), 1U);
+  EXPECT_EQ(rig.Submits("tool_move"), 0U);
+  ASSERT_EQ(rig.Submits("free_move"), 1U);
+  rig.Result(rig.Submit("free_move"), {{"outcome", Text("succeeded")}});
+  EXPECT_EQ(rig.sink.ended, std::optional<RunState>(RunState::kSucceeded));
+}
+
+// Two writes fail on the same successful pass. Each owes a late failure,
+// but only the first one can send the tree down the fallback branch.
+TEST(LateAnswers, TwoFailedWritesRewindOnceAndBothLateFailuresAreOwed) {
+  for (const bool both_answers_first : {false, true}) {
+    SCOPED_TRACE(both_answers_first);
+    OwnerRig rig(RecoveryPolicy::kFail, false, {}, false, LateRigOptions());
+    const auto arm = rig.Submit("arm_move");
+    rig.Result(arm, {{"outcome", Text("succeeded")},
+                     {"triggers", Arr({Obj({{"index", IntegerValue(0)}, {"fired", CanonicalValue(true)}}),
+                                       Obj({{"index", IntegerValue(1)}, {"fired", CanonicalValue(true)}})})}});
+    const auto tool = rig.Submit("tool_move");
+    const auto answer = [&](const std::int64_t index, const bool failure) {
+      const Object subject{{"request_id", IntegerValue(static_cast<std::int64_t>(arm))}, {"index", IntegerValue(index)}};
+      if (failure)
+        PostFact(rig.engine, "late_failure", subject, {{"error", TriggerWriteFailed()}, {"stopped_request_id", IntegerValue(0)}});
+      else
+        PostFact(rig.engine, "trigger_result", subject, {{"outcome", Text("failed")}, {"error", TriggerWriteFailed()}});
+      rig.engine.Settle();
+    };
+    answer(0, false);
+    if (both_answers_first) answer(1, false);
+    answer(0, true);
+    ASSERT_EQ(rig.Sent("cancel").size(), 1U);
+    rig.Result(SentAt(rig, "cancel")->request_id, {{"outcome", Text("cancelling")}});
+    rig.Result(tool, {{"outcome", Text("interrupted")}});
+    rig.SettleInterrupted("tool_move");
+    ASSERT_EQ(rig.Submits("free_move"), 1U);
+    if (both_answers_first) {
+      rig.Result(rig.Submit("free_move"), {{"outcome", Text("succeeded")}});
+      EXPECT_FALSE(rig.sink.ended.has_value());
+      answer(1, true);
+    } else {
+      answer(1, false);
+      answer(1, true);
+      EXPECT_EQ(rig.Sent("cancel").size(), 1U);
+      rig.Result(rig.Submit("free_move"), {{"outcome", Text("succeeded")}});
+    }
+    EXPECT_EQ(rig.records.trigger_answers.size(), 2U);
+    EXPECT_EQ(rig.sink.ended, std::optional<RunState>(RunState::kSucceeded));
+  }
+}
+
+/// Trigger 0 fired and its write is known to have failed when the result goes.
+[[nodiscard]] CanonicalValue FailedTriggers() {
+  return Arr({Obj({{"index", IntegerValue(0)}, {"fired", CanonicalValue(true)}, {"outcome", Text("failed")},
+                   {"error", TriggerWriteFailed()}})});
+}
+
+// The motion's own result lists the trigger's write as failed already, so no
+// answer follows it, but the late failure does (the motion had ended when the
+// write failed): it fails `arm_move` in its place.
+TEST(LateAnswers, AWriteListedAsFailedStillFailsItsMotionWhenItsLateFailureFollows) {
+  OwnerRig rig(RecoveryPolicy::kFail, false, {}, false, LateRigOptions());
+  const std::uint64_t arm = rig.Submit("arm_move");
+  rig.Result(arm, {{"outcome", Text("succeeded")}, {"triggers", FailedTriggers()}});
+  EXPECT_EQ(rig.owner->NodeStatuses().at("arm_move"), "succeeded");
+  ASSERT_EQ(rig.Submits("tool_move"), 1U);
+  PostFact(rig.engine, "late_failure",
+           {{"request_id", IntegerValue(static_cast<std::int64_t>(arm))}, {"index", IntegerValue(0)}},
+           {{"error", TriggerWriteFailed()}, {"stopped_request_id", IntegerValue(0)}});
+  rig.engine.Settle();
+  EXPECT_EQ(rig.owner->NodeStatuses().at("arm_move"), "failed");
+  EXPECT_EQ(rig.Sent("cancel").size(), 1U);  // tool_move, ended by its parent
+  EXPECT_TRUE(rig.records.trigger_answers.empty());
+}
+
+// The motion was stopped for its own trigger: the late failure came before
+// the result, and nothing follows it. The run ends without waiting.
+TEST(LateAnswers, AMotionStoppedForItsOwnTriggerOwesNothingAfterItsResult) {
+  OwnerRigOptions options;
+  options.tree = OwnerRigOptions::Tree::kSequence;
+  options.history = true;
+  OwnerRig rig(RecoveryPolicy::kFail, false, {}, false, options);
+  const std::uint64_t arm = rig.Submit("arm_move");
+  rig.Accept(arm);
+  const auto request = IntegerValue(static_cast<std::int64_t>(arm));
+  PostFact(rig.engine, "late_failure", {{"request_id", request}, {"index", IntegerValue(0)}},
+           {{"error", TriggerWriteFailed()}, {"stopped_request_id", request}});
+  rig.engine.Settle();
+  const auto attempt = static_cast<std::int64_t>(rig.engine.host.Find(arm)->node->node_attempt_id);
+  rig.Result(arm, {{"outcome", Text("stopped_by_earlier_failure")},
+                   {"triggers", FailedTriggers()},
+                   {"caused_by", Obj({{"node_instance_id", Text("arm_move")}, {"node_attempt_id", IntegerValue(attempt)}})}});
+  EXPECT_EQ(OutcomesOf(rig, "arm_move"), std::vector<std::string>{"stopped_by_earlier_failure"});
+  EXPECT_EQ(rig.owner->NodeStatuses().at("arm_move"), "failed");
+  EXPECT_EQ(rig.Submits("tool_move"), 0U);
+  EXPECT_EQ(rig.sink.ended, std::optional<RunState>(RunState::kFailed));
+}
+
 // OD-621 (2): the cause ran in a Parallel that has joined since. The
 // motion after the Parallel is stopped for it; the Parallel fails (its own
 // policy: a child's failure fails it), and with it the root Sequence.
@@ -1643,6 +2017,173 @@ TEST(LateAnswers, ALateFailureWhileTheRunWaitsForItsAnswersFailsTheRun) {
   LateTriggerAnswer(rig, arm, "failed");
   EXPECT_EQ(rig.owner->NodeStatuses().at("arm_move"), "failed");
   EXPECT_EQ(rig.sink.ended, std::optional<RunState>(RunState::kFailed));
+}
+
+// --- A motion's triggers across a Stop and its Resume, on the execution host's
+// real element tables: the test plays the Kernel's calls and the operator. ---
+
+/// A trigger that sets `signal` at `distance_m` from the motion's start.
+[[nodiscard]] CanonicalValue TriggerAt(const char *signal, const double distance_m) {
+  return Obj({{"signal", Obj({{"component_id", Text("plc")}, {"signal_name", Text(signal)}})},
+              {"value", CanonicalValue(true)},
+              {"point", Obj({{"from", Text("start")}, {"distance_m", Num(distance_m)}})}});
+}
+
+// The Retry decorator receives the held motion's failure. Its
+// next pass starts a new execution, even though Resume releases the Stop.
+TEST(LateAnswers, ARetryDecoratorStartsFreshAfterATriggerFailsWhileHeld) {
+  OwnerRigOptions options;
+  options.tree = OwnerRigOptions::Tree::kRetrySequence;
+  options.builtin_all = true;
+  options.arm_triggers = Arr({TriggerAt("early", 0.1)});
+  OwnerRig rig(RecoveryPolicy::kFail, false, {}, false, options);
+  rig.owner->SetPreparationFactory(*rig.rig.factory);
+  ASSERT_NO_FATAL_FAILURE(FailHeldTriggerAndResume(rig));
+  ASSERT_EQ(rig.Submits("arm_move"), 2U);
+  EXPECT_EQ(rig.Submits("tool_move"), 0U);
+  const auto &triggers = Member(SentAt(rig, "submit")->members, "triggers").as_array();
+  ASSERT_EQ(triggers.size(), 1U);
+  const auto &trigger = triggers.front().as_object();
+  EXPECT_EQ(Member(trigger, "fired"), CanonicalValue(false));
+  const auto &travelled = Member(trigger, "travelled").as_object();
+  EXPECT_EQ(Member(travelled, "distance_m"), Num(0.0));
+  EXPECT_EQ(Member(travelled, "time_s"), Num(0.0));
+}
+
+// A clean collision Stop closes its operation and resubmits the same node
+// attempt. A trigger from the first submit still belongs to that attempt.
+TEST(LateAnswers, AnAutomaticRetryKeepsTheFirstSubmitsTriggerUntilItsAnswer) {
+  for (const bool history : {false, true}) {
+    for (const bool early : {false, true}) {
+      SCOPED_TRACE(history);
+      SCOPED_TRACE(early);
+      OwnerRigOptions options;
+      options.tree = OwnerRigOptions::Tree::kSequence;
+      options.history = history;
+      options.arm_automatic_retry = true;
+      options.arm_triggers = Arr({TriggerAt("early", 0.1)});
+      OwnerRig rig(RecoveryPolicy::kFail, false, {}, false, options);
+      const auto first = rig.Submit("arm_move");
+      const auto id = IntegerValue(static_cast<std::int64_t>(first));
+      const auto operation = Obj({{"operation_id", id}, {"operation_revision", IntegerValue(4)},
+                                  {"state", Text("stopped")}, {"stop_event_id", IntegerValue(2)}});
+      rig.Accept(first);
+      PostFact(rig.engine, "operation_assessment", {{"request_id", id}},
+               {{"operation_id", id}, {"resident", CanonicalValue(true)}, {"operation", operation},
+                {"recovery_assessment", Obj({{"recovery_class", Text("runtime_collision")},
+                                             {"execution_state", Text("Stopped")},
+                                             {"status", Text("retry_ready")},
+                                             {"stop_event_id", IntegerValue(2)},
+                                             {"eligible_close", CanonicalValue(true)},
+                                             {"assessment_revision", IntegerValue(6)},
+                                             {"control_command_epoch", IntegerValue(3)},
+                                             {"execution_id", IntegerValue(19)},
+                                             {"retry_eligibility", Obj({{"eligible", CanonicalValue(true)},
+                                                                         {"cause", Text("collision_stop_nominal")},
+                                                                         {"effect", Text("effect_observed")}})}})}});
+      rig.engine.Settle();
+      auto stopped = FiredUnanswered("interrupted");
+      stopped.emplace_back("operation", operation);
+      stopped.emplace_back("resident", CanonicalValue(true));
+      rig.Result(first, std::move(stopped));
+      ASSERT_EQ(rig.Sent("close_operation").size(), 1U);
+      rig.Result(SentAt(rig, "close_operation")->request_id, {{"result", Obj({{"accepted", CanonicalValue(true)}})}});
+      rig.AnswerAttention();
+      ASSERT_EQ(rig.Submits("arm_move"), 2U);
+      if (early) LateTriggerAnswer(rig, first, "succeeded");
+      rig.Result(rig.Submit("arm_move"),
+                 {{"outcome", Text("succeeded")},
+                  {"triggers", Arr({Obj({{"index", IntegerValue(0)}, {"fired", CanonicalValue(false)}})})}});
+      rig.Result(rig.Submit("tool_move"), {{"outcome", Text("succeeded")}});
+      if (!early) {
+        EXPECT_FALSE(rig.sink.ended.has_value());
+        LateTriggerAnswer(rig, first, "succeeded");
+      }
+      EXPECT_EQ(rig.sink.ended, std::optional<RunState>(RunState::kSucceeded));
+      if (!history) continue;
+      ASSERT_EQ(OutcomesOf(rig, "arm_move"), std::vector<std::string>{"succeeded"});
+      const auto &attempt = AttemptOf(rig, "arm_move")->as_object();
+      const auto &rows = Member(attempt, "triggers").as_array();
+      ASSERT_EQ(rows.size(), 1U);
+      EXPECT_EQ(Member(rows.front().as_object(), "fired"), CanonicalValue(true));
+      const auto &outcome = Member(rows.front().as_object(), "outcome");
+      if (early) {
+        EXPECT_EQ(outcome, Text("succeeded"));
+        EXPECT_TRUE(rig.records.trigger_answers.empty());
+      } else {
+        EXPECT_TRUE(outcome.is_null());
+        ASSERT_EQ(rig.records.trigger_answers.size(), 1U);
+        const auto &answer = rig.records.trigger_answers.front().as_object();
+        const auto &facts = Member(answer, "facts").as_object();
+        EXPECT_EQ(Member(facts, "node_attempt_id"), Member(attempt, "node_attempt_id"));
+        EXPECT_EQ(Member(facts, "index"), CanonicalValue(0.0));
+        EXPECT_EQ(Member(answer, "outcome"), Text("succeeded"));
+      }
+    }
+  }
+}
+
+[[nodiscard]] bool AcceptedByHost(const RealHost &host, const std::uint64_t request) {
+  return host.Position("accepted " + std::to_string(request)) >= 0;
+}
+
+// Stopped at 0.3 m of 0.5 m, after the first of two triggers: the resumed
+// motion fires only the other one, at its distance from where the first
+// Start began.
+TEST(MotionTriggersRun, AResumedMotionFiresOnlyWhatIsLeft) {
+  using Used = core::ExecutionTriggerPointUsed;
+  OwnerRigOptions options;
+  options.tree = OwnerRigOptions::Tree::kSequence;
+  options.arm_triggers = Arr({TriggerAt("early", 0.1), TriggerAt("late", 0.4)});
+  OwnerRig rig(RecoveryPolicy::kFail, false, {}, false, options);
+  RealHost host(rig.engine, 7U);
+  host.carried = {"submit"};
+  const std::uint64_t first = rig.Submit("arm_move");
+  ASSERT_TRUE(host.Until([&] { return AcceptedByHost(host, first); }));
+  const auto before = host.kernel.EffectsOf(1U);
+  ASSERT_TRUE(before);
+  ASSERT_EQ(before->ResolveTriggers({{0.0, 1.0}, {0.0, 0.5}, std::nullopt}).count, 2U);
+  before->OnTriggerDue({0U, Used::kPoint, 700, false});
+  ASSERT_TRUE(host.Until([&] { return host.kernel.Writes().size() == 1U; }));
+
+  // The operator stops the motion.
+  rig.Scope({"arm_move"}, {"arm_move"}, 2U);
+  before->OnMotionEnded(0.6);
+  host.kernel.End(1U, core::OperationStateKind::kStopped, core::StopEventId(3U));
+  ASSERT_TRUE(host.Until([&] { return host.Position("result " + std::to_string(first)) >= 0; }));
+  rig.no_accepted_owed.insert(first);  // the host sent it
+  rig.operation_ids[first] = 1U;
+  rig.Assessment(first, "stopped", "ordinary_operator_stop");
+  rig.Scope({"arm_move"}, {}, 2U);
+  EXPECT_EQ(rig.owner->NodeStatuses().at("arm_move"), "held");
+
+  rig.Command(1U, "resume_motion",
+              {{"group_id", Text("arm")},
+               {"expected_hold_revision", IntegerValue(2)},
+               {"request_key", Text("0123456789abcdef0123456789abcd01")}});
+  rig.AnswerAttention();
+  ASSERT_EQ(rig.Sent("apply_operation_recovery").size(), 1U);
+  rig.Result(SentAt(rig, "apply_operation_recovery", 0)->request_id,
+             {{"result", Obj({{"accepted", CanonicalValue(true)}})}});
+  ASSERT_EQ(rig.Sent("release_program_selection").size(), 1U);
+  rig.engine.Answer(SentAt(rig, "release_program_selection", 0)->request_id);
+  rig.engine.Settle();
+  rig.Scope({}, {}, 3U);
+  ASSERT_EQ(rig.Submits("arm_move"), 2U);
+
+  const std::uint64_t second = rig.Submit("arm_move");
+  ASSERT_TRUE(host.Until([&] { return AcceptedByHost(host, second); }));
+  const auto after = host.kernel.EffectsOf(2U);
+  ASSERT_TRUE(after);
+  const auto left = after->ResolveTriggers({{0.0, 1.0}, {0.0, 0.2}, std::nullopt});
+  ASSERT_EQ(left.count, 1U);
+  EXPECT_EQ(left.points[0].index, 1U);
+  EXPECT_NEAR(left.points[0].path_s, 0.5, 1e-9);  // 0.4 m from the first start
+  after->OnTriggerDue({1U, Used::kPoint, 900, false});
+  after->OnMotionEnded(1.0);
+  host.kernel.End(2U, core::OperationStateKind::kCompleted);
+  ASSERT_TRUE(host.Until([&] { return rig.Submits("tool_move") == 1U && host.kernel.Writes().size() == 2U; }));
+  EXPECT_EQ(host.kernel.Writes(), (std::vector<std::string>{"plc/early", "plc/late"}));
 }
 
 // D: the O5 attention check is made again on Resume, before the release.

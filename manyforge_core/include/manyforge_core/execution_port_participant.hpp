@@ -244,6 +244,9 @@ class ExecutionPortParticipant final : public IExecutionBackend {
       double cut_s, std::shared_ptr<ExecutionDispatchToken> token,
       const ReplacementSendRecheck& recheck_before_send) override;
   void ApplyBlend(std::uint64_t candidate_id) override;
+  void SetMotionTriggers(std::uint64_t execution_id,
+                         std::shared_ptr<IExecutionMotionEffects> effects,
+                         const ExecutionTriggerSchedule& schedule) override;
   PreparedMotionReplacementDispatchDTO DispatchReplacement(
       const PreparedMotionReplacementSourceDTO& source, std::uint64_t candidate_id,
       const PreparedOperationParticipantDTO& participant, const ControllerGoalId& successor_goal,
@@ -304,8 +307,27 @@ class ExecutionPortParticipant final : public IExecutionBackend {
   [[nodiscard]] Result<void> RebindPortImpl(std::shared_ptr<IExecutionPort> port,
                                            bool owner_rebuilt);
   struct Replacement;
+  /// A goal's output triggers.
+  struct MotionTriggers final {
+    std::shared_ptr<IExecutionMotionEffects> effects;
+    ExecutionTriggerSchedule schedule;
+    /// One bit per row of `schedule`.
+    std::uint8_t fired{0U};
+    /// The goal's cancel was requested: while it brakes nothing more is due.
+    bool cancelled{false};
+
+    void Fire(std::size_t row, ExecutionTriggerPointUsed used, bool at_start_by_lag, TimePoint now) noexcept;
+    /// Every trigger not fired yet, at the goal's own end.
+    void FireRest(TimePoint now) noexcept;
+    void Ended(double path_s) const noexcept {
+      if (effects) effects->OnMotionEnded(path_s);
+    }
+  };
   [[nodiscard]] std::optional<double> BlendLeadLocked(
       const ExecutionGoalObservationDTO& predecessor) const noexcept;
+  /// The path time before which a blend out of `execution_` is sent: the cut,
+  /// or an earlier trigger point for blending out, less its output's lag.
+  [[nodiscard]] double BlendSendLimitLocked(double cut_s, double factor) const noexcept;
   /// Waits, without the lock, for a scheduled send's release instant; ends at
   /// once when `token` is fenced (a Stop fences it and wakes the waiter).
   void HoldUntil(TimePoint release, const ExecutionDispatchToken& token) const;
@@ -345,6 +367,14 @@ class ExecutionPortParticipant final : public IExecutionBackend {
   /// drives it through the handle).
   void Evaluate(Execution& execution, std::unique_lock<std::mutex>& lock);
   void Finish(Execution& execution, ExecutionState state, std::optional<ErrorDTO> error);
+  /// Path time per second of `execution`'s sample; 1 without speed scaling.
+  [[nodiscard]] double AppliedFactor(const ExecutionControllerSampleDTO& sample) const noexcept;
+  /// The hand-off out of this motion, including a Stop that has fenced
+  /// acceptance before the participant receives its Stop stage.
+  [[nodiscard]] std::optional<ExecutionDispatchToken::BlendDecision> TriggerBlendDecisionLocked(
+      const Execution& execution) const noexcept;
+  /// Fires the triggers whose point, less the output's lag, was reached.
+  void FireDueTriggers(Execution& execution, double cursor_s, double factor, TimePoint now) noexcept;
   /// Progress and snapshot from one associated sample at `original_cursor_s`.
   void ObserveSample(Execution& execution, const ExecutionControllerSampleDTO& sample,
                      double original_cursor_s, TimePoint now, bool publish_progress = true);
@@ -391,6 +421,9 @@ class ExecutionPortParticipant final : public IExecutionBackend {
   std::shared_ptr<ParticipantStopStageHelper> retired_owner_helper_;
   PreparedExecutionMembership prepared_membership_;
   std::optional<PreparedGoalRecord> prepared_goal_;
+  /// The triggers of an ordinary goal between its preparation and its send.
+  std::uint64_t prepared_triggers_id_{0U};
+  MotionTriggers prepared_triggers_;
   std::optional<std::pair<std::uint64_t, std::uint64_t>> owner_rebuild_observation_;
   std::optional<std::uint64_t> retired_unknown_candidate_;
   bool retired_owner_rest_qualified_{false};

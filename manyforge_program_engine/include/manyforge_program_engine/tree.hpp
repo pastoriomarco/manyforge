@@ -232,6 +232,10 @@ class RunObserver {
     static_cast<void>(ended_by_parent);
     static_cast<void>(failure);
   }
+  /// A trigger failure that arrived before the motion's verdict. The
+  /// observer records the actual result first, then the tree takes the
+  /// failure in its place, without ending the finished leaf a second time.
+  [[nodiscard]] virtual bool TakeTriggerFailure(const NodeAttempt &) { return false; }
   /// OD-442: the tree ended the branch parked behind `node`'s held result
   /// (a failure hold): the result is not taken; the hold ends with it.
   virtual void OnHeldResultEnded(const NodeSpec &node) {

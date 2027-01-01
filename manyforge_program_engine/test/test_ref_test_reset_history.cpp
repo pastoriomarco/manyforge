@@ -97,7 +97,6 @@ class LosingRecords final : public RecordSubmitter {
     return false;
   }
   void SubmitRunEvent(RunEventFacts &&) noexcept override { ++lost; }
-  void SubmitTriggerAnswer(const TriggerAnswerFacts &) noexcept override { ++lost; }
   void SubmitRecord(std::span<const std::uint8_t>) noexcept override { ++lost; }
   void CountLost(const std::uint64_t) noexcept override {}
   std::size_t lost{0U};

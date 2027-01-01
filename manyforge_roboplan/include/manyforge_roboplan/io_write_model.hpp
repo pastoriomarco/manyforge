@@ -316,6 +316,8 @@ private:
   std::array<Output, kIoDeviceOutputs> outputs_{};
   std::size_t count_{};
   std::size_t open_{};
+  /// The tick can claim a command before the waiting writer wakes on Stop.
+  std::stop_token stop_;
   std::uint8_t retries_left_{};
   bool done_{};
 };

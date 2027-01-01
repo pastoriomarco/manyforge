@@ -1142,7 +1142,7 @@ ExecutionPortCommandResultDTO Ros2ControlExecutionBackend::SendBuiltGoal(
   // layer's lock is never taken under it). This read is the decision point:
   // a value that changes after it is after the send. A miss is decided in
   // the leaf below, after the Stop fence and the send deadline.
-  auto *const motion_effects = token ? token->motion_effects() : nullptr;
+  auto *const motion_effects = token ? token->motion_effects().get() : nullptr;
   const bool confirm_missed = motion_effects != nullptr && !motion_effects->ConfirmAtSend();
   const auto send_ns = experiment ? state_->clock.now() : TimePoint{0};
   bool fenced = false;

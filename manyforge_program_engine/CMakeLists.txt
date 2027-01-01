@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.14)
-project(manyforge_program_engine VERSION 0.5.1 LANGUAGES CXX)
+project(manyforge_program_engine VERSION 0.5.2 LANGUAGES CXX)
 
 # The Program engine (engine-receiver contract §1): one event loop that owns
 # every run's tree, its kept links to the execution host and the Manager,
@@ -782,6 +782,36 @@ if(MANYFORGE_PROGRAM_ENGINE_BUILD_TESTING)
     manyforge_program_engine_core manyforge_link_schema_json_view GTest::gtest_main)
   gtest_discover_tests(program_engine_test_wide_parallel_capacity
     PROPERTIES TIMEOUT ${MANYFORGE_PROGRAM_ENGINE_GTEST_TIMEOUT_SECONDS})
+endif()
+
+# The look-ahead and run-owner tests also run on the execution host's real router, element
+# tables and facts publisher (the ROS-free sources of its
+# manyforge_roboplan_engine_routing library).
+if(MANYFORGE_PROGRAM_ENGINE_BUILD_TESTING)
+  set(_MANYFORGE_HOST_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../manyforge_roboplan")
+  add_library(execution_host_engine_side_for_tests STATIC
+    "${_MANYFORGE_HOST_DIR}/src/execution_host_engine_routing.cpp"
+    "${_MANYFORGE_HOST_DIR}/src/execution_host_engine_facts.cpp"
+    "${_MANYFORGE_HOST_DIR}/src/execution_host_engine_elements.cpp"
+    "${_MANYFORGE_HOST_DIR}/src/execution_host_motion_triggers.cpp"
+    "${_MANYFORGE_HOST_DIR}/src/execution_host_simulation_requests.cpp"
+    "${_MANYFORGE_HOST_DIR}/src/execution_host_perception.cpp"
+    "${_MANYFORGE_HOST_DIR}/src/execution_host_typed_values.cpp"
+    "${_MANYFORGE_HOST_DIR}/src/execution_host_history_record.cpp"
+    "${_MANYFORGE_HOST_DIR}/src/host_error_report.cpp")
+  target_include_directories(execution_host_engine_side_for_tests SYSTEM PUBLIC
+    "${_MANYFORGE_HOST_DIR}/src" "${_MANYFORGE_HOST_DIR}/include")
+  # The host package's own warning set.
+  target_compile_options(execution_host_engine_side_for_tests PRIVATE
+    -Wno-pedantic -Wno-deprecated-copy)
+  target_link_libraries(execution_host_engine_side_for_tests PUBLIC
+    manyforge_core manyforge::engine_link manyforge::link_schema
+    manyforge::link_schema_canonical manyforge::content_identity
+    Threads::Threads)
+  foreach(_host_test test_look_ahead test_run_owner)
+    target_link_libraries(program_engine_${_host_test} PRIVATE
+      execution_host_engine_side_for_tests)
+  endforeach()
 endif()
 
 # S2.8 measurements (OD-441): the engine's own share of edge to reaction,

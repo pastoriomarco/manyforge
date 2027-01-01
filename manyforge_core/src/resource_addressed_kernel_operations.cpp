@@ -535,8 +535,9 @@ Result<OperationAcceptedDTO> ResourceAddressedExecutionKernel::execute(
 }
 
 Result<OperationAcceptedDTO> ResourceAddressedExecutionKernel::execute_with_preparation(
-    const OperationIntentDTO& intent, std::optional<std::uint64_t> prepared_request_id) {
-  return execute_motion_or_arm(intent, prepared_request_id, OperationNumber(0U), {});
+    const OperationIntentDTO& intent, std::optional<std::uint64_t> prepared_request_id,
+    std::shared_ptr<IExecutionMotionEffects> motion_effects) {
+  return execute_motion_or_arm(intent, prepared_request_id, OperationNumber(0U), {}, motion_effects);
 }
 
 Result<OperationAcceptedDTO> ResourceAddressedExecutionKernel::arm_motion(
@@ -547,7 +548,8 @@ Result<OperationAcceptedDTO> ResourceAddressedExecutionKernel::arm_motion(
       !std::holds_alternative<MotionParticipantIntentDTO>(intent.participants.front().payload))
     return reject<OperationAcceptedDTO>(ErrorReason::prepared_motion_authority_mismatch,
                                         ErrorCode::kInvalidRequest);
-  return execute_motion_or_arm(intent, prepare_request_id, predecessor, std::move(token));
+  const auto effects = token->motion_effects();
+  return execute_motion_or_arm(intent, prepare_request_id, predecessor, std::move(token), effects);
 }
 
 BlendDisposition ResourceAddressedExecutionKernel::blend_disposition(
@@ -582,7 +584,8 @@ BlendDisposition ResourceAddressedExecutionKernel::blend_disposition(
 
 Result<OperationAcceptedDTO> ResourceAddressedExecutionKernel::execute_motion_or_arm(
     const OperationIntentDTO& intent, std::optional<std::uint64_t> prepared_request_id,
-    OperationNumber predecessor, std::shared_ptr<ExecutionDispatchToken> token) {
+    OperationNumber predecessor, std::shared_ptr<ExecutionDispatchToken> token,
+    const std::shared_ptr<IExecutionMotionEffects>& motion_effects) {
   if (std::any_of(intent.participants.begin(), intent.participants.end(), [](const auto& row) {
         return std::holds_alternative<SetTcpParticipantIntentDTO>(row.payload);
       })) {
@@ -1090,6 +1093,7 @@ Result<OperationAcceptedDTO> ResourceAddressedExecutionKernel::execute_motion_or
           *resolved.value().deployment_maximum_tcp_linear_speed_mps,
           resolved.value().retained_default_stop_limits, resolved.value().stop_node_category,
           ordinary_stop_plan, fault_stop_plan, continuation});
+      participant.takeover_preparation->motion_effects = motion_effects;
       // A replacement that watches a signal carries its rule's actions, as
       // an ordinary start does (OD-223).
       if (!motion_request->motion_interrupt_scopes.empty()) {
@@ -1328,6 +1332,7 @@ Result<OperationAcceptedDTO> ResourceAddressedExecutionKernel::execute_motion_or
             fault_stop_plan,
             continuation}});
     prepare->request.prepared_request_id = prepared_request_id;
+    prepare->request.motion_effects = motion_effects;
     // OD-418 (1): `accepted` is the answer once the operation is admitted;
     // planning admission and planning follow on the host's planning pool.
     // The participant keeps `prepare_in_flight` (set above) until the

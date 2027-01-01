@@ -544,7 +544,6 @@ class SaveRecords final : public RecordSubmitter {
  public:
   bool SubmitAttempt(const AttemptRecordFacts &) noexcept override { return true; }
   void SubmitRunEvent(RunEventFacts &&) noexcept override {}
-  void SubmitTriggerAnswer(const TriggerAnswerFacts &) noexcept override {}
   void CountLost(std::uint64_t) noexcept override {}
   void SubmitRecord(const std::span<const std::uint8_t> frame) noexcept override {
     const std::lock_guard lock(mutex_);

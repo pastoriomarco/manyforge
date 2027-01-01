@@ -5,6 +5,7 @@
 // the same requests in the same order with look-ahead 0 and N.
 
 #include "engine_test_support.hpp"
+#include "execution_host_support.hpp"
 #include "history_capture_support.hpp"
 #include "node_action_test_support.hpp"
 #include "real_producer_fixtures.hpp"
@@ -677,6 +678,9 @@ struct GapSetup {
   bool parallel{false};
   /// Leaves after m3 (the Sequence only): a longer tree, same reactions.
   std::vector<Leaf> tail{};
+  /// The `triggers` of a motion (m1, m2, m3).
+  std::map<std::string, CanonicalValue> triggers{};
+  bool retry_m1{false};
 };
 
 [[nodiscard]] std::vector<KeyDeclaration> SequenceKeys(const GapSetup *gap) {
@@ -775,6 +779,12 @@ struct SequenceRig {
         parameters.emplace_back("blend_zone_m", CanonicalValue(id == "m1" ? *zone : 0.015));
       if (recheck_goal && id == "m1")
         parameters.emplace_back("blend_recheck_goal", CanonicalValue(true));
+      if (gap != nullptr && gap->retry_m1 && id == "m1") {
+        parameters.emplace_back("automatic_retries", Num(1.0));
+        parameters.emplace_back("automatic_retry_delay_s", Num(0.0));
+      }
+      if (gap != nullptr && gap->triggers.contains(id))
+        parameters.emplace_back("triggers", gap->triggers.at(id));
       std::vector<SourcedParameter> sources;
       if (id == "m2") {
         constexpr auto kind = link::NodeParameters::motion_move_to_pose;
@@ -2485,7 +2495,7 @@ void EffectAnswer(SequenceRig &rig, const std::uint64_t request, const bool succ
 /// then its `interrupted` result. An ended motion waits, resident, for that
 /// F4 (node_actions.cpp FinishInterruption), then closes its operation; the
 /// close is accepted (real sample `close_operation_accepted`).
-void EndBForItsParent(SequenceRig &rig, const std::uint64_t arm) {
+void EndBForItsParent(SequenceRig &rig, const std::uint64_t arm, const std::uint64_t prior_close = 0U) {
   std::vector<SentRequest> cancels;  // B's (copied: answers append sends)
   for (const auto *cancel : rig.Requests("cancel"))
     if (Member(cancel->members, "target_request_id") == Int(static_cast<std::int64_t>(arm)))
@@ -2506,7 +2516,7 @@ void EndBForItsParent(SequenceRig &rig, const std::uint64_t arm) {
   rig.EndMotion(arm, "target_arm", "interrupted");
   std::vector<SentRequest> closes;
   for (const auto *close : rig.Requests("close_operation"))
-    closes.push_back(*close);
+    if (close->request_id != prior_close) closes.push_back(*close);
   EXPECT_EQ(closes.size(), 1U);  // B's close (its operation is closable)
   for (const SentRequest &close : closes)
     Deliver(rig.engine.loop, CompleteResultFrame(close.link, close.request_id, close.arm,
@@ -2638,6 +2648,303 @@ TEST(GapRun, AGapEffectsLateFailureStopsBAndFailsTheEffectInItsPlace) {
   EXPECT_EQ(rig.owner->NodeStatuses().at("glue"), "failed");
   EXPECT_EQ(rig.owner->state(), RunState::kFailed);
   EXPECT_EQ(rig.Submit("m3"), 0U);
+}
+
+/// m1 running and m2 armed with the gap's output, both on the real host.
+/// Its Kernel numbers them 1 and 2. Returns the output's request.
+[[nodiscard]] std::uint64_t ArmOnRealHost(SequenceRig &rig, RealHost &host) {
+  rig.PublishScene(1);
+  EXPECT_TRUE(host.Until([&] {
+    const auto arms = rig.Requests("arm");
+    return !arms.empty() && host.Position("accepted " + std::to_string(arms.front()->request_id)) >= 0;
+  })) << rig.Sent();
+  const auto arms = rig.Requests("arm");
+  if (arms.empty())
+    return 0U;
+  const auto effect = EffectOf(*arms.front(), "glue");
+  EXPECT_TRUE(effect.has_value());
+  EXPECT_TRUE(host.kernel.Writes().empty());
+  return effect ? effect->request_id : 0U;
+}
+
+// The gap's output with the host's real element tables: written once, at the
+// controller's acceptance of m2; m1's result, which names it, reaches the
+// engine before the output's own answer; the run goes on to its end.
+TEST(GapRun, TheRealHostWritesTheGapsOutputWhenTheBlendIsAccepted) {
+  RigHistory recorded;
+  const GapSetup gap = EffectGap();
+  SequenceRig rig(2, true, 0.04, false, &recorded.history, nullptr, &gap);
+  RealHost host(rig.engine, 7U);
+  const auto output = ArmOnRealHost(rig, host);
+  ASSERT_NE(output, 0U) << rig.Sent();
+
+  host.kernel.AnswerBlend(1U, true);
+  ASSERT_TRUE(host.Until([&] { return !recorded.Outcomes("glue").empty(); })) << rig.Sent();
+  EXPECT_EQ(host.kernel.Writes(), Ids{"plc/out1"});
+  EXPECT_EQ(recorded.Outcomes("m1"), Ids{"succeeded"});
+  EXPECT_EQ(recorded.Outcomes("glue"), Ids{"succeeded"});
+  EXPECT_EQ(rig.owner->NodeStatuses().at("m2"), "running");
+  EXPECT_GE(host.Position("result " + std::to_string(rig.Submit("m1"))), 0);
+  EXPECT_LT(host.Position("result " + std::to_string(rig.Submit("m1"))),
+            host.Position("result " + std::to_string(output)));
+
+  // m2 blends into m3 in turn, with no gap.
+  const auto armed = [&] {
+    const auto arms = rig.Requests("arm");
+    return arms.size() == 2U && host.Position("accepted " + std::to_string(arms.back()->request_id)) >= 0;
+  };
+  ASSERT_TRUE(host.Until(armed)) << rig.Sent();
+  host.kernel.AnswerBlend(2U, true);
+  ASSERT_TRUE(host.Until([&] { return rig.owner->NodeStatuses().at("m3") == "running"; })) << rig.Sent();
+  host.kernel.End(3U, core::OperationStateKind::kCompleted);
+  ASSERT_TRUE(host.Until([&] { return rig.owner->state() == RunState::kSucceeded; })) << rig.Sent();
+  EXPECT_EQ(host.kernel.Writes().size(), 1U);
+  EXPECT_TRUE(rig.Requests("set_io_output").empty());
+  EXPECT_TRUE(host.kernel.Stops().empty());
+}
+
+// The output fails while m2 runs: the host stops m2 once, and the engine
+// records the output as failed and m2 as stopped by it.
+TEST(GapRun, TheRealHostStopsTheNextMotionWhenTheGapsOutputFails) {
+  RigHistory recorded;
+  const GapSetup gap = EffectGap();
+  SequenceRig rig(2, true, 0.04, false, &recorded.history, nullptr, &gap);
+  RealHost host(rig.engine, 7U);
+  host.kernel.output_error = core::MakeError("io_device_write_failed");
+  const auto output = ArmOnRealHost(rig, host);
+  ASSERT_NE(output, 0U) << rig.Sent();
+  const auto arm = rig.Requests("arm").front()->request_id;
+
+  host.kernel.AnswerBlend(1U, true);
+  ASSERT_TRUE(host.Until([&] { return rig.owner->state() == RunState::kFailed; })) << rig.Sent();
+  EXPECT_EQ(host.kernel.Stops(), std::vector<std::uint64_t>{2U});
+  EXPECT_EQ(host.kernel.Closes(), std::vector<std::uint64_t>{2U});
+  EXPECT_EQ(recorded.Outcomes("m1"), Ids{"succeeded"});
+  EXPECT_EQ(recorded.Outcomes("glue"), Ids{"failed"});
+  EXPECT_EQ(recorded.Outcomes("m2"), Ids{"stopped_by_earlier_failure"});
+  const CanonicalValue *stopped = recorded.Attempt("m2");
+  ASSERT_NE(stopped, nullptr);
+  EXPECT_EQ(*stopped->find_object_member("caused_by")->find_object_member("node_instance_id"), Text("glue"));
+  EXPECT_EQ(rig.Submit("m3"), 0U);
+  const auto answered = host.Position("result " + std::to_string(output));
+  const auto late = host.Position("late_failure");
+  EXPECT_LT(host.Position("result " + std::to_string(rig.Submit("m1"))), answered);
+  EXPECT_LT(answered, late);
+  EXPECT_LT(late, host.Position("result " + std::to_string(arm)));
+}
+
+// The failed output fails the Sequence and the Fallback goes on with m3 on the
+// same robot: m2's stopped operation was closed before, so m3 is accepted.
+TEST(GapRun, TheRealHostTakesTheFallbacksMotionAfterTheGapsOutputFailed) {
+  RigHistory recorded;
+  GapSetup gap = EffectGap();
+  gap.fallback = true;
+  SequenceRig rig(2, true, 0.04, false, &recorded.history, nullptr, &gap);
+  RealHost host(rig.engine, 7U);
+  host.kernel.output_error = core::MakeError("io_device_write_failed");
+  ASSERT_NE(ArmOnRealHost(rig, host), 0U) << rig.Sent();
+
+  host.kernel.AnswerBlend(1U, true);
+  ASSERT_TRUE(host.Until([&] {
+    const auto next = rig.Submit("m3");
+    return next != 0U && host.Position("accepted " + std::to_string(next)) >= 0;
+  })) << rig.Sent();
+  EXPECT_EQ(host.kernel.Stops(), std::vector<std::uint64_t>{2U});
+  EXPECT_EQ(host.kernel.Closes(), std::vector<std::uint64_t>{2U});
+  EXPECT_EQ(recorded.Outcomes("glue"), Ids{"failed"});
+  EXPECT_EQ(recorded.Outcomes("m2"), Ids{"stopped_by_earlier_failure"});
+  EXPECT_EQ(rig.owner->state(), RunState::kRunning);
+  host.kernel.End(3U, core::OperationStateKind::kCompleted);
+  ASSERT_TRUE(host.Until([&] { return rig.owner->state() == RunState::kSucceeded; })) << rig.Sent();
+}
+
+// The controller rejects m2: nothing of the gap was written. m1 ends at its
+// target, then the tree writes the output and starts m2 as ordinary steps.
+TEST(GapRun, TheRealHostWritesNothingOfTheGapWhenTheBlendIsRejected) {
+  RigHistory recorded;
+  const GapSetup gap = EffectGap();
+  SequenceRig rig(2, true, 0.04, false, &recorded.history, nullptr, &gap);
+  RealHost host(rig.engine, 7U);
+  const auto output = ArmOnRealHost(rig, host);
+  ASSERT_NE(output, 0U) << rig.Sent();
+  const auto arm = rig.Requests("arm").front()->request_id;
+
+  host.kernel.AnswerBlend(1U, false);
+  ASSERT_TRUE(host.Until([&] { return host.Position("result " + std::to_string(arm)) >= 0; })) << rig.Sent();
+  EXPECT_TRUE(host.kernel.Writes().empty());
+  EXPECT_EQ(rig.owner->NodeStatuses().at("m1"), "running");
+  host.kernel.End(1U, core::OperationStateKind::kCompleted);
+  ASSERT_TRUE(host.Until([&] { return rig.Submit("m2") != 0U; })) << rig.Sent();
+  EXPECT_EQ(rig.Requests("set_io_output").size(), 1U);
+  EXPECT_EQ(host.kernel.Writes(), Ids{"plc/out1"});
+  EXPECT_EQ(host.Position("result " + std::to_string(output)), -1);
+  EXPECT_EQ(recorded.Outcomes("glue"), Ids{"succeeded"});
+}
+
+/// A trigger that sets `signal` at `distance_m` from the start or the end.
+[[nodiscard]] CanonicalValue TriggerOf(const char *signal, const char *from, const double distance_m) {
+  return Obj({{"signal", Obj(Plc(signal))}, {"value", CanonicalValue(true)},
+              {"point", Obj({{"from", Text(from)}, {"distance_m", Num(distance_m)}})}});
+}
+
+// A trigger fired before m1's collision Stop. Its failure arrives during
+// the automatic retry, before that same attempt commits the blend. The
+// sent gap and m2 must be accounted for before the Fallback takes m3.
+TEST(GapRun, ADeferredTriggerFailureEndsTheCommittedSuccessorOfTheRetry) {
+  RigHistory recorded;
+  GapSetup gap = EffectGap();
+  gap.fallback = true;
+  gap.retry_m1 = true;
+  gap.triggers.emplace("m1", Arr({TriggerOf("early", "start", 0.1)}));
+  SequenceRig rig(2, true, 0.04, false, &recorded.history, nullptr, &gap);
+  const auto first = rig.Submit("m1");
+  const auto id = Int(static_cast<std::int64_t>(first));
+  const auto operation = Obj({{"operation_id", id}, {"operation_revision", Int(4)},
+                              {"state", Text("stopped")}, {"stop_event_id", Int(2)}});
+  rig.AcceptFirst();
+  Deliver(rig.engine.loop, CompleteFactOf(
+      RequestRef{LinkId::kExecutionHost, first}, "operation_assessment",
+      {{"operation_id", id}, {"resident", CanonicalValue(true)}, {"operation", operation},
+       {"recovery_assessment", Obj({{"recovery_class", Text("runtime_collision")},
+                                    {"execution_state", Text("Stopped")}, {"status", Text("retry_ready")},
+                                    {"stop_event_id", Int(2)}, {"eligible_close", CanonicalValue(true)},
+                                    {"assessment_revision", Int(6)}, {"control_command_epoch", Int(3)},
+                                    {"execution_id", Int(19)},
+                                    {"retry_eligibility", Obj({{"eligible", CanonicalValue(true)},
+                                                                {"cause", Text("collision_stop_nominal")},
+                                                                {"effect", Text("effect_observed")}})}})}}));
+  rig.engine.Settle();
+  Deliver(rig.engine.loop, CompleteResultFrame(
+      LinkId::kExecutionHost, first, "target_submit",
+      {{"outcome", Text("interrupted")}, {"operation", operation}, {"resident", CanonicalValue(true)},
+       {"triggers", Arr({Obj({{"index", Int(0)}, {"fired", CanonicalValue(true)}})})}}));
+  rig.engine.Settle();
+  ASSERT_EQ(rig.Requests("close_operation").size(), 1U) << rig.Sent();
+  const auto close = *rig.Requests("close_operation").front();
+  Deliver(rig.engine.loop, CompleteResultFrame(close.link, close.request_id, close.arm,
+                                               test_fixtures::L1FixtureValue("close_operation_accepted")));
+  rig.engine.Settle();
+  const auto attention = rig.Requests("check_program_node_motion_attention");
+  ASSERT_EQ(attention.size(), 1U) << rig.Sent();
+  rig.engine.Answer(attention.front()->request_id);
+  rig.engine.Settle();
+  ASSERT_EQ(rig.Requests("submit").size(), 2U) << rig.Sent();
+  const auto arm = ArmAfterM1(rig);
+  ASSERT_TRUE(arm.has_value()) << rig.Sent();
+  const auto effect = EffectOf(*arm, "glue");
+  ASSERT_TRUE(effect.has_value());
+
+  const Object subject{{"request_id", id}, {"index", Int(0)}};
+  const auto error = Obj({{"code", Text("motion_trigger_write_failed")}, {"details", Obj({})},
+                          {"producer", Text("kernel")}});
+  Deliver(rig.engine.loop, CompleteFactFrameOf(LinkId::kExecutionHost, "trigger_result", subject,
+                                              {{"outcome", Text("failed")}, {"error", error}}));
+  Deliver(rig.engine.loop, CompleteFactFrameOf(LinkId::kExecutionHost, "late_failure", subject,
+                                              {{"error", error}, {"stopped_request_id", Int(0)}}));
+  rig.engine.Settle();
+  EXPECT_TRUE(rig.Requests("cancel").empty());
+  Deliver(rig.engine.loop, CommitResult(rig.Submit("m1"), "target_submit", {*effect}));
+  rig.engine.Settle();
+  EXPECT_EQ(rig.owner->NodeStatuses().at("m1"), "failed");
+  EXPECT_EQ(rig.Submit("m3"), 0U);
+  EffectAnswer(rig, effect->request_id, true);
+  ASSERT_EQ(rig.Requests("cancel").size(), 1U) << rig.Sent();
+  EndBForItsParent(rig, arm->request_id, close.request_id);
+  EXPECT_EQ(recorded.Outcomes("m1"), std::vector<std::string>{"succeeded"});
+  EXPECT_EQ(recorded.Outcomes("glue"), std::vector<std::string>{"succeeded"});
+  EXPECT_EQ(recorded.Outcomes("m2"), std::vector<std::string>{"interrupted"});
+  ASSERT_NE(rig.Submit("m3"), 0U) << rig.Sent();
+  rig.Succeed("m3");
+  EXPECT_EQ(rig.sink.ended, std::optional<RunState>(RunState::kSucceeded));
+  EXPECT_EQ(rig.sink.ended_count, 1U);
+}
+
+// The triggers of two blended motions and the output between them, with the
+// host's real element tables: on the device in the order m1's last trigger,
+// the gap's output, the trigger the blend cut off m2, each once.
+TEST(GapRun, TheRealHostKeepsTheOrderOfTheOutputsAroundABlend) {
+  using Used = core::ExecutionTriggerPointUsed;
+  RigHistory recorded;
+  GapSetup gap = EffectGap();
+  gap.triggers.emplace("m1", Arr({TriggerOf("last", "end", 0.0)}));
+  gap.triggers.emplace("m2", Arr({TriggerOf("cut", "start", 0.01), TriggerOf("later", "start", 0.3)}));
+  SequenceRig rig(2, true, 0.04, false, &recorded.history, nullptr, &gap);
+  RealHost host(rig.engine, 7U);
+  ASSERT_NE(ArmOnRealHost(rig, host), 0U) << rig.Sent();
+  const auto first = host.kernel.EffectsOf(1U);
+  const auto second = host.kernel.EffectsOf(2U);
+  ASSERT_TRUE(first && second);
+  ASSERT_EQ(first->ResolveTriggers({{0.0, 1.0}, {0.0, 0.5}, std::nullopt}).count, 1U);
+  // m2's own path starts at 0.8 s of the joined one, which meets it at 1 s.
+  const auto joined = second->ResolveTriggers({{0.8, 1.8}, {0.0, 0.5}, 1.0});
+  ASSERT_EQ(joined.count, 2U);
+  EXPECT_EQ(joined.points[0].used, Used::kAtCommit);
+  EXPECT_NEAR(joined.points[1].path_s, 1.4, 1e-9);
+
+  host.kernel.AnswerBlend(1U, true, [&] {
+    first->OnTriggerDue({0U, Used::kAtCommit, 700, false});
+    first->OnMotionEnded(0.8);
+    second->OnTriggerDue({0U, Used::kAtCommit, 700, false});
+  });
+  ASSERT_TRUE(host.Until([&] { return !recorded.Outcomes("glue").empty() && host.kernel.Writes().size() == 3U; }))
+      << rig.Sent();
+  EXPECT_EQ(host.kernel.Writes(), (Ids{"plc/last", "plc/out1", "plc/cut"}));
+  const CanonicalValue *attempt = recorded.Attempt("m1");
+  ASSERT_NE(attempt, nullptr);
+  const auto &triggers = attempt->find_object_member("triggers")->as_array();
+  ASSERT_EQ(triggers.size(), 1U);
+  EXPECT_EQ(*triggers[0].find_object_member("point_used"), Text("at_commit"));
+
+  // m2 goes on to its other trigger and hands over to m3.
+  second->OnTriggerDue({1U, Used::kPoint, 900, false});
+  ASSERT_TRUE(host.Until([&] {
+    const auto arms = rig.Requests("arm");
+    return arms.size() == 2U && host.Position("accepted " + std::to_string(arms.back()->request_id)) >= 0;
+  })) << rig.Sent();
+  host.kernel.AnswerBlend(2U, true, [&] { second->OnMotionEnded(1.7); });
+  ASSERT_TRUE(host.Until([&] { return rig.owner->NodeStatuses().at("m3") == "running"; })) << rig.Sent();
+  host.kernel.End(3U, core::OperationStateKind::kCompleted);
+  ASSERT_TRUE(host.Until([&] { return rig.owner->state() == RunState::kSucceeded; })) << rig.Sent();
+  EXPECT_EQ(host.kernel.Writes(), (Ids{"plc/last", "plc/out1", "plc/cut", "plc/later"}));
+  EXPECT_TRUE(host.kernel.Stops().empty());
+}
+
+// m1's last trigger fires at the acceptance of m2 and its write fails: the
+// host stops m2, the one of the blended motions that runs, and m1 fails.
+TEST(GapRun, TheRealHostStopsTheNextMotionWhenATriggerOfTheFirstFails) {
+  using Used = core::ExecutionTriggerPointUsed;
+  RigHistory recorded;
+  GapSetup gap;
+  gap.triggers.emplace("m1", Arr({TriggerOf("last", "end", 0.0)}));
+  SequenceRig rig(2, true, 0.04, false, &recorded.history, nullptr, &gap);
+  RealHost host(rig.engine, 7U);
+  host.kernel.output_error = core::MakeError("io_device_write_failed");
+  rig.PublishScene(1);
+  ASSERT_TRUE(host.Until([&] {
+    const auto arms = rig.Requests("arm");
+    return !arms.empty() && host.Position("accepted " + std::to_string(arms.front()->request_id)) >= 0;
+  })) << rig.Sent();
+  const auto arm = rig.Requests("arm").front()->request_id;
+  const auto first = host.kernel.EffectsOf(1U);
+  ASSERT_TRUE(first);
+  ASSERT_EQ(first->ResolveTriggers({{0.0, 1.0}, {0.0, 0.5}, std::nullopt}).count, 1U);
+
+  host.kernel.AnswerBlend(1U, true, [&] {
+    first->OnTriggerDue({0U, Used::kAtCommit, 700, false});
+    first->OnMotionEnded(0.8);
+  });
+  ASSERT_TRUE(host.Until([&] { return rig.owner->state() == RunState::kFailed; })) << rig.Sent();
+  EXPECT_EQ(host.kernel.Writes(), Ids{"plc/last"});
+  EXPECT_EQ(host.kernel.Stops(), std::vector<std::uint64_t>{2U});
+  EXPECT_EQ(recorded.Outcomes("m1"), Ids{"succeeded"});
+  EXPECT_EQ(rig.owner->NodeStatuses().at("m1"), "failed");
+  EXPECT_EQ(recorded.Outcomes("m2"), Ids{"stopped_by_earlier_failure"});
+  const CanonicalValue *stopped = recorded.Attempt("m2");
+  ASSERT_NE(stopped, nullptr);
+  EXPECT_EQ(*stopped->find_object_member("caused_by")->find_object_member("node_instance_id"), Text("m1"));
+  EXPECT_EQ(rig.Submit("m3"), 0U);
+  EXPECT_LT(host.Position("result " + std::to_string(rig.Submit("m1"))), host.Position("late_failure"));
+  EXPECT_LT(host.Position("late_failure"), host.Position("result " + std::to_string(arm)));
 }
 
 // The seeded harness's commit invariant (E4, E12; OD-621 (3)), over every

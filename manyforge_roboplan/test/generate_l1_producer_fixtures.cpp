@@ -139,13 +139,9 @@ std::string_view FactProducer(const link::L1FactFrame &fact) {
     case link::L1Fact::blend_status: return "EngineFactPublisher::BlendStatus";
     case link::L1Fact::blend_not_possible: return "EngineFactPublisher::BlendNotPossible";
     case link::L1Fact::preparation_discarded: return "EngineFactPublisher::PreparationDiscarded";
-    // No host producer writes these yet, so they have no
-    // real-producer fixture; a frame of one here is a generator defect.
-    case link::L1Fact::trigger_fired:
-    case link::L1Fact::trigger_result:
-    case link::L1Fact::late_failure:
-      throw std::logic_error(std::string("no host producer for L1 fact ") +
-                             link::EnumNameL1Fact(fact.fact_type()));
+    case link::L1Fact::trigger_fired: return "EngineFactPublisher::TriggerFired";
+    case link::L1Fact::trigger_result: return "EngineFactPublisher::TriggerResult";
+    case link::L1Fact::late_failure: return "EngineFactPublisher::LateFailure";
     case link::L1Fact::NONE: break;
   }
   return "EngineFactPublisher";
@@ -550,8 +546,8 @@ class FixtureHost final : public ee::EngineHost {
   }
   std::optional<core::ErrorDTO> AdmitValves(const ee::PneumaticPlan &) noexcept override { return std::nullopt; }
   bool NodeHeld(std::uint64_t, const ee::NodeKey &) noexcept override { return false; }
-  std::variant<link::ActionOutcome, core::ErrorDTO> WriteValve(std::uint64_t, const ee::NodeKey &,
-                                                               const ee::PneumaticValve &) noexcept override {
+  ee::ValveWriteResult WriteValve(std::uint64_t, const ee::NodeKey &, const ee::PneumaticValve &,
+                                  const std::stop_token &) noexcept override {
     return link::ActionOutcome::succeeded;
   }
   std::variant<bool, core::ErrorDTO> AwaitInput(std::uint64_t, const ee::NodeKey &, const ee::PneumaticInput &,
@@ -728,6 +724,9 @@ class Bench {
                          [](ee::RoutedRequest, er::Reply) {},
                          // The answer bench publishes no facts; the elements
                          // skip these hooks when empty.
+                         {},
+                         {},
+                         {},
                          {},
                          {},
                          {}};

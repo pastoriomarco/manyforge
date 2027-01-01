@@ -291,6 +291,7 @@ struct Command final {
   std::optional<std::uint64_t> preparation_id{};  // Private L1 Start only.
   std::optional<core::OperationNumber> blend_predecessor{};
   std::shared_ptr<core::ExecutionDispatchToken> blend_token{};
+  std::shared_ptr<core::IExecutionMotionEffects> motion_effects{};  // A Start's triggers.
   std::optional<core::ProgramRunExecutionCaptureDTO> program_capture;
   std::optional<core::ProgramExecutionSelectionRequestDTO> program_selection;
   std::span<const std::string_view> selection_groups{};

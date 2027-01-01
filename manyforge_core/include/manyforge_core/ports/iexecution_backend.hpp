@@ -121,6 +121,12 @@ class IExecutionBackend : public IControlDomainExecutionPort {
         .value();
   }
 
+  /// The output triggers of the execution just prepared (`Prepare` or
+  /// `PrepareReplacement`), before it can be sent.
+  virtual void SetMotionTriggers(std::uint64_t /*execution_id*/,
+                                 std::shared_ptr<IExecutionMotionEffects> /*effects*/,
+                                 const ExecutionTriggerSchedule& /*schedule*/) {}
+
   /// Called by `DispatchReplacement` with no lock held, after any release
   /// hold and immediately before the goal send. An error cancels the send:
   /// the replacement is not dispatched and reports that error.

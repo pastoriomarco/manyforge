@@ -99,7 +99,7 @@ TEST(HistoryRecords, ANodeAttemptCarriesItsFactsAndItsTypedError) {
                 ->find_object_member("node_instance_id")
                 ->as_string(),
             "pick_1");
-  // v5 (OD-510 (5)): v3's `triggers` is gone from new rows (OD-508).
+  // A motion without triggers omits the member.
   EXPECT_EQ(failed.find_object_member("attempt")->find_object_member("triggers"), nullptr);
   // Only a failed, interrupted or not-started attempt carries an error.
   const auto stopped = NodeAttemptActivityRecord(Attempt(
@@ -846,7 +846,6 @@ class EngineRecords final : public engine::RecordSubmitter {
   bool SubmitAttempt(const engine::AttemptRecordFacts &) noexcept override { return true; }
   void SubmitRunEvent(engine::RunEventFacts &&) noexcept override {}
   void CountLost(std::uint64_t) noexcept override {}
-  void SubmitTriggerAnswer(const engine::TriggerAnswerFacts &) noexcept override {}
   void SubmitRecord(std::span<const std::uint8_t> frame) noexcept override {
     records.emplace_back(frame.begin(), frame.end());
   }
@@ -1087,6 +1086,7 @@ CanonicalValue NodeAttempt(const CanonicalValue &facts) {
     attempt.emplace_back(name, Get(facts, name));
   if (const auto *detail = Find(facts, "detail")) attempt.emplace_back("detail", *detail);
   if (const auto *inputs = Find(facts, "resolved_inputs")) attempt.emplace_back("resolved_inputs", *inputs);
+  if (const auto *triggers = Find(facts, "triggers")) attempt.emplace_back("triggers", *triggers);
   return With(Record("program_node_attempt", Str(Get(facts, "node_id")), outcome, typed), "attempt",
               CanonicalValue(std::move(attempt)));
 }
@@ -1308,8 +1308,63 @@ TEST(HistoryRecords, TypedResetEventIsTheWholeFrameJsonEventByteForByte) {
   }
 }
 
-/// A node-attempt batch whose attempt carries a trigger and whose
-/// `trigger_answers` carries one answer (members History does not read).
+TEST(HistoryRecords, AttemptTriggersKeepFiringFactsPendingAnswersAndTypedErrors) {
+  const auto trigger = [](double index, bool fired, CanonicalValue outcome, CanonicalValue error) {
+    return CanonicalValue(Object{
+        {"index", CanonicalValue(index)}, {"fired", CanonicalValue(fired)},
+        {"fired_at_ns", fired ? Text("9007199254740993") : CanonicalValue(nullptr)},
+        {"point_used", fired ? Text("at_commit") : CanonicalValue(nullptr)},
+        {"lag_s", fired ? CanonicalValue(0.01) : CanonicalValue(nullptr)},
+        {"fired_at_start_by_lag", fired ? CanonicalValue(false) : CanonicalValue(nullptr)},
+        {"outcome", std::move(outcome)}, {"error", std::move(error)}});
+  };
+  const CanonicalValue none(nullptr);
+  const CanonicalValue rows(CanonicalValue::Array{
+      trigger(0, true, Text("succeeded"), none), trigger(1, true, none, none),
+      trigger(2, false, none, none), trigger(3, true, Text("failed"), LinkErrorValue())});
+  auto attempt = Attempt({{"ended_by", Text("commit")}}).as_object();
+  attempt.emplace_back("triggers", rows);
+  const CanonicalValue entry(std::move(attempt));
+  const CanonicalValue batch(Object{
+      {"application_start_id", Text("3f9a0000000000a1")},
+      {"attempts", CanonicalValue(CanonicalValue::Array{entry, Attempt()})},
+      {"lost_since_last_batch", none}, {"run_events", CanonicalValue(CanonicalValue::Array{})},
+      {"schema_version", Text("manyforge.program_node_attempt_batch.v5")}});
+  const auto message = test::P4RecordMessage(batch);
+  const auto events = ProgramRecordEvents(
+      test::P4RecordOf(message), "3f9a0000000000a1", 1, 1795514402000000000LL,
+      [](const std::string &code, const std::string &) { ADD_FAILURE() << code; });
+  ASSERT_EQ(events.size(), 2U);
+  const auto *stored = events.front().payload.find_object_member("attempt")->find_object_member("triggers");
+  ASSERT_NE(stored, nullptr);
+  EXPECT_EQ(*stored, rows);
+  EXPECT_EQ(events.back().payload.find_object_member("attempt")->find_object_member("triggers"), nullptr);
+  EXPECT_EQ(ExpectOracleEvents(batch), 2U);
+
+  for (const auto &bad : {trigger(8, true, none, none), trigger(0, false, Text("failed"), none),
+                          trigger(0, true, Text("succeeded"), LinkErrorValue())}) {
+    auto malformed = Attempt().as_object();
+    malformed.emplace_back("triggers", CanonicalValue(CanonicalValue::Array{bad}));
+    const auto record = NodeAttemptActivityRecord(CanonicalValue(std::move(malformed)));
+    EXPECT_THROW(static_cast<void>(ActivityRecordEvent(record, "3f9a0000000000a1", 1, 1)), OperatorAlarmError);
+  }
+}
+
+/// One late trigger answer as P4 carries it.
+CanonicalValue TriggerAnswered(const char *outcome, CanonicalValue error) {
+  return CanonicalValue(Object{{"program_run_id", CanonicalValue(3.0)},
+                               {"event", Text("motion_trigger_answered")},
+                               {"outcome", Text(outcome)},
+                               {"occurred_at_ns", Text("5000000000")},
+                               {"occurred_at_utc_ns", Text("1795514400125000000")},
+                               {"error", std::move(error)},
+                               {"facts", CanonicalValue(Object{{"node_instance_id", Text("pick_1")},
+                                                               {"node_attempt_id", CanonicalValue(12.0)},
+                                                               {"index", CanonicalValue(0.0)}})}});
+}
+
+/// A node-attempt batch whose attempt carries a trigger and whose run events
+/// carry one late answer.
 CanonicalValue BatchWithTriggers() {
   auto attempt = Attempt().as_object();
   attempt.emplace_back("triggers", CanonicalValue(CanonicalValue::Array{CanonicalValue(Object{
@@ -1325,14 +1380,7 @@ CanonicalValue BatchWithTriggers() {
       {"application_start_id", Text("3f9a0000000000a1")},
       {"attempts", CanonicalValue(CanonicalValue::Array{CanonicalValue(std::move(attempt))})},
       {"lost_since_last_batch", CanonicalValue(nullptr)},
-      {"run_events", CanonicalValue(CanonicalValue::Array{})},
-      {"trigger_answers", CanonicalValue(CanonicalValue::Array{CanonicalValue(Object{
-                              {"program_run_id", CanonicalValue(3.0)},
-                              {"node_instance_id", Text("pick_1")},
-                              {"node_attempt_id", CanonicalValue(12.0)},
-                              {"index", CanonicalValue(0.0)},
-                              {"outcome", Text("failed")},
-                              {"error", CanonicalValue(nullptr)}})})},
+      {"run_events", CanonicalValue(CanonicalValue::Array{TriggerAnswered("succeeded", CanonicalValue(nullptr))})},
       {"schema_version", Text("manyforge.program_node_attempt_batch.v5")}});
 }
 
@@ -1366,16 +1414,52 @@ void ExpectSameFrameRefusal(const link::P4RecordFrame &frame, const std::string_
   EXPECT_NE(current.find(expected_member), std::string::npos) << current;
 }
 
+// A trigger write answered after its motion's row: its own row, linked by the
+// run, node and attempt; WARN unless it succeeded, its error whole.
+TEST(HistoryRecords, ALateTriggerAnswerBecomesOneLinkedRow) {
+  const auto stored = [](const char *outcome, CanonicalValue error) {
+    const auto message = test::P4RecordMessage(CanonicalValue(Object{
+        {"application_start_id", Text("3f9a0000000000a1")},
+        {"attempts", CanonicalValue(CanonicalValue::Array{})},
+        {"lost_since_last_batch", CanonicalValue(nullptr)},
+        {"run_events", CanonicalValue(CanonicalValue::Array{TriggerAnswered(outcome, std::move(error))})},
+        {"schema_version", Text("manyforge.program_node_attempt_batch.v5")}}));
+    return ProgramRecordEvents(test::P4RecordOf(message), "3f9a0000000000a1", 1, 1795514402000000000LL,
+                               [](const std::string &code, const std::string &) { ADD_FAILURE() << code; });
+  };
+  const auto done = stored("succeeded", CanonicalValue(nullptr));
+  ASSERT_EQ(done.size(), 1U);
+  EXPECT_EQ(done[0].event_type, "motion_trigger_answered");
+  EXPECT_EQ(done[0].severity, "INFO");
+  EXPECT_EQ(done[0].occurred_at_ns, 5000000000LL);
+  const auto *facts = done[0].payload.find_object_member("run_event");
+  ASSERT_NE(facts, nullptr);
+  EXPECT_EQ(*facts->find_object_member("program_run_id"), CanonicalValue(3.0));
+  EXPECT_EQ(*facts->find_object_member("node_instance_id"), Text("pick_1"));
+  EXPECT_EQ(*facts->find_object_member("node_attempt_id"), CanonicalValue(12.0));
+  EXPECT_EQ(*facts->find_object_member("index"), CanonicalValue(0.0));
+  for (const char *outcome : {"failed", "unknown"}) {
+    const auto missed = stored(outcome, LinkErrorValue());
+    ASSERT_EQ(missed.size(), 1U);
+    EXPECT_EQ(missed[0].severity, "WARN");
+    EXPECT_FALSE(missed[0].payload.find_object_member("error")->is_null());
+    const auto bare = stored(outcome, CanonicalValue(nullptr));
+    ASSERT_EQ(bare.size(), 1U);
+    EXPECT_EQ(*bare[0].payload.find_object_member("outcome"), Text(outcome));
+    EXPECT_TRUE(bare[0].payload.find_object_member("error")->is_null());
+  }
+}
+
 // Members History does not read still refuse the whole frame as the
 // canonical writer does: the host is ManyForge's own, so a value outside the
 // schema is a defect, never passed over.
 TEST(HistoryRecords, AnOutOfSchemaTriggerAnswerOutcomeRefusesTheFrame) {
   auto message = test::P4RecordMessage(BatchWithTriggers());
   const auto &frame = test::P4RecordOf(message);
-  // The unchanged frame is accepted (one attempt, one event).
-  EXPECT_EQ(ExpectOracleEvents(BatchWithTriggers()), 1U);
-  const auto *answer = frame.record_as_node_attempt_batch()->trigger_answers()->Get(0);
-  FieldByte(answer, link::P4TriggerAnswer::VT_OUTCOME) = 200U;
+  // The unchanged frame is accepted (one attempt, one run event).
+  EXPECT_EQ(ExpectOracleEvents(BatchWithTriggers()), 2U);
+  const auto *answer = frame.record_as_node_attempt_batch()->run_events()->Get(0);
+  FieldByte(answer, link::P4RunEvent::VT_OUTCOME) = 200U;
   ExpectSameFrameRefusal(frame, "outcome");
 }
 

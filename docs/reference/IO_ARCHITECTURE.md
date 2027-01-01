@@ -77,9 +77,18 @@ that node. The attempt record keeps only `effect_not_observed`. The overwrite
 has its own History record. The bank applies the outputs sent in one command
 in the same cycle.
 
-**Stop.** A Stop that covers the device removes a write that has not been sent
-yet; the node ends interrupted and nothing is sent. A write already sent
-completes with its real result.
+**Between two blended moves.** With **Timing** set to **In flow**, the write is
+sent when the controller accepts the joined path, without stopping the robot.
+See [Blending between moves](../authoring/MOTION_DEFAULTS.md#6-blending-between-moves).
+A move can also set outputs at points along its own path: see
+[Setting outputs along a move](../authoring/MOTION_DEFAULTS.md#setting-outputs-along-a-move).
+
+**Stop.** If a Stop covers the device before it dispatches a queued write,
+the device sends nothing. **Set output** or **Set outputs** fails with
+`component_action_interrupted_by_stop` and reason `stop_before_output_sent`.
+Once the device dispatches the write, the node records the actual result once,
+even if Stop arrives before the reply. A node set to **Continue** processes
+that result without repeating the write.
 
 **Retries.** Two mechanisms, as for motion nodes:
 

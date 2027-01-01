@@ -242,6 +242,21 @@ void EngineFactPublisher::BlendNotPossible(const std::uint64_t request_id,
   Push(BlendNotPossibleEntry{request_id, reason, std::move(node_instance_id), error_reason});
 }
 
+void EngineFactPublisher::TriggerFired(const std::uint64_t request_id, const core::ExecutionTriggerDue &due,
+                                       const double lag_s) {
+  Push(TriggerFiredEntry{request_id, due, lag_s});
+}
+
+void EngineFactPublisher::TriggerResult(const std::uint64_t request_id, const std::uint8_t index,
+                                        const link::TriggerOutcome outcome, std::optional<core::ErrorDTO> error) {
+  Push(TriggerResultEntry{request_id, index, outcome, std::move(error)});
+}
+
+void EngineFactPublisher::LateFailure(const std::uint64_t request_id, const std::optional<std::uint8_t> index,
+                                      core::ErrorDTO error, const std::uint64_t stopped_request_id) {
+  Push(LateFailureEntry{request_id, index, std::move(error), stopped_request_id});
+}
+
 void EngineFactPublisher::NoteValueSourcePending(const std::uint64_t program_run_id, ReadyProbe probe) {
   Push(PendingSourceEntry{program_run_id, std::move(probe)});
 }
@@ -553,6 +568,32 @@ void EngineFactPublisher::Process(Entry &entry) {
                                 : flatbuffers::nullopt);
           FinishFact(L1Fact::blend_not_possible,
                      link::CreateBlendNotPossibleFact(fbb_, subject, value).Union(), 0U);
+          static_cast<void>(sink_.publish(0U, std::string(FrameBytes(fbb_))));
+        } else if constexpr (std::is_same_v<T, TriggerFiredEntry>) {
+          fbb_.Clear();
+          const auto subject = link::CreateTriggerSubject(fbb_, item.request_id, item.due.index);
+          const auto value = link::CreateTriggerFiredValue(
+              fbb_, static_cast<std::uint64_t>(item.due.decided_local_ns), TriggerPointUsedOf(item.due.used),
+              item.lag_s, item.due.fired_at_start_by_lag);
+          FinishFact(L1Fact::trigger_fired, link::CreateTriggerFiredFact(fbb_, subject, value).Union(), 0U);
+          static_cast<void>(sink_.publish(0U, std::string(FrameBytes(fbb_))));
+        } else if constexpr (std::is_same_v<T, TriggerResultEntry>) {
+          fbb_.Clear();
+          const auto subject = link::CreateTriggerSubject(fbb_, item.request_id, item.index);
+          const auto error =
+              item.error ? typed_values::WriteLinkError(fbb_, *item.error) : Offset<link::LinkError>{};
+          const auto value = link::CreateTriggerResultValue(fbb_, item.outcome, error);
+          FinishFact(L1Fact::trigger_result, link::CreateTriggerResultFact(fbb_, subject, value).Union(), 0U);
+          static_cast<void>(sink_.publish(0U, std::string(FrameBytes(fbb_))));
+        } else if constexpr (std::is_same_v<T, LateFailureEntry>) {
+          fbb_.Clear();
+          const auto subject = link::CreateLateFailureSubject(
+              fbb_, item.request_id,
+              item.index ? flatbuffers::Optional<std::uint64_t>(*item.index) : flatbuffers::nullopt);
+          const auto error = typed_values::WriteLinkError(fbb_, item.error,
+                                                          engine_link::kExecutionHostReceiver.producer);
+          const auto value = link::CreateLateFailureValue(fbb_, error, item.stopped_request_id);
+          FinishFact(L1Fact::late_failure, link::CreateLateFailureFact(fbb_, subject, value).Union(), 0U);
           static_cast<void>(sink_.publish(0U, std::string(FrameBytes(fbb_))));
         } else if constexpr (std::is_same_v<T, PendingSourceEntry>) {
           pending_sources_[item.program_run_id] = std::move(item.probe);

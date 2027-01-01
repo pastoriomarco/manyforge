@@ -4,8 +4,10 @@
 #include <manyforge_link_schema/l1_encode.generated.hpp>
 
 #include <algorithm>
+#include <atomic>
 #include <condition_variable>
 #include <deque>
+#include <list>
 #include <mutex>
 #include <pthread.h>
 #include <set>
@@ -244,7 +246,8 @@ struct LineItem {
 };
 
 struct Line {
-  std::deque<LineItem> queue;
+  /// A list: a reserved entry enters it without an allocation.
+  std::list<LineItem> queue;
   std::condition_variable_any ready;
   std::jthread worker;
 };
@@ -261,6 +264,69 @@ struct PoolItem {
 };
 
 }  // namespace
+
+struct HeldAnswers {
+  struct Answer {
+    std::uint64_t request_id{};
+    std::string frame;
+    bool result{};
+  };
+  AnsweredFn answered;
+  std::mutex mutex;
+  bool open{};
+  std::vector<Answer> held;
+
+  /// Memory only under the lock; the hand-off is outside it.
+  bool Send(const EngineRequestRouter::Sink &sink, Answer answer) {
+    {
+      std::lock_guard lock(mutex);
+      if (!open) {
+        held.push_back(std::move(answer));
+        return true;
+      }
+    }
+    return Deliver(sink, std::move(answer));
+  }
+  /// An answer given meanwhile waits behind the ones being handed over.
+  void Open(const EngineRequestRouter::Sink &sink) {
+    while (true) {
+      std::vector<Answer> ready;
+      {
+        std::lock_guard lock(mutex);
+        if (held.empty()) {
+          open = true;
+          return;
+        }
+        ready.swap(held);
+      }
+      for (auto &answer : ready) static_cast<void>(Deliver(sink, std::move(answer)));
+    }
+  }
+
+ private:
+  bool Deliver(const EngineRequestRouter::Sink &sink, Answer answer) const {
+    if (!answer.result) return sink.frame(std::move(answer.frame));
+    const std::string result = answer.frame;
+    const bool sent = sink.frame(std::move(answer.frame));
+    answered(answer.request_id, result);
+    return sent;
+  }
+};
+
+/// What a reservation holds, in the reserved order.
+struct Reservation::Items {
+  struct Item {
+    /// One entry until it is sent.
+    std::list<LineItem> entry;
+    /// The line that serves it; null: the pool, or at once.
+    Line *line{};
+  };
+  std::vector<Item> items;
+  std::shared_ptr<HeldAnswers> answers;
+  /// Committed or released: the first of the two takes the items. Its last
+  /// owner then drops the reservation without the router lock.
+  std::atomic<bool> taken{false};
+};
 
 struct RouterState {
   EngineRequestRouter::Sink sink;
@@ -293,13 +359,15 @@ struct RouterState {
   bool closed{};
 
   /// O10 then the capacity row, under `mutex`. Sets `newly_stalled` when
-  /// this refusal made the device count as stalled.
+  /// this refusal made the device count as stalled; null (a reservation, whose
+  /// refusal sends nothing): it does not.
   std::optional<Refusal> AdmitLocked(const ReplyTicket &ticket, const std::optional<WriterKey> &writer,
-                                     std::optional<std::string> &newly_stalled) {
+                                     std::optional<std::string> *newly_stalled) {
     if (writer) {
       const auto row = writes.find(*writer);
       if (row != writes.end() && row->second >= kOutstandingWritesPerWriter) {
-        if (stalled.insert(writer->device).second) newly_stalled = writer->device;
+        if (newly_stalled != nullptr && stalled.insert(writer->device).second)
+          *newly_stalled = writer->device;
         return Refusal::DeviceStalled(writer->device, static_cast<std::int64_t>(row->second));
       }
     }
@@ -330,6 +398,11 @@ struct RouterState {
     return std::nullopt;
   }
 
+  /// Before the router lock: the handler is the host's.
+  void SetWriteStop(RoutedRequest &routed, const std::optional<WriterKey> &writer) const {
+    if (writer && handlers.write_stop) routed.write_stop = handlers.write_stop(writer->device);
+  }
+
   /// One write ended; the device's name when its stall cleared.
   std::optional<std::string> ReleaseWriteLocked(const WriterKey &writer) {
     if (const auto row = writes.find(writer); row != writes.end() && --row->second == 0U)
@@ -339,6 +412,35 @@ struct RouterState {
     device_writes.erase(device);
     if (stalled.erase(writer.device) == 0U) return std::nullopt;
     return writer.device;
+  }
+
+  /// What an admitted request holds, returned; the device's name when its
+  /// stall cleared.
+  std::optional<std::string> ReleaseLocked(const ReplyTicket &ticket) {
+    if (ticket.capacity) {
+      auto *rows = &outside_run;
+      if (ticket.program_run_id) {
+        const auto run = runs.find(*ticket.program_run_id);
+        rows = run == runs.end() ? nullptr : &run->second.outstanding;
+      }
+      if (rows != nullptr) {
+        if (const auto row = rows->find(*ticket.capacity); row != rows->end() && --row->second == 0U)
+          rows->erase(row);
+      }
+    }
+    if (!ticket.device) return std::nullopt;
+    return ReleaseWriteLocked(WriterKey{ticket.program_run_id, ticket.device->component_id, ticket.writer});
+  }
+
+  /// The line of `element`, created at its first use: then also set in
+  /// `started`, for `StartLine` after the unlock.
+  Line *LineLocked(const ElementKey &element, Line *&started) {
+    auto &slot = lines[element];
+    if (!slot) {
+      slot = std::make_unique<Line>();
+      started = slot.get();
+    }
+    return slot.get();
   }
 
   // Cancel the speculative work before a Start waits behind it. Queued
@@ -358,6 +460,28 @@ struct RouterState {
         (!id || (id == busy->second.preparation && run == busy->second.run)))
       return pool_running.at(busy->second.preparation);
     return std::stop_source(std::nostopstate);
+  }
+
+  /// Whether a request no line serves goes to the pool. In order (the catalog's
+  /// `at_once_in_order`): behind its element's queued or running pool work.
+  bool ToPoolLocked(const RoutedRequest &routed) {
+    if (routed.row->disposition != Disposition::kAtOnceInOrder)
+      return routed.row->disposition == Disposition::kPool;
+    const ElementKey key = PoolKey(routed);
+    return pool_busy.contains(key) || pool_queues.contains(key);
+  }
+
+  /// Queues a pool request; the caller stops the returned source after the
+  /// unlock, when it can be stopped.
+  std::stop_source QueuePoolLocked(RoutedRequest routed, Reply reply) {
+    const auto pool_class = routed.row->pool_class;
+    const ElementKey key = PoolKey(routed);
+    std::stop_source discarded(std::nostopstate);
+    if (key.kind == ElementKind::kTarget && pool_class == PoolClass::kStart)
+      discarded = DiscardLocked(key);
+    pool_queues[key].push_back(PoolItem{next_order++, pool_class, std::move(routed), std::move(reply), {}});
+    pool_ready.notify_all();
+    return discarded;
   }
 
   /// The best pool item to start: the lowest class, then the earliest,
@@ -390,8 +514,9 @@ void RunLine(RouterState *state, Line *line, const std::stop_token stop) {
   while (true) {
     line->ready.wait(lock, stop, [line] { return !line->queue.empty(); });
     if (stop.stop_requested()) return;
-    LineItem item = std::move(line->queue.front());
-    line->queue.pop_front();
+    std::list<LineItem> taken;  // freed outside the lock
+    taken.splice(taken.begin(), line->queue, line->queue.begin());
+    LineItem &item = taken.front();
     lock.unlock();
     std::optional<std::string> settled;
     if (item.write) {
@@ -402,9 +527,34 @@ void RunLine(RouterState *state, Line *line, const std::stop_token stop) {
     } else {
       state->handlers.line(std::move(*item.routed), std::move(*item.reply), stop);
     }
+    taken.clear();
     if (settled) state->sink.device_settled(*settled);
     lock.lock();
   }
+}
+
+/// What `routed` holds against the tables. `open_run` is the run's first
+/// frame: it is counted nowhere (catalog capacity class `uncounted`).
+ReplyTicket TicketOf(const RoutedRequest &routed, const std::optional<WriterKey> &writer) {
+  const auto capacity_class = routed.row->capacity_class;
+  const bool counted = capacity_class != link::catalog::CapacityClass::kUncounted;
+  return ReplyTicket{routed.request.program_run_id(),
+                     counted ? std::optional(CapacityKey(routed.element)) : std::nullopt, capacity_class,
+                     writer ? std::optional(ElementKey{ElementKind::kIo, writer->device, {}}) : std::nullopt,
+                     writer ? writer->writer : std::string{}};
+}
+
+/// A pool worker can reserve a device's first write while the router is
+/// closing. Publish the worker under the same lock as shutdown takes it
+/// from. Start and, if shutdown won, stop and join outside that lock.
+void StartLine(RouterState *state, Line *line) {
+  if (line == nullptr) return;
+  std::jthread worker([state, line](const std::stop_token stop) {
+    ::pthread_setname_np(::pthread_self(), "mf_element_line");
+    RunLine(state, line, stop);
+  });
+  const std::lock_guard lock(state->mutex);
+  if (!state->closed) line->worker.swap(worker);
 }
 
 void RunPoolWorker(RouterState *state, const std::stop_token stop) {
@@ -424,6 +574,8 @@ void RunPoolWorker(RouterState *state, const std::stop_token stop) {
       // operation goes to the Kernel, which the Prepare checks first).
       lock.unlock();
       item.work();
+      // It may own a reservation's last reference, which takes the lock.
+      item.work = {};
       lock.lock();
       state->pool_busy.erase(key);
       state->pool_ready.notify_all();
@@ -450,7 +602,10 @@ void RunPoolWorker(RouterState *state, const std::stop_token stop) {
 
 // ---------------------------------------------------------------------------
 
-bool Reply::Accepted(std::string frame) const { return state_->sink.frame(std::move(frame)); }
+bool Reply::Accepted(std::string frame) const {
+  if (held_) return held_->Send(state_->sink, {request_id_, std::move(frame), false});
+  return state_->sink.frame(std::move(frame));
+}
 
 bool Reply::Accepted(const engine_link::SelectionAnswer &selection) const {
   return state_->sink.selection(selection);
@@ -466,6 +621,7 @@ bool Reply::Result(std::string frame) {
   if (finished_) return false;
   finished_ = true;
   Release();
+  if (held_) return held_->Send(state_->sink, {request_id_, std::move(frame), true});
   return state_->sink.frame(std::move(frame));
 }
 
@@ -473,6 +629,11 @@ bool Reply::Refuse(const LinkErrorIn &error) {
   if (finished_) return false;
   finished_ = true;
   Release();
+  if (held_)
+    return held_->Send(state_->sink,
+                       {request_id_,
+                        engine_link::EncodeReceiverRefusal(engine_link::kExecutionHostReceiver, request_id_, error),
+                        true});
   return state_->sink.refusal(request_id_, error);
 }
 
@@ -482,21 +643,7 @@ void Reply::Release() {
   std::optional<std::string> settled;
   {
     std::lock_guard lock(state_->mutex);
-    if (ticket_.capacity) {
-      auto *rows = &state_->outside_run;
-      if (ticket_.program_run_id) {
-        const auto run = state_->runs.find(*ticket_.program_run_id);
-        rows = run == state_->runs.end() ? nullptr : &run->second.outstanding;
-      }
-      if (rows != nullptr) {
-        if (const auto row = rows->find(*ticket_.capacity); row != rows->end() && --row->second == 0U)
-          rows->erase(row);
-      }
-    }
-    if (ticket_.device) {
-      settled = state_->ReleaseWriteLocked(
-          WriterKey{ticket_.program_run_id, ticket_.device->component_id, ticket_.writer});
-    }
+    settled = state_->ReleaseLocked(ticket_);
   }
   if (settled) state_->sink.device_settled(*settled);
 }
@@ -543,41 +690,22 @@ void EngineRequestRouter::Route(ReceivedRequest request) {
     return;
   }
   auto routed = std::move(std::get<RoutedRequest>(parsed));
-  // `open_run` is the run's first frame: it is counted nowhere (catalog
-  // capacity class `uncounted`).
-  const auto capacity_class = routed.row->capacity_class;
-  const bool counted = capacity_class != link::catalog::CapacityClass::kUncounted;
   const auto writer = WriterOf(routed);
-  Reply reply(state_, request_id,
-              ReplyTicket{routed.request.program_run_id(),
-                            counted ? std::optional(CapacityKey(routed.element)) : std::nullopt,
-                            capacity_class,
-                            writer ? std::optional(ElementKey{ElementKind::kIo,
-                                                              writer->device, {}})
-                                   : std::nullopt,
-                            writer ? writer->writer : std::string{}});
-  Disposition disposition = routed.row->disposition;
+  state_->SetWriteStop(routed, writer);
+  Reply reply(state_, request_id, TicketOf(routed, writer));
   const bool accepts_before_queue = routed.row->body == link::L1Request::run_close_run &&
                                     routed.request.program_run_id().has_value();
+  bool at_once = false;
   std::optional<Refusal> refusal;
   std::optional<std::string> newly_stalled;
   std::stop_source discarded(std::nostopstate);
   Line *started_line = nullptr;
   {
     std::unique_lock lock(state_->mutex);
-    refusal = state_->AdmitLocked(reply.ticket_, writer, newly_stalled);
-    if (!refusal && disposition == Disposition::kAtOnceInOrder) {
-      // Behind the element's queued or running pool work, else at once (the
-      // link thread routes the next request only after this one, so nothing
-      // of the element can start in between).
-      const ElementKey key = PoolKey(routed);
-      disposition = state_->pool_busy.contains(key) || state_->pool_queues.contains(key)
-                        ? Disposition::kPool
-                        : Disposition::kAtOnce;
-    }
+    refusal = state_->AdmitLocked(reply.ticket_, writer, &newly_stalled);
     if (!refusal) {
       reply.counted_ = true;
-      if (disposition == Disposition::kLine) {
+      if (routed.row->disposition == Disposition::kLine) {
         if (accepts_before_queue) {
           // Close can wait for Kernel retirement on its line. Announce it on
           // arrival, before that line can take it, and outside the router lock.
@@ -585,32 +713,18 @@ void EngineRequestRouter::Route(ReceivedRequest request) {
           static_cast<void>(reply.Accepted(CloseRunAccepted(request_id)));
           lock.lock();
         }
-        auto &slot = state_->lines[CapacityKey(routed.element)];
-        if (!slot) {
-          slot = std::make_unique<Line>();
-          started_line = slot.get();
-        }
-        slot->queue.push_back(LineItem{request_id, std::move(routed), std::move(reply), {}, {}});
-        slot->ready.notify_one();
-      } else if (disposition == Disposition::kPool) {
-        const auto pool_class = routed.row->pool_class;
-        const ElementKey key = PoolKey(routed);
-        if (key.kind == ElementKind::kTarget && pool_class == PoolClass::kStart)
-          discarded = state_->DiscardLocked(key);
-        state_->pool_queues[key].push_back(
-            PoolItem{state_->next_order++, pool_class, std::move(routed), std::move(reply), {}});
-        state_->pool_ready.notify_all();
+        Line *line = state_->LineLocked(CapacityKey(routed.element), started_line);
+        line->queue.push_back(LineItem{request_id, std::move(routed), std::move(reply), {}, {}});
+        line->ready.notify_one();
+      } else if (state_->ToPoolLocked(routed)) {
+        discarded = state_->QueuePoolLocked(std::move(routed), std::move(reply));
+      } else {
+        at_once = true;
       }
     }
   }
   if (discarded.stop_possible()) discarded.request_stop();
-  if (started_line != nullptr) {
-    // Started outside the lock; its first wait sees the queued item.
-    started_line->worker = std::jthread([state = state_.get(), started_line](const std::stop_token stop) {
-      ::pthread_setname_np(::pthread_self(), "mf_element_line");
-      RunLine(state, started_line, stop);
-    });
-  }
+  StartLine(state_.get(), started_line);
   if (newly_stalled) state_->sink.device_stalled(*newly_stalled);
   if (refusal) {
     // The capacity row's identity, formatted outside the router lock.
@@ -618,8 +732,132 @@ void EngineRequestRouter::Route(ReceivedRequest request) {
     reply.Refuse(refusal->in());
     return;
   }
-  if (disposition == Disposition::kAtOnce)
-    state_->handlers.at_once(std::move(routed), std::move(reply));
+  if (at_once) state_->handlers.at_once(std::move(routed), std::move(reply));
+}
+
+std::variant<std::shared_ptr<Reservation>, Refusal> EngineRequestRouter::Reserve(
+    std::vector<RoutedRequest> requests, AnsweredFn answered) {
+  auto reserved = std::make_unique<Reservation::Items>();
+  reserved->answers = std::make_shared<HeldAnswers>();
+  reserved->answers->answered = std::move(answered);
+  reserved->items.reserve(requests.size());
+  for (auto &routed : requests) {
+    const auto request_id = routed.request.request_id();
+    auto writer = WriterOf(routed);
+    state_->SetWriteStop(routed, writer);
+    Reply reply(state_, request_id, TicketOf(routed, writer));
+    reply.held_ = reserved->answers;
+    reserved->items.emplace_back().entry.push_back(
+        LineItem{request_id, std::move(routed), std::move(reply), {}, std::move(writer)});
+  }
+  return Admit(state_, std::move(reserved));
+}
+
+std::variant<std::shared_ptr<Reservation>, Refusal> EngineRequestRouter::ReserveDeviceWrite(
+    const std::string &device_component_id, const std::optional<std::uint64_t> program_run_id,
+    std::string writer, std::function<void()> write) {
+  auto reserved = std::make_unique<Reservation::Items>();
+  reserved->items.emplace_back().entry.push_back(
+      LineItem{0U, std::nullopt, std::nullopt, std::move(write),
+               WriterKey{program_run_id, device_component_id, std::move(writer)}});
+  return Admit(state_, std::move(reserved));
+}
+
+std::variant<std::shared_ptr<Reservation>, Refusal> EngineRequestRouter::Admit(
+    const std::shared_ptr<RouterState> &state, std::unique_ptr<Reservation::Items> reserved) {
+  static const ReplyTicket kUncounted{};
+  std::optional<Refusal> refusal;
+  std::vector<Line *> started;
+  started.reserve(reserved->items.size());
+  const ReplyTicket *refused = nullptr;
+  {
+    std::lock_guard lock(state->mutex);
+    std::size_t admitted = 0U;
+    for (; admitted < reserved->items.size(); ++admitted) {
+      const auto &entry = reserved->items[admitted].entry.front();
+      const auto &ticket = entry.reply ? entry.reply->ticket_ : kUncounted;
+      refusal = state->AdmitLocked(ticket, entry.writer, nullptr);
+      if (!refusal) continue;
+      refused = &ticket;
+      break;
+    }
+    if (refusal) {
+      while (admitted-- > 0U)
+        static_cast<void>(state->ReleaseLocked(reserved->items[admitted].entry.front().reply->ticket_));
+    } else {
+      for (auto &item : reserved->items) {
+        auto &entry = item.entry.front();
+        if (entry.reply) entry.reply->counted_ = true;
+        if (entry.routed && entry.routed->row->disposition != Disposition::kLine) continue;
+        Line *created = nullptr;
+        item.line = state->LineLocked(entry.routed ? CapacityKey(entry.routed->element)
+                                                   : ElementKey{ElementKind::kIo, entry.writer->device, {}},
+                                      created);
+        if (created != nullptr) started.push_back(created);
+      }
+    }
+  }
+  if (refusal) {
+    if (refused->capacity) refusal->NameTarget(*refused->capacity);
+    return std::move(*refusal);
+  }
+  for (Line *line : started) StartLine(state.get(), line);
+  return std::make_shared<Reservation>(state, std::move(reserved));
+}
+
+// ---------------------------------------------------------------------------
+
+Reservation::Reservation(std::shared_ptr<RouterState> state, std::unique_ptr<Items> items) noexcept
+    : state_(std::move(state)), items_(std::move(items)) {}
+
+Reservation::~Reservation() { Release(); }
+
+void Reservation::Commit() {
+  if (items_->taken.exchange(true)) return;
+  for (auto &item : items_->items) {
+    auto &entry = item.entry;
+    std::stop_source discarded(std::nostopstate);
+    bool at_once = false;
+    {
+      std::lock_guard lock(state_->mutex);
+      if (state_->closed) return;
+      if (item.line != nullptr) {
+        item.line->queue.splice(item.line->queue.end(), entry);
+        item.line->ready.notify_one();
+        continue;
+      }
+      auto &request = entry.front();
+      at_once = !state_->ToPoolLocked(*request.routed);
+      if (!at_once)
+        discarded = state_->QueuePoolLocked(std::move(*request.routed), std::move(*request.reply));
+    }
+    if (discarded.stop_possible()) discarded.request_stop();
+    // Before the next request starts.
+    if (at_once)
+      state_->handlers.at_once(std::move(*entry.front().routed), std::move(*entry.front().reply));
+  }
+}
+
+void Reservation::Publish() {
+  if (items_->answers) items_->answers->Open(state_->sink);
+}
+
+void Reservation::Release() noexcept {
+  if (items_->taken.exchange(true)) return;
+  std::vector<Items::Item> unsent;
+  std::vector<std::string> settled;
+  {
+    std::lock_guard lock(state_->mutex);
+    if (state_->closed) return;
+    unsent.swap(items_->items);
+    for (const auto &item : unsent) {
+      const auto &entry = item.entry.front();
+      auto device = entry.reply ? state_->ReleaseLocked(entry.reply->ticket_)
+                                : state_->ReleaseWriteLocked(*entry.writer);
+      if (device) settled.push_back(std::move(*device));
+    }
+  }
+  for (const auto &device : settled) state_->sink.device_settled(device);
 }
 
 void EngineRequestRouter::OpenRun(const std::uint64_t program_run_id, RunCapacities capacities) {
@@ -730,23 +968,14 @@ std::optional<Refusal> EngineRequestRouter::EnqueueDeviceWrite(
     refusal = state_->AdmitLocked(
         ReplyTicket{program_run_id, std::nullopt, link::catalog::CapacityClass::kUncounted,
                     std::nullopt, {}},
-        key, newly_stalled);
+        key, &newly_stalled);
     if (!refusal) {
-      auto &slot = state_->lines[ElementKey{ElementKind::kIo, device_component_id, {}}];
-      if (!slot) {
-        slot = std::make_unique<Line>();
-        started_line = slot.get();
-      }
-      slot->queue.push_back(LineItem{0U, std::nullopt, std::nullopt, std::move(write), key});
-      slot->ready.notify_one();
+      Line *line = state_->LineLocked(ElementKey{ElementKind::kIo, device_component_id, {}}, started_line);
+      line->queue.push_back(LineItem{0U, std::nullopt, std::nullopt, std::move(write), key});
+      line->ready.notify_one();
     }
   }
-  if (started_line != nullptr) {
-    started_line->worker = std::jthread([state = state_.get(), started_line](const std::stop_token stop) {
-      ::pthread_setname_np(::pthread_self(), "mf_element_line");
-      RunLine(state, started_line, stop);
-    });
-  }
+  StartLine(state_.get(), started_line);
   if (newly_stalled) state_->sink.device_stalled(*newly_stalled);
   return refusal;
 }

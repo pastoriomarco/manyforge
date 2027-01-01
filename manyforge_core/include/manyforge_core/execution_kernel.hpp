@@ -683,6 +683,12 @@ class ExecutionKernel : public IResolvedParticipantExecutionEngine,
       std::optional<double> blend_cut_s = {}, std::optional<double> prefix_tcp_limit = {},
       std::optional<double> blend_rejoin_s = {});
 
+  /// The motion's own TCP path on `trajectory`, for its output triggers.
+  Result<ExecutionTriggerPath> measure_trigger_path(
+      const ExecuteRequestDTO& request, const TrajectoryDTO& trajectory,
+      const std::optional<MovingReplacementInputDTO>& moving,
+      const PreparedMotionSession& session) const;
+
   Result<std::shared_ptr<const PreparedOperationParticipantDTO>>
   make_and_prepare_motion_participant(
       const ExecuteRequestDTO& request, const TrajectoryDTO& trajectory,

@@ -2800,7 +2800,6 @@ class ProgramHistory {
     bool SubmitAttempt(const program_engine::AttemptRecordFacts &) noexcept override { return true; }
     void SubmitRunEvent(program_engine::RunEventFacts &&) noexcept override {}
     void CountLost(std::uint64_t) noexcept override {}
-    void SubmitTriggerAnswer(const program_engine::TriggerAnswerFacts &) noexcept override {}
     // The engine hands each standalone record over as its encoded P4 frame.
     void SubmitRecord(std::span<const std::uint8_t> frame) noexcept override {
       records.emplace_back(frame.begin(), frame.end());

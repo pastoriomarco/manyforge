@@ -529,8 +529,8 @@ class FakeHost final : public EngineHost {
   }
   std::optional<core::ErrorDTO> AdmitValves(const PneumaticPlan &) noexcept override { return std::nullopt; }
   bool NodeHeld(std::uint64_t, const NodeKey &) noexcept override { return false; }
-  std::variant<link::ActionOutcome, core::ErrorDTO> WriteValve(std::uint64_t, const NodeKey &,
-                                                               const PneumaticValve &) noexcept override {
+  ValveWriteResult WriteValve(std::uint64_t, const NodeKey &, const PneumaticValve &,
+                              const std::stop_token &) noexcept override {
     return link::ActionOutcome::succeeded;
   }
   std::variant<bool, core::ErrorDTO> AwaitInput(std::uint64_t, const NodeKey &, const PneumaticInput &,

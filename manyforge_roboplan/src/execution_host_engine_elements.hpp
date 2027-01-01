@@ -35,8 +35,8 @@
 // completed operation itself (the pneumatic logical record included).
 //
 // Rules (AGENTS.md, "Concurrency and real-time rules"):
-// - One mutex guards the open and retired routes, `mock_ends_`, `mock_kept_` and
-//   `route_slots_` only: map work, never a host call, a reply, a router call
+// - One mutex guards the open and retired routes, `late_failures_`, `mock_ends_`,
+//   `mock_kept_` and `route_slots_` only: map work, never a host call, a reply, a router call
 //   or a second lock (a `Reply` is taken out and answered after the unlock).
 // - At-once handlers run on the link thread: memory or stable-Kernel work,
 //   the composition only by try_lock (the port refuses `apply_in_progress`
@@ -148,6 +148,10 @@ using Builder = flatbuffers::FlatBufferBuilder;
 [[nodiscard]] std::string MotionCancelStopKey(const core::RequestKey &submit_key);
 inline constexpr std::string_view kMotionCancelSourceLabel = "manyforge_behavior";
 inline constexpr std::string_view kMotionCancelReason = "Program node was invalidated";
+/// The Stop context of a motion stopped by an earlier step's late failure: a
+/// part of its own, so a cancel of the same motion stays another request.
+[[nodiscard]] std::string LateFailureStopKey(const core::RequestKey &submit_key);
+inline constexpr std::string_view kLateFailureStopReason = "stopped_by_earlier_failure";
 
 // ---------------------------------------------------------------------------
 // What the port reads and returns (typed DTOs)
@@ -163,6 +167,16 @@ struct NodeKey {
 struct SignalKey {
   std::string component_id;
   std::string signal_name;
+};
+
+/// One output write's end: refused before it was made (failed, with the
+/// refusal), or the device's outcome with its error, when it gave one.
+struct ValveWriteResult {
+  ValveWriteResult(link::ActionOutcome end, std::optional<core::ErrorDTO> cause = std::nullopt)
+      : outcome(end), error(std::move(cause)) {}
+  ValveWriteResult(core::ErrorDTO refusal) : outcome(link::ActionOutcome::failed), error(std::move(refusal)) {}
+  link::ActionOutcome outcome;
+  std::optional<core::ErrorDTO> error;
 };
 
 /// The pneumatic gripper (D22, O3, O17; contract §3.2 `gripper_command`).
@@ -274,15 +288,15 @@ struct ConfirmBinding {
   std::shared_ptr<core::IoConfirmBinding> binding;
 };
 
-/// OD-651: B's motion effects behind its dispatch token: the one read of its
-/// confirm items at B's send (ConfirmAtSend, called by the dispatch port
-/// before TryAdmit, outside its leaf), and what the host reports of it after
-/// the token's decision (the missed node; the evidence of a commit).
-class BlendConfirmEffects final : public core::IExecutionMotionEffects {
+/// The one read of an arm's confirm items at B's send (ConfirmAtSend,
+/// called through B's motion effects before TryAdmit, outside its leaf), and
+/// what the host reports of it after the token's decision (the missed node;
+/// the evidence of a commit).
+class BlendConfirmEffects final {
  public:
   BlendConfirmEffects(ConfirmBinding bound, std::vector<BlendConfirmItem> items);
   /// Bounded: the I/O layer's one lock, no allocation, logging or wait.
-  [[nodiscard]] bool ConfirmAtSend() noexcept override;
+  [[nodiscard]] bool ConfirmAtSend() noexcept;
   /// After the token's decision: the node of the first item that missed;
   /// null when the read passed or never ran.
   [[nodiscard]] const NodeKey *MissedNode() const noexcept;
@@ -296,17 +310,75 @@ class BlendConfirmEffects final : public core::IExecutionMotionEffects {
   std::atomic<std::size_t> missed_{core::kIoConfirmPassed};
 };
 
-/// What an ended motion's pool step adds to its result (FinishOnPool).
+/// One effect of an arm's gap: the request the engine reserved for it, its
+/// node and its row.
+struct GapEffect {
+  std::uint64_t request_id{};
+  NodeKey node;
+  link::L1Request row{link::L1Request::NONE};
+};
+
+/// An arm's gap effects in tree order, admitted at the arm as requests of
+/// their elements; both null without effects.
+struct Gap {
+  std::shared_ptr<const std::vector<GapEffect>> effects;
+  std::shared_ptr<engine_routing::Reservation> requests;
+};
+
+class MotionTriggers;
+
+/// What the Kernel calls for a motion: its output triggers, and for one
+/// blended into the confirm items read at its send. Nothing is sent to a
+/// device from these calls.
+class MotionEffects final : public core::IExecutionMotionEffects {
+ public:
+  /// Each may be null.
+  MotionEffects(std::shared_ptr<BlendConfirmEffects> confirm, std::shared_ptr<MotionTriggers> triggers) noexcept
+      : confirm_(std::move(confirm)), triggers_(std::move(triggers)) {}
+  [[nodiscard]] bool ConfirmAtSend() noexcept override { return !confirm_ || confirm_->ConfirmAtSend(); }
+  [[nodiscard]] bool HasTriggers() const noexcept override { return triggers_ != nullptr; }
+  [[nodiscard]] core::ExecutionTriggerSchedule ResolveTriggers(core::ExecutionTriggerPath path) override;
+  void OnTriggerDue(const core::ExecutionTriggerDue &due) noexcept override;
+  void OnMotionEnded(double path_s) noexcept override;
+
+ private:
+  std::shared_ptr<BlendConfirmEffects> confirm_;
+  std::shared_ptr<MotionTriggers> triggers_;
+};
+
+/// An effect or trigger that failed after its motion went on.
+struct LateFailure {
+  std::uint64_t program_run_id{};
+  /// The motions blended into one another that it belonged to
+  /// (`Opened::blend_chain`): only one of them is stopped for it.
+  std::uint64_t blend_chain{};
+  /// The effect's request; for a trigger its motion's request and `index`.
+  std::uint64_t request_id{};
+  std::optional<std::uint8_t> index;
+  /// The node that owns the effect or trigger.
+  NodeKey node;
+  core::ErrorDTO error;
+};
+
+/// What the host adds to an ended motion's result.
 struct MotionFinish {
+  /// The motion's output triggers, listed (`MotionTriggers::List`); null without.
+  std::shared_ptr<MotionTriggers> triggers;
+  /// A's commit result: the gap effects sent (`sent`); null without any.
+  std::shared_ptr<const std::vector<GapEffect>> sent;
+  /// Late failures that met this motion, in their order, and whether the host
+  /// stopped it for the first of them.
+  std::vector<LateFailure> late;
+  bool late_stopped{false};
   /// OD-651: A's commit result: what each confirm item read when B was sent
   /// (`confirmed`); null without confirm items.
-  std::shared_ptr<const BlendConfirmEffects> confirmed;
+  std::shared_ptr<const BlendConfirmEffects> confirmed{};
   /// D27: the stop pose was read (with its TCP pose, if any); unread or
   /// failed: no stop pose.
   bool pose_read{false};
-  std::optional<core::Pose3DTO> tcp_pose;
+  std::optional<core::Pose3DTO> tcp_pose{};
   /// O16: the grasp evidence of a succeeded Close.
-  std::optional<bool> grasp_confirmed;
+  std::optional<bool> grasp_confirmed{};
   /// The pool refused the step: the outcome is unknown.
   bool unposted{false};
 };
@@ -343,8 +415,14 @@ class EngineHost {
       std::uint64_t program_run_id, std::uint64_t prepare_request_id,
       std::string_view component_id, std::string_view command_target_id) noexcept;
   virtual ReplyOutcome SubmitTarget(std::uint64_t program_run_id, const link::SubmitCommand &submit,
-                                    std::optional<std::uint64_t> preparation_id, Lane lane, Builder &builder,
-                                    std::stop_token stop) noexcept;
+                                    std::optional<std::uint64_t> preparation_id,
+                                    std::shared_ptr<core::IExecutionMotionEffects> effects, Lane lane,
+                                    Builder &builder, std::stop_token stop) noexcept;
+  /// The declared lag of an output captured with the run. Memory only.
+  virtual std::variant<double, core::ErrorDTO> OutputLag(std::uint64_t /*program_run_id*/,
+                                                         const SignalKey & /*output*/) noexcept {
+    return 0.0;
+  }
   /// Memory-only read of the owner's invalidation evidence, also after
   /// invalidation and until this preparation is released.
   virtual std::optional<link::PreparationDiscardReason> ReadPreparationDiscard(
@@ -374,6 +452,18 @@ class EngineHost {
   virtual std::optional<core::ErrorDTO> CancelMotion(std::uint64_t operation_id,
                                                      const core::RequestKey &submit_key,
                                                      const link::RequestAttribution *attribution) noexcept = 0;
+  /// The same Stop for an earlier step's late failure (LateFailureStopKey).
+  /// False: the motion had ended or a Stop already covered it, and nothing was
+  /// sent.
+  virtual bool StopForLateFailure(std::uint64_t operation_id, const core::RequestKey &submit_key) noexcept {
+    return !CancelMotion(operation_id, submit_key, nullptr);
+  }
+  /// Requested by the next Stop that covers `device`: handed to `Run` with an
+  /// output write admitted now. Any thread, memory only.
+  virtual std::stop_token WriteStop(const std::string &device) noexcept {
+    static_cast<void>(device);
+    return {};
+  }
   /// O16: a servo gripper `submit`'s grasp check, decided from the target
   /// descriptor as today's runner does (a Close with a `required` policy);
   /// nullopt when none applies. A pool worker.
@@ -445,9 +535,9 @@ class EngineHost {
   /// The Kernel no longer runs `node` of the run: a Stop, Stop all, Halt or
   /// rule hold covering it holds it (its scope read, §5.2 row 3). Memory only.
   virtual bool NodeHeld(std::uint64_t program_run_id, const NodeKey &node) noexcept = 0;
-  /// One valve write, run on the valve's device line: its outcome.
-  virtual std::variant<link::ActionOutcome, core::ErrorDTO> WriteValve(
-      std::uint64_t program_run_id, const NodeKey &node, const PneumaticValve &valve) noexcept = 0;
+  /// One valve write, run on the valve's device line.
+  virtual ValveWriteResult WriteValve(
+      std::uint64_t program_run_id, const NodeKey &node, const PneumaticValve &valve, const std::stop_token &stop) noexcept = 0;
   /// Waits until `input` reads its expected value (a level watch at the
   /// source), `deadline` (none: no time limit) or `cancel`: whether it was met.
   virtual std::variant<bool, core::ErrorDTO> AwaitInput(
@@ -511,6 +601,12 @@ struct FactHooks {
   std::function<void(std::uint64_t request_id, link::P2BlendReasonCode reason,
                      std::string node_instance_id, std::optional<link::ErrorReason> error_reason)>
       blend_not_possible;
+  /// F14 and F15.
+  std::function<void(std::uint64_t request_id, const core::ExecutionTriggerDue &due, double lag_s)> trigger_fired;
+  std::function<void(std::uint64_t request_id, std::uint8_t index, link::TriggerOutcome outcome,
+                     std::optional<core::ErrorDTO> error)> trigger_result;
+  /// F16; `stopped_request_id`: the motion stopped for it, 0 for none.
+  std::function<void(LateFailure failure, std::uint64_t stopped_request_id)> late_failure;
 };
 
 class EngineElements final {
@@ -535,6 +631,13 @@ class EngineElements final {
   /// and control that ended, and cancels every pneumatic command whose node
   /// a Stop holds. True when one ended.
   bool Pump();
+
+  /// The one way an effect's or trigger's failure after its motion went on
+  /// reaches the engine. Its own answer is handed over before this call. The
+  /// ends thread stops the motion of that chain then running, unless a Stop
+  /// covers it already; F16 and that motion's result follow. Any thread;
+  /// memory only.
+  void FailLate(LateFailure failure);
 
   // OD-541, Engine cross-link: an engine Stop arrives on the engine's urgent
   // link with the L1 route it reserved; its one terminal result goes on L1
@@ -601,15 +704,27 @@ class EngineElements final {
     /// Before dispatch B keeps a reference to A's ordinary request. A's
     /// terminal route is held until the Kernel decides this arm.
     std::optional<std::uint64_t> predecessor_request;
+    /// A motion's: the request of the first motion of the blends it is part of.
+    std::uint64_t blend_chain{};
     /// The outgoing blend belongs to this predecessor's node.
     std::string blend_source_node;
     /// The standalone preparation may survive rejection of the joined goal.
     std::shared_ptr<const PreparationScope> blend_preparation;
     std::optional<std::uint64_t> successor_request;
     std::shared_ptr<core::ExecutionDispatchToken> dispatch;
-    /// OD-651: a blend arm's confirm items (the token's motion effects).
+    /// A blend arm's confirm items.
     std::shared_ptr<BlendConfirmEffects> confirm;
+    /// The motion's output triggers; null without.
+    std::shared_ptr<MotionTriggers> triggers;
+    /// A blend arm's gap effects.
+    Gap gap;
     bool stop_when_admitted{};
+    /// An arm the Kernel refused because a Stop had ended its predecessor:
+    /// that end. The ends thread answers the predecessor, then the arm.
+    std::optional<MotionEndRead> predecessor_end;
+    /// MotionFinish `late`, `late_stopped`.
+    std::vector<LateFailure> late;
+    bool late_stopped{false};
     /// The original submit key for the motion's addressed Stop; a targeted
     /// control's own key.
     std::optional<core::RequestKey> submit_key;
@@ -669,10 +784,31 @@ class EngineElements final {
   void AdmitArm(const RoutedRequest &request, Reply reply, std::uint64_t predecessor,
                 std::shared_ptr<core::ExecutionDispatchToken> dispatch, bool joined,
                 std::stop_token stop);
+  /// The arm's gap effects as requests of their elements, admitted now; the
+  /// typed refusal of one the host cannot take.
+  std::variant<Gap, core::ErrorDTO> ReserveGap(const RoutedRequest &arm, std::uint64_t run,
+                                               std::uint64_t blend_chain);
   void ReleaseArm(std::uint64_t id, std::uint64_t source);
   void Disarm(const RoutedRequest &request, Reply reply);
   bool FinishBlend(std::uint64_t request_id);
+  /// The result of the arm's stopped predecessor (`Opened::predecessor_end`),
+  /// then the arm's `not_started`. False: not such an arm.
+  bool FinishStaleArm(std::uint64_t request_id);
+  /// Hands each queued late failure to the motion of its chain then running.
+  /// Any other motion goes on, also on the same robot.
+  void StopForLateFailures();
   void Submit(const RoutedRequest &request, Reply reply, std::stop_token stop);
+  /// The object of a motion's output triggers, every write reserved on its
+  /// device's line; null without triggers.
+  [[nodiscard]] std::variant<std::shared_ptr<MotionTriggers>, core::ErrorDTO> MakeTriggers(
+      const RoutedRequest &request,
+      const flatbuffers::Vector<flatbuffers::Offset<link::TriggerRequest>> *triggers, std::uint64_t blend_chain);
+  /// Sends what the open motions' triggers have due and hands over what they
+  /// have to report.
+  void ReportTriggers();
+  /// A trigger's write failed: stops the motion of its chain then running.
+  void FailTriggers(const MotionTriggers &triggers,
+                    std::vector<std::pair<std::uint8_t, core::ErrorDTO>> failures);
   void StopRequest(const RoutedRequest &request, Reply reply, link::Command type, const void *body);
   /// A targeted Reset: accepted at the Kernel's acceptance, its one result
   /// at the control's end (OD-214).
@@ -691,7 +827,11 @@ class EngineElements final {
   void FinishExchange(Opened opened);
   void Perceive(const RoutedRequest &request, Reply reply, std::stop_token stop);
   void Simulate(const RoutedRequest &request, Reply reply, std::stop_token line_stop);
-  /// The ended motion's one result (SubmitResult).
+  /// The ends thread only, for a motion that ended and was taken out: its last
+  /// fired triggers are sent and told, and what its result adds is collected.
+  MotionFinish FinishOf(Opened &opened);
+  /// The ended motion's one result (SubmitResult) and the F16 of its late
+  /// failures: before the result when the host stopped it for them, else after.
   bool AnswerMotionEnd(Reply &reply, link::L1Request row, const MotionEndRead &end, const MotionFinish &finish);
 
   /// Keeps `opened` under `request_id` (memory only under the lock).
@@ -742,6 +882,11 @@ class EngineElements final {
   };
   std::map<engine_routing::ElementKey, ReadyPreparation> preparations_;
   std::map<std::uint64_t, Opened> opened_;
+  /// The triggers of each running motion, by its request; kept until its
+  /// result is queued and every write is answered.
+  std::map<std::uint64_t, std::shared_ptr<MotionTriggers>> triggers_;
+  /// Not handed to a motion yet (FailLate).
+  std::vector<LateFailure> late_failures_;
   UrgentStopRoutes urgent_stops_;
   /// Pool pins from closed or replaced runs, released by the ends thread.
   std::multimap<std::uint64_t, UrgentStopRoute> retired_urgent_stops_;

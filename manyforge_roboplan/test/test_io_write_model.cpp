@@ -111,7 +111,10 @@ constexpr std::uint64_t Bit(const std::size_t index) { return std::uint64_t{1} <
 
 class FakeAdapter final : public IIoDeviceAdapter {
 public:
-  void ArmTick() override { arms.fetch_add(1); }
+  void ArmTick() override {
+    arms.fetch_add(1);
+    if (on_arm) on_arm();
+  }
   bool Send(const IoCommand &command) override {
     {
       const std::lock_guard lock(mutex);
@@ -136,6 +139,7 @@ public:
   std::mutex mutex;
   std::atomic<int> arms{0};
   bool sends{true};
+  std::function<void()> on_arm;
   std::function<void(const IoCommand &)> on_send;
   std::vector<IoCommand> commands;
   std::vector<IoCommandRecord> records;
@@ -617,6 +621,45 @@ TEST(IoWriteModel, AStopBeforeTheSendRemovesOnlyThatWrite) {
   EXPECT_EQ(command.mask, Bit(2));
   static_cast<void>(world->State(command.seq, Bit(2)));
   EXPECT_EQ(kept.Result().outcome, ActionOutcome::kSucceeded);
+}
+
+// ArmTick runs with the model unlocked, before Write can wake and withdraw
+// its request. Run the device tick in this window, with no scheduler race.
+TEST(IoWriteModel, TheTickSeesStopBeforeTheWriterCanWithdrawItsBatch) {
+  for (const bool replay : {false, true}) {
+    auto world = Started();
+    world->adapter.records.reserve(1U);
+    std::stop_source stop;
+    IoWriteRequest request;
+    request.Add(Q(2), true);
+    request.Add(Q(1), false);
+    request.automatic_retries = 1U;
+    world->adapter.on_arm = [&] {
+      if (world->adapter.arms.load() != 1) return;
+      if (replay) {
+        static_cast<void>(world->SendArmed());
+        static_cast<void>(world->State(9U, 0U, 40U));  // number 10 is due again
+        world->clock.advance(kMs);
+      }
+      stop.request_stop();
+      EXPECT_EQ(AllocationsDuring([&] { static_cast<void>(world->model.Tick()); }), 0U);
+      // Answer an unexpected send too, so a regression fails without hanging.
+      if (world->adapter.Commands() > (replay ? 1U : 0U))
+        static_cast<void>(world->State(10U, Bit(2)));
+    };
+    const auto result = world->model.Write(request, stop.get_token());
+    EXPECT_EQ(world->adapter.Commands(), replay ? 1U : 0U);
+    ASSERT_EQ(world->adapter.records.size(), replay ? 1U : 0U);
+    if (replay) {
+      EXPECT_EQ(world->adapter.records.front().decided_at_ns, world->clock.now());
+    }
+    EXPECT_FALSE(world->model.Armed());
+    EXPECT_FALSE(world->model.Status(world->clock.now()).busy);
+    EXPECT_EQ(result.outcome, ActionOutcome::kFailed);
+    ASSERT_TRUE(result.error);
+    EXPECT_EQ(result.error->code, "component_action_interrupted_by_stop");
+    EXPECT_EQ(result.error->reason, core::ErrorReason::stop_before_output_sent);
+  }
 }
 
 TEST(IoWriteModel, AStopAfterTheSendLetsTheWriteComplete) {

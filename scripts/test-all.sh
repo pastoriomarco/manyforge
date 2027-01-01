@@ -12,6 +12,7 @@
 #   ./scripts/test-all.sh contract # generated link stand-ins, digest golden vectors
 #   ./scripts/test-all.sh e2e      # example Scenarios, link contracts, edge failures (ROS image)
 #   ./scripts/test-all.sh stress   # the long stress loops (ROS image)
+#   ./scripts/test-all.sh ros-compile # one shard of the ROS suites' object files, no tests (CI cache)
 # MANYFORGE_TEST_SCOPE=push (default) runs the per-push subset of `e2e` and a
 # short `stress`; MANYFORGE_TEST_SCOPE=nightly runs all of them (OD-470 (ab), (aj)).
 
@@ -961,16 +962,24 @@ run_ros_tests() {
     local helper_status=0
     local pybind11_cmake_dir
     pybind11_cmake_dir="$(python3 -c 'import pybind11; print(pybind11.get_cmake_dir())')"
+    local object_args=()
+    if [[ "$mode" == compile ]]; then
+        object_args=(--objects "${TEST_SHARD_INDEX:-1}/${TEST_SHARD_COUNT:-1}")
+    fi
     MANYFORGE_ROS2_CONTROL_BUILD_TESTING=ON \
     MANYFORGE_ROS2_CONTROL_BUILD_ROOT="$build_root" \
     CMAKE_BUILD_PARALLEL_LEVEL="$BUILD_PARALLEL_LEVEL" \
         bash "$WORKSPACE/scripts/ros/build-ros2-control-runtime.sh" \
-            --source-dir "$WORKSPACE/scripts/ros/ros-integration" --target all \
+            --source-dir "$WORKSPACE/scripts/ros/ros-integration" --target all "${object_args[@]}" \
             --target manyforge_headless_py \
             --cmake-arg -DMANYFORGE_BUILD_PYTHON_MODULES=ON \
             --cmake-arg "-Dpybind11_DIR=$pybind11_cmake_dir" \
             --topic-install "$ROS_INTEGRATION_TOPIC_INSTALL" \
             --data-overlay "$ROS_INTEGRATION_DATA_OVERLAY" || helper_status=$?
+    if [[ "$mode" == compile ]]; then
+        if (( helper_status == 0 )); then PASS=$((PASS + 1)); else FAIL=$((FAIL + 1)); fi
+        return
+    fi
     if (( helper_status != 0 )); then
         # Report every failing target of the configured tree, not only the first.
         if [[ -f "$build/CMakeCache.txt" ]] && set_build_keep_going_args "$build"; then
@@ -1275,6 +1284,9 @@ case "$FILTER" in
     stress)
         run_ros_tests stress
         ;;
+    ros-compile)
+        run_ros_tests compile
+        ;;
     integration)
         run_integration_tests
         ;;
@@ -1292,7 +1304,7 @@ case "$FILTER" in
         run_composer_frontend
         ;;
     *)
-        echo "Usage: $0 [retained|cpp|headless|engine|roboplan|bindings|python|composer|bridge|deployment-composition|integration|ros|ros-e2e|contract|e2e|stress]"
+        echo "Usage: $0 [retained|cpp|headless|engine|roboplan|bindings|python|composer|bridge|deployment-composition|integration|ros|ros-e2e|contract|e2e|stress|ros-compile]"
         exit 1
         ;;
 esac

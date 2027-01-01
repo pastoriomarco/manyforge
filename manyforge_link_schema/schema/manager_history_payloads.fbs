@@ -189,9 +189,7 @@ table ManagerHistoryAttemptFacts {
   scene_resource_id:string (nullable);
   caused_by:NodeAddress (nullable);
   ended_by:P4AttemptEndedBy = null (nullable);
-  /// v5: the attempt's deciding F4 as the P4 attempt carries it (OD-505
-  /// (71)), within History's one record ceiling (OD-510 (4)); v4's
-  /// `triggers` is deleted (OD-508).
+  /// The assessment that decided the attempt, as carried by the engine.
   assessment:OperationAssessmentValue (nullable);
   /// As the v5 P4 attempt batch carries it (OD-578 (6)).
   detail:P4AttemptDetail = null (omittable);
@@ -204,6 +202,8 @@ table ManagerHistoryAttemptFacts {
   rejected_pose:RejectedPose (omittable);
   pick_evidence:PickEvidence (omittable);
   applied_model:P4AppliedModel (omittable);
+  /// One entry per motion trigger. Absent for older records and nodes without triggers.
+  triggers:[TriggerEntry] (omittable, capacity: 8);
 }
 
 /// A scene change's facts: exactly 7 members (scene_change_record

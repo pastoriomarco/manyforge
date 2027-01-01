@@ -583,16 +583,19 @@ private:
   /// A refusal is an error reply; the write's outcome is `result`.
   /// OD-330 (a): `write` gets the component's Stop epoch token current at
   /// admission; a Stop covering the component before the send prevents it.
+  /// `admitted`: the token of a write that waited on its device's line
+  /// (EngineHostPort::WriteStop); empty for one admitted now.
   [[nodiscard]] ReplyOutcome WriteOutputs(
       const std::vector<core::IoSignalId> &signals, bool manual,
       core::ResourceAddressedExecutionKernel &addressed_kernel,
-      const std::function<SetOutputResult(IIoOutputWriter &, std::stop_token)> &write, link::Reply type,
+      const std::function<SetOutputResult(IIoOutputWriter &, std::stop_token)> &write,
+      const std::stop_token &admitted, link::Reply type,
       flatbuffers::FlatBufferBuilder &fbb) const;
   [[nodiscard]] ReplyOutcome SetIoOutputsResponse(
-      const Command &command, core::ResourceAddressedExecutionKernel &addressed_kernel,
+      const Command &command, core::ResourceAddressedExecutionKernel &addressed_kernel, std::stop_token admitted,
       flatbuffers::FlatBufferBuilder &fbb) const;
   [[nodiscard]] ReplyOutcome SetIoOutputResponse(
-      const Command &command, core::ResourceAddressedExecutionKernel &addressed_kernel,
+      const Command &command, core::ResourceAddressedExecutionKernel &addressed_kernel, std::stop_token admitted,
       flatbuffers::FlatBufferBuilder &fbb) const;
   /// Who reads the component model fields.
   enum class ComponentModelRead {
@@ -1046,8 +1049,11 @@ private:
         std::uint64_t run, std::uint64_t id, std::string_view component,
         std::string_view target) noexcept override;
     ReplyOutcome SubmitTarget(std::uint64_t run, const link::SubmitCommand &submit, std::optional<std::uint64_t> id,
+                              std::shared_ptr<core::IExecutionMotionEffects> effects,
                               engine_elements::Lane lane, flatbuffers::FlatBufferBuilder &builder,
                               std::stop_token stop) noexcept override;
+    std::variant<double, core::ErrorDTO> OutputLag(
+        std::uint64_t run, const engine_elements::SignalKey &output) noexcept override;
     ReplyOutcome ArmTarget(std::uint64_t run, std::uint64_t arm_request_id,
                            std::uint64_t predecessor_operation, const link::ArmMembers &members,
                            std::shared_ptr<core::ExecutionDispatchToken> dispatch, flatbuffers::FlatBufferBuilder &builder,
@@ -1060,6 +1066,12 @@ private:
     std::optional<engine_elements::MotionEndRead> MotionEnd(std::uint64_t operation_id) noexcept override;
     std::optional<core::ErrorDTO> CancelMotion(std::uint64_t operation_id, const core::RequestKey &submit_key,
                                                const link::RequestAttribution *attribution) noexcept override;
+    bool StopForLateFailure(std::uint64_t operation_id, const core::RequestKey &submit_key) noexcept override;
+    std::stop_token WriteStop(const std::string &device) noexcept override;
+    /// The Kernel Stop of one operation at `state`'s revision.
+    std::optional<core::ErrorDTO> StopMotion(const core::OperationStateDTO &state, const std::string &request_key,
+                                             std::string_view reason_text,
+                                             const link::RequestAttribution *attribution);
     std::optional<engine_elements::ServoGraspCheck> GraspCheckOf(
         const link::SubmitCommand &submit) noexcept override;
     bool ReadServoGrasp(const engine_elements::ServoGraspCheck &check) noexcept override;
@@ -1098,9 +1110,9 @@ private:
     std::optional<core::ErrorDTO> AdmitValves(const engine_elements::PneumaticPlan &plan) noexcept override;
     bool NodeHeld(std::uint64_t program_run_id, const engine_elements::NodeKey &node) noexcept override;
     std::shared_ptr<IDataExchange> ExchangeDevice(std::uint64_t run, std::string_view component) override;
-    std::variant<link::ActionOutcome, core::ErrorDTO> WriteValve(
+    engine_elements::ValveWriteResult WriteValve(
         std::uint64_t program_run_id, const engine_elements::NodeKey &node,
-        const engine_elements::PneumaticValve &valve) noexcept override;
+        const engine_elements::PneumaticValve &valve, const std::stop_token &stop) noexcept override;
     std::variant<bool, core::ErrorDTO> AwaitInput(std::uint64_t program_run_id, const engine_elements::NodeKey &node,
                                                   const engine_elements::PneumaticInput &input,
                                                   std::optional<std::chrono::steady_clock::time_point> deadline,
@@ -1127,6 +1139,8 @@ private:
       std::uint64_t claim_generation{};
       std::string program_binding_id;
       std::shared_ptr<const engine_elements::ExchangeDevices> devices;
+      /// The declared lag of every output of the cell.
+      std::shared_ptr<const std::map<core::IoSignalId, double>> output_lags;
     };
     /// Its own mutex: map work only, nothing called under it.
     [[nodiscard]] std::optional<RunCapture> FindRun(std::uint64_t run);

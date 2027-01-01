@@ -621,7 +621,8 @@ class ResourceAddressedExecutionKernel final : public IAddressedOperationOwner,
   [[nodiscard]] std::optional<SpeculativePreparationInvalidation> preparation_invalidation(
       std::string_view component, std::string_view target, std::uint64_t prepare_request_id) const noexcept;
   [[nodiscard]] Result<OperationAcceptedDTO> execute_with_preparation(
-      const OperationIntentDTO& intent, std::optional<std::uint64_t> prepared_request_id);
+      const OperationIntentDTO& intent, std::optional<std::uint64_t> prepared_request_id,
+      std::shared_ptr<IExecutionMotionEffects> motion_effects = {});
   [[nodiscard]] Result<OperationAcceptedDTO> arm_motion(
       const OperationIntentDTO& intent, std::uint64_t prepare_request_id,
       OperationNumber predecessor, std::shared_ptr<ExecutionDispatchToken> token);
@@ -1437,7 +1438,8 @@ class ResourceAddressedExecutionKernel final : public IAddressedOperationOwner,
   using ActiveOperationNode = std::map<OperationNumber, std::unique_ptr<ActiveOperation>>::node_type;
   [[nodiscard]] Result<OperationAcceptedDTO> execute_motion_or_arm(
       const OperationIntentDTO& intent, std::optional<std::uint64_t> prepared_request_id,
-      OperationNumber predecessor, std::shared_ptr<ExecutionDispatchToken> token);
+      OperationNumber predecessor, std::shared_ptr<ExecutionDispatchToken> token,
+      const std::shared_ptr<IExecutionMotionEffects>& motion_effects);
   void finish_blend_preparation_locked(const ActiveOperation& candidate);
   [[nodiscard]] bool transfer_accepted_blend_locked(ActiveOperation& owner);
   void post_accepted_blend_locked(ActiveOperation& source, ActiveOperation& next);
