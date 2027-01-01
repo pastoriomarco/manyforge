@@ -7,13 +7,13 @@
   "description": "Mock • PincOpen picks one capped marker, places it and checks for an empty bin.",
   "members": {
     "deployment.yaml": "sha256:27ca8b00776dc1c71c15ebe1013a0c12d40535b205ceb1465e20cccc9f56a71c",
-    "program.yaml": "sha256:6a3f9a5f6a32d6083ac196533e809d7b1b4c915ef09578c0198d12adef56f29f"
+    "program.yaml": "sha256:d52534c695dcdbfa769cc9d58a4160bd35d2337a6f68070cd8ef3fbae7f12b66"
   },
   "name": "mock_lite6_pincopen_bin_picking",
   "saved_status": {
-    "checked_content_digest": "sha256:55192b84f98d168a1ddde1cbef8f6c2f563c4c599bca738ba5d55ca1207d373c",
+    "checked_content_digest": "sha256:d42e61c769b1b5a9ed41491d115558ee5e60098714377a21999168724e2ea2dd",
     "last_known_status": "unknown",
-    "manyforge_version": "0.5.2"
+    "manyforge_version": "0.5.3"
   },
   "scenario_id": "mock_lite6_pincopen_bin_picking",
   "source_snapshot": {

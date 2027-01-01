@@ -13,7 +13,7 @@
   "saved_status": {
     "checked_content_digest": "sha256:7081769376e30541d58eb3f427212639bcf7698afba4830c1653574ef7c4fe24",
     "last_known_status": "unknown",
-    "manyforge_version": "0.5.2"
+    "manyforge_version": "0.5.3"
   },
   "scenario_id": "mock_ur10e_assistant_scene_authoring",
   "source_snapshot": {

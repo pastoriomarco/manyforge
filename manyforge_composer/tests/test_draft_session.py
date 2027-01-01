@@ -291,11 +291,20 @@ def test_pick_authoring_macro_expands_visible_nodes_and_declarations_once() -> N
     assert [child["node_id"] for child in inserted["children"]] == [
         "planning.plan_pick_sequence",
         "motion.move_to_pose",
-        "motion.follow_cartesian_path",
+        "motion.move_to_pose",
         "gripper.command_position",
         "scene.attach_carried_object",
-        "motion.follow_cartesian_path",
+        "motion.move_to_pose",
     ]
+    for index, field in ((2, "pick_pose"), (5, "retreat_pose")):
+        leg = inserted["children"][index]
+        assert leg["parameters"]["motion_type"] == "linear"
+        assert "path" not in leg["value_sources"]
+        assert leg["value_sources"]["goal"] == {
+            "kind": "blackboard_field",
+            "reference": "planning.pick_plan",
+            "field": field,
+        }
     assert all(child["children"] == [] for child in inserted["children"])
     assert inserted["children"][0]["parameters"]["target"] == _ARM
     assert inserted["children"][4]["parameters"]["target"] == _GRIPPER
@@ -418,11 +427,20 @@ def test_place_authoring_macro_expands_the_matching_ordinary_subtree() -> None:
     assert [child["node_id"] for child in inserted["children"]] == [
         "planning.plan_place_sequence",
         "motion.move_to_pose",
-        "motion.follow_cartesian_path",
+        "motion.move_to_pose",
         "gripper.command_position",
         "scene.detach_carried_object",
-        "motion.follow_cartesian_path",
+        "motion.move_to_pose",
     ]
+    for index, field in ((2, "pick_pose"), (5, "retreat_pose")):
+        leg = inserted["children"][index]
+        assert leg["parameters"]["motion_type"] == "linear"
+        assert "path" not in leg["value_sources"]
+        assert leg["value_sources"]["goal"] == {
+            "kind": "blackboard_field",
+            "reference": "planning.place_plan",
+            "field": field,
+        }
     assert inserted["children"][0]["parameters"]["place_pose"] == arguments[
         "place_pose"
     ]
@@ -2089,14 +2107,15 @@ def test_pick_macro_children_inherit_unset_motion_fields() -> None:
     snapshot = session.snapshot()
     approach = _authored(snapshot, "authored_pick.approach")
     descend = _authored(snapshot, "authored_pick.descend")
-    # Without phase speeds in the motion options, every field inherits.
-    for node in (approach, descend):
+    retreat = _authored(snapshot, "authored_pick.retreat")
+    # Pose moves inherit all applicable defaults. Only a path has interior corners.
+    for node in (approach, descend, retreat):
+        assert "blend_radius_m" not in node["value_sources"]
         assert "velocity_scale" not in node["parameters"]
         assert node["value_sources"]["velocity_scale"] == _INHERIT["velocity_scale"]
         for field in ("acceleration_scale", "translation_tol_m"):
             assert field not in node["parameters"]
             assert node["value_sources"][field] == _INHERIT[field]
-    assert descend["value_sources"]["blend_radius_m"] == _INHERIT["blend_radius_m"]
 
 
 def test_motion_defaults_update_leaves_dynamic_sources_alone() -> None:

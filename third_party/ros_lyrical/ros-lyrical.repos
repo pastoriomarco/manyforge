@@ -265,7 +265,7 @@ repositories:
   ros2cli_common_extensions:
     type: git
     url: https://github.com/ros2/ros2cli_common_extensions.git
-    version: 0.5.2
+    version: 0.5.3
   ros_environment:
     type: git
     url: https://github.com/ros/ros_environment.git

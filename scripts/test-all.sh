@@ -553,12 +553,13 @@ require_headless_runtime_packages() {
     return 0
 }
 
+E2E_DEPLOYMENT_TARGETS=(manyforge_dual_robot_cell_bootstrap manyforge_prepare_activation)
 prepare_dual_robot_cell_bootstrap() {
     local build="$BUILD_DIR/deployment"
     configure_manyforge_deployment "$build" ON
     set_build_keep_going_args "$build" || return 1
     if ! cmake --build "$build" --parallel "$BUILD_PARALLEL_LEVEL" \
-        --target manyforge_dual_robot_cell_bootstrap manyforge_prepare_activation -- "${BUILD_KEEP_GOING_ARGS[@]}"; then
+        --target "${E2E_DEPLOYMENT_TARGETS[@]}" -- "${BUILD_KEEP_GOING_ARGS[@]}"; then
         echo -e "${RED}  FAIL: dual-robot cell bootstrap generation failed${NC}"
         return 1
     fi
@@ -977,6 +978,18 @@ run_ros_tests() {
             --topic-install "$ROS_INTEGRATION_TOPIC_INSTALL" \
             --data-overlay "$ROS_INTEGRATION_DATA_OVERLAY" || helper_status=$?
     if [[ "$mode" == compile ]]; then
+        # The e2e suites also build Manager and the deployment fixtures in
+        # their own trees. The ROS host is not linked here, so Manager is
+        # configured without the few tests that name it.
+        local share="${object_args[1]}"
+        local compile_share="$WORKSPACE/scripts/ci/compile-object-share.sh"
+        if (( helper_status == 0 )); then
+            { configure_e2e_headless \
+                && "$compile_share" "$BUILD_DIR/headless" "$share" "$BUILD_PARALLEL_LEVEL" all \
+                && ( configure_manyforge_deployment "$BUILD_DIR/deployment" ON ) \
+                && "$compile_share" "$BUILD_DIR/deployment" "$share" "$BUILD_PARALLEL_LEVEL" \
+                    "${E2E_DEPLOYMENT_TARGETS[@]}"; } || helper_status=$?
+        fi
         if (( helper_status == 0 )); then PASS=$((PASS + 1)); else FAIL=$((FAIL + 1)); fi
         return
     fi
@@ -1053,6 +1066,20 @@ E2E_PROCESS_TESTS=(
     manyforge_headless_api/process_tests/test_edge_failures_process.py
 )
 
+# The e2e suites' own Manager tree: same configuration as
+# build_manyforge_headless, with its full output kept, because the lane's
+# evidence must show any configure or build error.
+# $@: more cmake arguments.
+configure_e2e_headless() {
+    local pybind11_cmake_dir
+    pybind11_cmake_dir="$(python3 -c 'import pybind11; print(pybind11.get_cmake_dir())')"
+    cmake -S "$WORKSPACE/manyforge_headless" -B "$BUILD_DIR/headless" -G "$BUILD_GENERATOR" \
+        -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON \
+        -DMANYFORGE_CORE_BUILD_SQLITE_OPERATION_JOURNAL=ON \
+        -DMANYFORGE_HEADLESS_BUILD_PYTHON=ON -Dpybind11_DIR="$pybind11_cmake_dir" \
+        -DMANYFORGE_HEADLESS_GTEST_TIMEOUT_SECONDS="$CTEST_TEST_TIMEOUT_S" "$@"
+}
+
 # $1: `ros-e2e` (the Mock-cell process tests and the empty ROS Apply case) or
 # `e2e` (E2E_PROCESS_TESTS, MANYFORGE_TEST_SCOPE's subset).
 run_ros_e2e_tests() {
@@ -1087,17 +1114,9 @@ run_ros_e2e_tests() {
         FAIL=$((FAIL + 1))
         return
     fi
-    # Same configuration as build_manyforge_headless, with its full output
-    # kept: this lane's evidence must show any configure or build error.
-    local pybind11_cmake_dir
-    pybind11_cmake_dir="$(python3 -c 'import pybind11; print(pybind11.get_cmake_dir())')"
-    if ! cmake -S "$WORKSPACE/manyforge_headless" -B "$headless" -G "$BUILD_GENERATOR" \
-            -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON \
-            -DMANYFORGE_CORE_BUILD_SQLITE_OPERATION_JOURNAL=ON \
-                -DMANYFORGE_HEADLESS_BUILD_PYTHON=ON -Dpybind11_DIR="$pybind11_cmake_dir" \
+    if ! configure_e2e_headless \
             -DMANYFORGE_HEADLESS_TEST_ROS_EXECUTION_HOST="$ros_build/manyforge_ros2_control_execution_host" \
             -DMANYFORGE_HEADLESS_TEST_ROS_SETUP="$overlay" \
-            -DMANYFORGE_HEADLESS_GTEST_TIMEOUT_SECONDS="$CTEST_TEST_TIMEOUT_S" \
         || ! cmake --build "$headless" --parallel "$BUILD_PARALLEL_LEVEL"; then
         echo -e "${RED}  FAIL: Headless build failed${NC}"
         FAIL=$((FAIL + 1))

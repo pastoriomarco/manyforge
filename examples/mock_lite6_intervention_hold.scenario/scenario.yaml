@@ -13,7 +13,7 @@
   "saved_status": {
     "checked_content_digest": "sha256:811329b728c92cca4f6b2fcd3ca19b4c3423d988e91ab617b355b9de8df4021d",
     "last_known_status": "unknown",
-    "manyforge_version": "0.5.2"
+    "manyforge_version": "0.5.3"
   },
   "scenario_id": "mock_lite6_intervention_hold",
   "source_snapshot": {

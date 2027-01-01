@@ -368,7 +368,7 @@
                     {
                       "children": [],
                       "instance_id": "pick_left_part.descend",
-                      "node_id": "motion.follow_cartesian_path",
+                      "node_id": "motion.move_to_pose",
                       "parameters": {
                         "base_frame": {
                           "component_id": "ur5_robot",
@@ -398,6 +398,7 @@
                           }
                         ],
                         "execution_timeout_s": 30.0,
+                        "motion_type": "linear",
                         "target": {
                           "command_target_id": "arm",
                           "component_id": "ur5_robot"
@@ -408,8 +409,8 @@
                         "velocity_scale": 0.4
                       },
                       "value_sources": {
-                        "path": {
-                          "field": "descend_path",
+                        "goal": {
+                          "field": "pick_pose",
                           "kind": "blackboard_field",
                           "reference": "pick_place.pick_left_part"
                         }
@@ -465,13 +466,14 @@
                     {
                       "children": [],
                       "instance_id": "pick_left_part.retreat",
-                      "node_id": "motion.follow_cartesian_path",
+                      "node_id": "motion.move_to_pose",
                       "parameters": {
                         "base_frame": {
                           "component_id": "ur5_robot",
                           "frame_id": "base"
                         },
                         "execution_timeout_s": 30.0,
+                        "motion_type": "linear",
                         "target": {
                           "command_target_id": "arm",
                           "component_id": "ur5_robot"
@@ -482,8 +484,8 @@
                         "velocity_scale": 0.4
                       },
                       "value_sources": {
-                        "path": {
-                          "field": "retreat_path",
+                        "goal": {
+                          "field": "retreat_pose",
                           "kind": "blackboard_field",
                           "reference": "pick_place.pick_left_part"
                         }
@@ -590,13 +592,14 @@
                     {
                       "children": [],
                       "instance_id": "place_left_part.descend",
-                      "node_id": "motion.follow_cartesian_path",
+                      "node_id": "motion.move_to_pose",
                       "parameters": {
                         "base_frame": {
                           "component_id": "ur5_robot",
                           "frame_id": "base"
                         },
                         "execution_timeout_s": 30.0,
+                        "motion_type": "linear",
                         "target": {
                           "command_target_id": "arm",
                           "component_id": "ur5_robot"
@@ -607,8 +610,8 @@
                         "velocity_scale": 0.4
                       },
                       "value_sources": {
-                        "path": {
-                          "field": "descend_path",
+                        "goal": {
+                          "field": "pick_pose",
                           "kind": "blackboard_field",
                           "reference": "pick_place.place_left_part"
                         }
@@ -654,13 +657,14 @@
                     {
                       "children": [],
                       "instance_id": "place_left_part.retreat",
-                      "node_id": "motion.follow_cartesian_path",
+                      "node_id": "motion.move_to_pose",
                       "parameters": {
                         "base_frame": {
                           "component_id": "ur5_robot",
                           "frame_id": "base"
                         },
                         "execution_timeout_s": 30.0,
+                        "motion_type": "linear",
                         "target": {
                           "command_target_id": "arm",
                           "component_id": "ur5_robot"
@@ -671,8 +675,8 @@
                         "velocity_scale": 0.4
                       },
                       "value_sources": {
-                        "path": {
-                          "field": "retreat_path",
+                        "goal": {
+                          "field": "retreat_pose",
                           "kind": "blackboard_field",
                           "reference": "pick_place.place_left_part"
                         }
@@ -848,7 +852,7 @@
                     {
                       "children": [],
                       "instance_id": "pick_right_part.descend",
-                      "node_id": "motion.follow_cartesian_path",
+                      "node_id": "motion.move_to_pose",
                       "parameters": {
                         "base_frame": {
                           "component_id": "ur5_robot",
@@ -878,6 +882,7 @@
                           }
                         ],
                         "execution_timeout_s": 30.0,
+                        "motion_type": "linear",
                         "target": {
                           "command_target_id": "arm",
                           "component_id": "ur5_robot"
@@ -888,8 +893,8 @@
                         "velocity_scale": 0.4
                       },
                       "value_sources": {
-                        "path": {
-                          "field": "descend_path",
+                        "goal": {
+                          "field": "pick_pose",
                           "kind": "blackboard_field",
                           "reference": "pick_place.pick_right_part"
                         }
@@ -945,13 +950,14 @@
                     {
                       "children": [],
                       "instance_id": "pick_right_part.retreat",
-                      "node_id": "motion.follow_cartesian_path",
+                      "node_id": "motion.move_to_pose",
                       "parameters": {
                         "base_frame": {
                           "component_id": "ur5_robot",
                           "frame_id": "base"
                         },
                         "execution_timeout_s": 30.0,
+                        "motion_type": "linear",
                         "target": {
                           "command_target_id": "arm",
                           "component_id": "ur5_robot"
@@ -962,8 +968,8 @@
                         "velocity_scale": 0.4
                       },
                       "value_sources": {
-                        "path": {
-                          "field": "retreat_path",
+                        "goal": {
+                          "field": "retreat_pose",
                           "kind": "blackboard_field",
                           "reference": "pick_place.pick_right_part"
                         }
@@ -1070,13 +1076,14 @@
                     {
                       "children": [],
                       "instance_id": "place_right_part.descend",
-                      "node_id": "motion.follow_cartesian_path",
+                      "node_id": "motion.move_to_pose",
                       "parameters": {
                         "base_frame": {
                           "component_id": "ur5_robot",
                           "frame_id": "base"
                         },
                         "execution_timeout_s": 30.0,
+                        "motion_type": "linear",
                         "target": {
                           "command_target_id": "arm",
                           "component_id": "ur5_robot"
@@ -1087,8 +1094,8 @@
                         "velocity_scale": 0.4
                       },
                       "value_sources": {
-                        "path": {
-                          "field": "descend_path",
+                        "goal": {
+                          "field": "pick_pose",
                           "kind": "blackboard_field",
                           "reference": "pick_place.place_right_part"
                         }
@@ -1134,13 +1141,14 @@
                     {
                       "children": [],
                       "instance_id": "place_right_part.retreat",
-                      "node_id": "motion.follow_cartesian_path",
+                      "node_id": "motion.move_to_pose",
                       "parameters": {
                         "base_frame": {
                           "component_id": "ur5_robot",
                           "frame_id": "base"
                         },
                         "execution_timeout_s": 30.0,
+                        "motion_type": "linear",
                         "target": {
                           "command_target_id": "arm",
                           "component_id": "ur5_robot"
@@ -1151,8 +1159,8 @@
                         "velocity_scale": 0.4
                       },
                       "value_sources": {
-                        "path": {
-                          "field": "retreat_path",
+                        "goal": {
+                          "field": "retreat_pose",
                           "kind": "blackboard_field",
                           "reference": "pick_place.place_right_part"
                         }

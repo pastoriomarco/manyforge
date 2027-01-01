@@ -7,6 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 Before 1.0, a minor release (0.x.0) may change public interfaces and file
 formats; such changes are listed explicitly.
 
+## 0.5.3 – 2027-01-01
+
+### Changed
+
+- The pick and place templates and the bin picking examples now descend and
+  retreat with **Move to pose** and **Linear** motion instead of **Follow
+  Cartesian path**. Existing Programs need no changes. See
+  [Bin picking](docs/authoring/BIN_PICKING.md).
+
+### Fixed
+
+- A newly planned **Follow Cartesian path** now starts where the robot is. Before,
+  if the first point of the path was within tolerance but not exactly at the
+  robot's position, the path could start with a small step, and the move before
+  it could not blend into the path. A path that starts outside the tolerance is
+  still refused.
+
 ## 0.5.2 – 2027-01-01
 
 ### Fixed

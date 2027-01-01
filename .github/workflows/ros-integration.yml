@@ -68,19 +68,8 @@ jobs:
         with:
           token: ${{ secrets.GITHUB_TOKEN }}
 
-      # An image, not the Actions cache: every branch and tag can read it, and
-      # the repository's 10 GB of Actions cache cannot evict it.
       - name: Get the last published ccache
-        run: |
-          set -euo pipefail
-          ref="ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/manyforge-ros:ccache-amd64"
-          if docker pull -q "$ref"; then
-            id=$(docker create "$ref" none)
-            docker cp "$id:/ccache/." "$CCACHE_HOST_DIR"
-            docker rm "$id"
-          else
-            echo "::notice::No published ccache: this run compiles everything."
-          fi
+        run: scripts/ci/pull-ccache.sh ccache-amd64 "$CCACHE_HOST_DIR"
 
       # What this build did not use is evicted, so the cache holds one build.
       - name: Compile this part's object files
@@ -105,13 +94,13 @@ jobs:
             -w /workspace \
             "manyforge-ros-ci:${GITHUB_SHA}" \
             /usr/local/bin/docker-entrypoint.ros-jazzy-full.sh \
-            env -u CCACHE_DISABLE bash -c 'start=$(date +%s); ccache --zero-stats; scripts/test-all.sh ros-compile; status=$?; ccache --show-stats; ccache --evict-older-than "$(( $(date +%s) - start ))s" || status=1; exit "$status"'
-          sudo tar -C "$CCACHE_HOST_DIR" -cf "$RUNNER_TEMP/ccache-part-$MANYFORGE_TEST_SHARD_INDEX.tar" .
+            env -u CCACHE_DISABLE bash -c 'start=$(date +%s); ccache --zero-stats; scripts/test-all.sh ros-compile; status=$?; ccache --show-stats; ccache --evict-older-than "$(( $(date +%s) - start + 60 ))s" || status=1; exit "$status"'
+          sudo tar -C "$CCACHE_HOST_DIR" -cf "$RUNNER_TEMP/ccache-amd64-$MANYFORGE_TEST_SHARD_INDEX.tar" .
 
       - uses: actions/upload-artifact@v4
         with:
-          name: ccache-part-${{ matrix.part }}
-          path: ${{ runner.temp }}/ccache-part-${{ matrix.part }}.tar
+          name: ccache-amd64-${{ matrix.part }}
+          path: ${{ runner.temp }}/ccache-amd64-${{ matrix.part }}.tar
           compression-level: 0
           if-no-files-found: error
           overwrite: true
@@ -126,41 +115,17 @@ jobs:
 
   # Every later run starts from this cache, so only dev and main write it.
   publish-ccache:
-    name: Publish the ccache for the next run
     needs: compile
     if: >-
       github.event_name == 'workflow_run'
       && (github.event.workflow_run.event == 'push' && github.event.workflow_run.head_branch == 'dev')
       || (github.event_name != 'workflow_run' && (github.ref == 'refs/heads/dev' || github.ref == 'refs/heads/main'))
-    runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    uses: ./.github/workflows/publish-ccache.yml
+    with:
+      tag: ccache-amd64
+      parts: "1 2 3 4"
     permissions:
       packages: write
-    steps:
-      - name: Download this run's compiled objects
-        uses: actions/download-artifact@v4
-        with:
-          pattern: ccache-part-*
-          path: ${{ runner.temp }}/ccache-parts
-          merge-multiple: true
-
-      - name: Merge them into one ccache
-        run: |
-          mkdir -p "$RUNNER_TEMP/image/ccache"
-          for part in 1 2 3 4; do tar -C "$RUNNER_TEMP/image/ccache" -xf "$RUNNER_TEMP/ccache-parts/ccache-part-$part.tar"; done
-
-      - uses: docker/login-action@v3
-        with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
-
-      - name: Push it as an image
-        run: |
-          ref="ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/manyforge-ros:ccache-amd64"
-          printf 'FROM scratch\nCOPY ccache /ccache\n' > "$RUNNER_TEMP/image/Dockerfile"
-          docker build -t "$ref" "$RUNNER_TEMP/image"
-          docker push "$ref"
 
   ros:
     name: ROS ${{ matrix.suite }} shard ${{ matrix.shard }}/${{ matrix.shards }} (AMD64 Docker)
@@ -194,13 +159,13 @@ jobs:
       - name: Download this run's compiled objects
         uses: actions/download-artifact@v4
         with:
-          pattern: ccache-part-*
+          pattern: ccache-amd64-*
           path: ${{ runner.temp }}/ccache-parts
           merge-multiple: true
 
       - name: Merge them into one ccache
         run: |
-          for part in 1 2 3 4; do tar -C "$CCACHE_HOST_DIR" -xf "$RUNNER_TEMP/ccache-parts/ccache-part-$part.tar"; done
+          for part in 1 2 3 4; do tar -C "$CCACHE_HOST_DIR" -xf "$RUNNER_TEMP/ccache-parts/ccache-amd64-$part.tar"; done
 
       # Same environment as the ros-jazzy-full Compose service: the image
       # entrypoint, host networking and IPC for DDS, the image user (UID 1000).

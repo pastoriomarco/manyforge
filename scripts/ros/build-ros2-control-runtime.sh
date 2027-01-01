@@ -220,18 +220,9 @@ cmake -S "${CMAKE_SOURCE}" -B "${ROBOPLAN_BUILD}" "${CMAKE_GENERATOR_ARGS[@]}" \
     "${CMAKE_EXTRA_ARGS[@]}"
 if [[ -n "$OBJECT_SHARE" ]]; then
     # What the suites build: this tree, and the Program engine and Manager binding
-    # of the e2e suites' own tree. Every N-th object file, so the heavy neighbours
-    # of one target spread out.
-    object_list=$(ninja -C "$ROBOPLAN_BUILD" -t inputs all \
-            manyforge_program_engine manyforge_headless_py | grep '\.o$' | LC_ALL=C sort -u |
-        awk -v share="$OBJECT_SHARE" 'BEGIN { split(share, s, "/") } (NR - 1) % s[2] == s[1] - 1')
-    if [[ -z "$object_list" ]]; then
-        printf 'No object files in share %s of %s\n' "$OBJECT_SHARE" "$ROBOPLAN_BUILD" >&2
-        exit 2
-    fi
-    mapfile -t objects <<<"$object_list"
-    printf 'Compiling object share %s: %s files\n' "$OBJECT_SHARE" "${#objects[@]}"
-    ninja -C "$ROBOPLAN_BUILD" -j "$BUILD_PARALLEL_LEVEL" -k 0 "${objects[@]}"
+    # of the e2e suites' own tree.
+    "${WORKSPACE}/scripts/ci/compile-object-share.sh" "$ROBOPLAN_BUILD" "$OBJECT_SHARE" \
+        "$BUILD_PARALLEL_LEVEL" all manyforge_program_engine manyforge_headless_py
     exit 0
 fi
 BUILD_KEEP_GOING_ARGS=()

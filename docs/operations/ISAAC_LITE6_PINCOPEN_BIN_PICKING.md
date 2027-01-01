@@ -20,14 +20,14 @@ domain: the example uses domain 42 on both machines.
 ## 1. Get ManyForge and build the perception image (Jetson)
 
 ```bash
-git clone --branch v0.5.2 https://github.com/pastoriomarco/manyforge.git
+git clone --branch v0.5.3 https://github.com/pastoriomarco/manyforge.git
 cd manyforge
 ./scripts/compose-dev.sh pull
 docker buildx build -f Dockerfile.perception-isaac-ros \
   -t "isaac-ros-perception-slim:$(cat VERSION)" --load .
 ```
 
-`docker image ls isaac-ros-perception-slim` must list the tag `0.5.2`.
+`docker image ls isaac-ros-perception-slim` must list the tag `0.5.3`.
 
 ## 2. Download the three models (Jetson)
 
@@ -133,7 +133,7 @@ outside the bin and select it again.
 | What you see | What to check |
 | --- | --- |
 | Load or Prepare waits for the robot or the camera | Isaac Sim must be playing, with the same `ROS_DOMAIN_ID` on both machines. On the Jetson, `docker exec manyforge-development-workbench bash -c 'source /opt/ros/lyrical/setup.bash; ros2 topic list --no-daemon'` must list `/isaac_joint_states`, `/image_rect` and `/depth`. If it doesn't, the network may block multicast: see [ROS middleware and discovery](DEVELOPMENT_WORKBENCH.md#ros-and-dds). |
-| The perception component can't start | The image from step 1 has the tag `0.5.2`, the model folder is in the site settings, and ManyForge was restarted after that change. |
+| The perception component can't start | The image from step 1 has the tag `0.5.3`, the model folder is in the site settings, and ManyForge was restarted after that change. |
 | No markers found | The whole bin rim is in the camera image, and Isaac Sim's pile is in the bin. An empty result doesn't prove that the bin is empty. |
 | Markers are found but none is selected | FoundationPose returned no usable pose, or every marker was marked as failed. A plain Reset keeps those marks; a Reset that reloads the Scene clears them. |
 | The occupancy map stays empty | The component status shows dropped camera frames, or the transforms of both gripper jaws are missing. |

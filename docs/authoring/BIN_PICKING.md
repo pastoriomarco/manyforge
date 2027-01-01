@@ -447,6 +447,11 @@ How it runs:
    could not be picked (or `nothing_recognised`) end it with **failure**; the
    run's failure shows Select next part's `no_part_pickable` and its reason.
 
+The pick and place templates use **Move to pose** with **Linear** motion for
+descent and retreat. Both sequences descend to `pick_pose` in their own plan
+and retreat to `retreat_pose`. Existing Programs can still use **Follow Cartesian
+path** with the plan’s `descend_path` and `retreat_path`.
+
 Pass the selected part's `scene_resource` key directly to Plan pick sequence
 and Plan place sequence. The key can hold an object created at runtime. If the
 referenced object has since been removed, planning can report
