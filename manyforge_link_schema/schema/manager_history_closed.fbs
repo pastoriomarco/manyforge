@@ -981,6 +981,20 @@ table HistRunEventBlendNotPossibleFacts {
   occurred_at_utc_ns:long;
 }
 
+/// The run event `motion_trigger_answered` as History stores it: p4.fbs P4MotionTriggerAnswered's facts
+/// flattened (structured members as their canonical JSON text cut at 1 KiB,
+/// request_key/source_label only when not moved to `caller`), plus the run
+/// and its time (history_records.cpp:1212-1285).
+table HistRunEventMotionTriggerAnsweredFacts {
+  node_instance_id:string (required);
+  node_attempt_id:ulong;
+  index:ulong;
+  program_run_id:ulong;
+  /// A number up to 2^53-1, decimal text beyond (history_records.cpp:1241-1248).
+  occurred_at_ns:long;
+  occurred_at_utc_ns:long;
+}
+
 /// A run event's stored facts, by members (json_bare; the event
 /// name is the activity record's `subject`).
 union HistRunEventFacts {
@@ -994,7 +1008,8 @@ union HistRunEventFacts {
   program_node_mock_simulation:HistRunEventProgramNodeMockSimulationFacts (json: "program_node_mock_simulation"),
   program_runtime_controls_reset:HistRunEventProgramRuntimeControlsResetFacts (json: "program_runtime_controls_reset"),
   program_node_retry:HistRunEventProgramNodeRetryFacts (json: "program_node_retry"),
-  blend_not_possible:HistRunEventBlendNotPossibleFacts (json: "blend_not_possible")
+  blend_not_possible:HistRunEventBlendNotPossibleFacts (json: "blend_not_possible"),
+  motion_trigger_answered:HistRunEventMotionTriggerAnsweredFacts (json: "motion_trigger_answered")
 }
 
 /// An alarm row's details by its `definition_id` (the fallback arm,

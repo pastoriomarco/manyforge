@@ -21,6 +21,7 @@ DATA_OVERLAY=
 BUILD_TARGETS=(manyforge_ros2_control_execution_host manyforge_roboplan_candidate_worker)
 targets_selected=false
 CMAKE_EXTRA_ARGS=()
+OBJECT_SHARE=
 
 usage() {
     cat <<'EOF'
@@ -30,6 +31,8 @@ Usage: build-ros2-control-runtime.sh [OPTIONS]
   --cmake-arg ENTRY    Extra configure cache entry -DNAME=VALUE; repeat for several
   --topic-install DIR  Pinned stock PickNik install (default: image install)
   --data-overlay DIR   Verified isolated data install root containing xarm_description
+  --objects I/N        Compile share I of N of the tree's object files and stop:
+                       nothing is linked or installed (needs the Ninja generator)
   --help              Show this help without sourcing ROS or configuring
 
 BUILD_TESTING is selected by MANYFORGE_ROS2_CONTROL_BUILD_TESTING (ON/OFF).
@@ -40,7 +43,7 @@ EOF
 while (( $# )); do
     case "$1" in
         --help) usage; exit 0 ;;
-        --source-dir|--target|--cmake-arg|--topic-install|--data-overlay)
+        --source-dir|--target|--cmake-arg|--topic-install|--data-overlay|--objects)
             if (( $# < 2 )) || [[ -z "$2" || "$2" == --* ]]; then
                 printf 'Missing value for %s\n' "$1" >&2
                 exit 2
@@ -49,6 +52,13 @@ while (( $# )); do
                 --source-dir) CMAKE_SOURCE=$2 ;;
                 --topic-install) TOPIC_INSTALL=$2 ;;
                 --data-overlay) DATA_OVERLAY=$2 ;;
+                --objects)
+                    if [[ ! "$2" =~ ^([1-9][0-9]*)/([1-9][0-9]*)$ ]] || (( BASH_REMATCH[1] > BASH_REMATCH[2] )); then
+                        printf 'Invalid object share: %s (use I/N, 1 <= I <= N)\n' "$2" >&2
+                        exit 2
+                    fi
+                    OBJECT_SHARE=$2
+                    ;;
                 --cmake-arg)
                     if [[ ! "$2" =~ ^-D[A-Za-z_][A-Za-z0-9_]*(:[A-Z]+)?= ]]; then
                         printf 'Invalid CMake cache entry: %s\n' "$2" >&2
@@ -208,6 +218,22 @@ cmake -S "${CMAKE_SOURCE}" -B "${ROBOPLAN_BUILD}" "${CMAKE_GENERATOR_ARGS[@]}" \
     -DBUILD_TESTING="${MANYFORGE_ROS2_CONTROL_BUILD_TESTING:-OFF}" \
     -DMANYFORGE_BUILD_ROS2_CONTROL_RUNTIME=ON \
     "${CMAKE_EXTRA_ARGS[@]}"
+if [[ -n "$OBJECT_SHARE" ]]; then
+    # What the suites build: this tree, and the Program engine and Manager binding
+    # of the e2e suites' own tree. Every N-th object file, so the heavy neighbours
+    # of one target spread out.
+    object_list=$(ninja -C "$ROBOPLAN_BUILD" -t inputs all \
+            manyforge_program_engine manyforge_headless_py | grep '\.o$' | LC_ALL=C sort -u |
+        awk -v share="$OBJECT_SHARE" 'BEGIN { split(share, s, "/") } (NR - 1) % s[2] == s[1] - 1')
+    if [[ -z "$object_list" ]]; then
+        printf 'No object files in share %s of %s\n' "$OBJECT_SHARE" "$ROBOPLAN_BUILD" >&2
+        exit 2
+    fi
+    mapfile -t objects <<<"$object_list"
+    printf 'Compiling object share %s: %s files\n' "$OBJECT_SHARE" "${#objects[@]}"
+    ninja -C "$ROBOPLAN_BUILD" -j "$BUILD_PARALLEL_LEVEL" -k 0 "${objects[@]}"
+    exit 0
+fi
 BUILD_KEEP_GOING_ARGS=()
 if [[ "${MANYFORGE_ROS2_CONTROL_BUILD_KEEP_GOING:-OFF}" == ON ]]; then
     configured_generator=$(sed -n 's/^CMAKE_GENERATOR:INTERNAL=//p' "${ROBOPLAN_BUILD}/CMakeCache.txt")

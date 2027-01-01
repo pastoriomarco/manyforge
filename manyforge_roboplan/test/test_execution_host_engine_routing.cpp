@@ -13,13 +13,16 @@
 #include <manyforge_core/types/error_catalog.generated.hpp>
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
 #include <deque>
 #include <functional>
+#include <map>
 #include <mutex>
 #include <optional>
+#include <stop_token>
 #include <string>
 #include <tuple>
 #include <utility>
@@ -353,7 +356,8 @@ class RouterTest : public ::testing::Test {
 
   void Make(std::size_t pool_workers,
             std::function<void(RoutedRequest, Reply)> line = {},
-            std::function<void(RoutedRequest, Reply, std::stop_token)> pool = {}) {
+            std::function<void(RoutedRequest, Reply, std::stop_token)> pool = {},
+            std::function<std::stop_token(const std::string &)> write_stop = {}) {
     router_.emplace(
         link_.Sink(),
         EngineRequestRouter::Handlers{
@@ -374,7 +378,8 @@ class RouterTest : public ::testing::Test {
                  : std::function<void(RoutedRequest, Reply, std::stop_token)>(
                        [this](RoutedRequest, Reply reply, std::stop_token) {
                          held_.Keep(std::move(reply));
-                       })},
+                       }),
+            std::move(write_stop)},
         pool_workers);
   }
 
@@ -746,6 +751,201 @@ TEST_F(RouterTest, AnElementsOwnWritesCountUnderO10) {
   EXPECT_EQ(written.Pop(), std::optional<int>(1));
   EXPECT_EQ(written.Pop(), std::optional<int>(1));
   EXPECT_EQ(link_.settled.Pop(), std::optional<std::string>("d1"));
+}
+
+std::vector<RoutedRequest> Parsed(ReceivedRequest first, ReceivedRequest second, ReceivedRequest third) {
+  std::vector<RoutedRequest> parsed;
+  for (auto *request : {&first, &second, &third})
+    parsed.push_back(std::get<RoutedRequest>(ParseRoutedRequest(std::move(*request))));
+  return parsed;
+}
+
+TEST_F(RouterTest, AReservationsWritesEnterTheirLineAtItsCommitAndAnswerAtItsPublish) {
+  Inbox<std::uint64_t> written;
+  Inbox<std::uint64_t> answered;
+  Make(1U, [&](RoutedRequest routed, Reply reply) {
+    written.Push(routed.request.request_id());
+    static_cast<void>(Answer(reply));
+  });
+  router_->OpenRun(kRun, SizeRunCapacities(Table(0U, 2U, {"d1"}), {}));
+  auto reserved = router_->Reserve(
+      Parsed(Io(1U, Body::io_set_io_output, "d1", "d1_w0"), Io(2U, Body::io_set_io_output, "d1", "d1_w1"),
+             Kind(3U, Body::rules_set_rule_active, "d1_w0")),
+      [&](const std::uint64_t id, const std::string &) { answered.Push(id); });
+  ASSERT_TRUE(std::holds_alternative<std::shared_ptr<Reservation>>(reserved));
+  const auto reservation = std::get<std::shared_ptr<Reservation>>(std::move(reserved));
+  EXPECT_EQ(written.size(), 0U);
+
+  reservation->Commit();
+  reservation->Commit();  // once only
+  router_->Route(Io(4U, Body::io_set_io_output, "d1", "d1_w0"));  // behind them on the line
+  for (const std::uint64_t id : {1U, 2U, 4U}) EXPECT_EQ(written.Pop(), id);
+  EXPECT_EQ(at_once_.Pop(), std::optional<std::uint64_t>(3U));
+  EXPECT_EQ(link_.results.Pop(), std::optional<std::uint64_t>(4U));
+  ASSERT_TRUE(held_.Answer(3U));
+  EXPECT_EQ(link_.results.size(), 0U);  // theirs wait
+  EXPECT_EQ(answered.size(), 0U);
+
+  reservation->Publish();
+  for (const std::uint64_t id : {1U, 2U, 3U}) {
+    EXPECT_EQ(link_.results.Pop(), id);
+    EXPECT_EQ(answered.Pop(), id);
+  }
+  EXPECT_EQ(written.size(), 0U);
+}
+
+// A request handled at once is handled before the next one of the
+// reservation starts: the tree's order also holds on one device.
+TEST_F(RouterTest, AReservationsRequestsStartInTheirOrderWhateverServesThem) {
+  Inbox<std::uint64_t> written;
+  std::atomic<std::size_t> cleared_before{0U};
+  Make(1U, [&](RoutedRequest routed, Reply reply) {
+    if (routed.request.request_id() == 2U) cleared_before = at_once_.size();
+    written.Push(routed.request.request_id());
+    static_cast<void>(Answer(reply));
+  });
+  router_->OpenRun(kRun, SizeRunCapacities(Table(0U, 2U, {"d1"}), {}));
+  auto reserved = router_->Reserve(
+      Parsed(Io(1U, Body::io_clear_outside_change, "d1", "d1_w0"), Io(2U, Body::io_set_io_output, "d1", "d1_w1"),
+             Io(3U, Body::io_set_io_output, "d1", "d1_w1")),
+      {});
+  ASSERT_TRUE(std::holds_alternative<std::shared_ptr<Reservation>>(reserved));
+  std::get<std::shared_ptr<Reservation>>(reserved)->Commit();
+  for (const std::uint64_t id : {2U, 3U}) EXPECT_EQ(written.Pop(), id);
+  EXPECT_EQ(cleared_before.load(), 1U);
+  EXPECT_EQ(at_once_.Pop(), std::optional<std::uint64_t>(1U));
+}
+
+// Race the first line's startup from a pool reservation against shutdown.
+// The pool owns the in-flight call until it returns. No commit means no write.
+TEST_F(RouterTest, ShutdownJoinsAFirstDeviceLineStartedByThePool) {
+  Inbox<int> entering;
+  Inbox<int> finished;
+  Inbox<int> written;
+  Make(1U, [&](RoutedRequest, Reply) { written.Push(1); }, {}, [&](const std::string &) {
+    entering.Push(1);
+    return std::stop_token{};
+  });
+  router_->OpenRun(kRun, SizeRunCapacities(Table(0U, 1U, {"d1"}), {}));
+  const auto pool = router_->PlanningPool();
+  const core::PlanningPoolElement element{core::ControllableComponentId("r1"), core::CommandTargetId("arm")};
+  ASSERT_TRUE(pool->Post(element, [&, router = &*router_] {
+    std::vector<RoutedRequest> requests;
+    requests.push_back(std::get<RoutedRequest>(ParseRoutedRequest(Io(1U, Body::io_set_io_output, "d1", "d1_w0"))));
+    auto reserved = router->Reserve(std::move(requests), {});
+    finished.Push(std::holds_alternative<std::shared_ptr<Reservation>>(reserved) ? 1 : 0);
+  }));
+  EXPECT_EQ(entering.Pop(), std::optional<int>(1));
+  router_.reset();
+  EXPECT_EQ(finished.Pop(), std::optional<int>(1));
+  EXPECT_FALSE(pool->Post(element, [] {}));
+  EXPECT_EQ(written.size(), 0U);
+}
+
+// A pool step that is the last owner of a reservation nobody committed gives
+// its places back, and the worker goes on.
+TEST_F(RouterTest, APoolStepMayDropTheLastReferenceToAReservation) {
+  Inbox<int> done;
+  Make(1U);
+  const auto reserve = [&] { return router_->ReserveDeviceWrite("d1", kRun, "move/0", [&done] { done.Push(0); }); };
+  auto first = reserve();
+  auto second = reserve();
+  ASSERT_TRUE(std::holds_alternative<std::shared_ptr<Reservation>>(first));
+  ASSERT_TRUE(std::holds_alternative<std::shared_ptr<Reservation>>(second));
+  const core::PlanningPoolElement element{core::ControllableComponentId("r1"), core::CommandTargetId("arm")};
+  const auto pool = router_->PlanningPool();
+  ASSERT_TRUE(pool->Post(element, [&done, last = std::get<std::shared_ptr<Reservation>>(std::move(first))] {
+    done.Push(1);
+  }));
+  ASSERT_TRUE(pool->Post(element, [&done] { done.Push(2); }));
+  EXPECT_EQ(done.Pop(), std::optional<int>(1));
+  EXPECT_EQ(done.Pop(), std::optional<int>(2));
+  EXPECT_TRUE(std::holds_alternative<std::shared_ptr<Reservation>>(reserve()));
+  EXPECT_EQ(done.size(), 0U);
+}
+
+TEST_F(RouterTest, AReservationIsTakenWholeOrNotAndReleasesItsPlaces) {
+  Inbox<std::uint64_t> written;
+  Make(1U, [&](RoutedRequest routed, Reply reply) {
+    written.Push(routed.request.request_id());
+    static_cast<void>(Answer(reply));
+  });
+  router_->OpenRun(kRun, SizeRunCapacities(Table(0U, 2U, {"d1"}), {}));
+  const auto write = [](const std::uint64_t id, const std::string &node) {
+    return Io(id, Body::io_set_io_output, "d1", node);
+  };
+  // The third write of one writer: none of the three is kept, and no write
+  // was refused on the device, so it does not count as stalled.
+  auto refused = router_->Reserve(Parsed(write(1U, "d1_w0"), write(2U, "d1_w0"), write(3U, "d1_w0")), {});
+  ASSERT_TRUE(std::holds_alternative<engine_routing::Refusal>(refused));
+  EXPECT_EQ(std::get<engine_routing::Refusal>(refused).in().code, core::error_codes::kIoDeviceStalled);
+  EXPECT_EQ(link_.stalled.size(), 0U);
+  for (int round = 0; round < 2; ++round) {
+    auto reserved = router_->Reserve(Parsed(write(1U, "d1_w0"), write(2U, "d1_w0"), write(3U, "d1_w1")), {});
+    ASSERT_TRUE(std::holds_alternative<std::shared_ptr<Reservation>>(reserved)) << round;
+    // Released, or dropped at the scope's end: neither sends anything.
+    const auto reservation = std::get<std::shared_ptr<Reservation>>(std::move(reserved));
+    if (round == 0) {
+      reservation->Release();
+      reservation->Commit();
+    }
+  }
+  router_->Route(write(4U, "d1_w0"));
+  EXPECT_EQ(written.Pop(), std::optional<std::uint64_t>(4U));
+  EXPECT_EQ(link_.results.Pop(), std::optional<std::uint64_t>(4U));
+  EXPECT_EQ(written.size(), 0U);
+}
+
+// A write carries its device's Stop from when it was admitted to the line, a
+// reserved one from its reservation: a Stop while either waits reaches it.
+TEST_F(RouterTest, AWaitingWriteIsReachedByAStopOfItsDevice) {
+  Inbox<std::uint64_t> stopped;
+  Inbox<std::uint64_t> written;
+  Gate first;
+  std::map<std::string, std::stop_source> stops{{"d1", {}}, {"d2", {}}};
+  Make(1U,
+       [&](RoutedRequest routed, Reply reply) {
+         const auto id = routed.request.request_id();
+         if (id == 1U) first.Wait();
+         (routed.write_stop.stop_requested() ? stopped : written).Push(id);
+         static_cast<void>(Answer(reply));
+       },
+       {}, [&](const std::string &device) { return stops.at(device).get_token(); });
+  router_->OpenRun(kRun, SizeRunCapacities(Table(0U, 3U, {"d1", "d2"}), {}));
+  router_->Route(Io(1U, Body::io_set_io_output, "d2", "d2_w0"));
+  router_->Route(Io(2U, Body::io_set_io_output, "d2", "d2_w1"));
+  auto reserved = router_->Reserve(
+      Parsed(Io(3U, Body::io_set_io_output, "d1", "d1_w0"), Io(4U, Body::io_set_io_output, "d1", "d1_w1"),
+             Io(5U, Body::io_set_io_output, "d2", "d2_w2")), {});
+  ASSERT_TRUE(std::holds_alternative<std::shared_ptr<Reservation>>(reserved));
+
+  stops.at("d1").request_stop();
+  std::get<std::shared_ptr<Reservation>>(reserved)->Commit();
+  EXPECT_EQ(stopped.Pop(), std::optional<std::uint64_t>(3U));
+  EXPECT_EQ(stopped.Pop(), std::optional<std::uint64_t>(4U));
+  stops.at("d2").request_stop();
+  first.Open();
+  for (const std::uint64_t id : {1U, 2U, 5U}) EXPECT_EQ(stopped.Pop(), id);
+  EXPECT_EQ(written.size(), 0U);
+}
+
+TEST_F(RouterTest, AReservedDeviceWriteRunsOnItsLineAtItsCommit) {
+  Inbox<int> written;
+  Make(1U);
+  const auto reserve = [&](const int value) {
+    return router_->ReserveDeviceWrite("d1", kRun, "move/0", [&written, value] { written.Push(value); });
+  };
+  auto first = reserve(1);
+  auto second = reserve(2);
+  auto third = reserve(3);
+  ASSERT_TRUE(std::holds_alternative<std::shared_ptr<Reservation>>(first));
+  ASSERT_TRUE(std::holds_alternative<std::shared_ptr<Reservation>>(second));
+  ASSERT_TRUE(std::holds_alternative<engine_routing::Refusal>(third));
+  std::get<std::shared_ptr<Reservation>>(second)->Commit();
+  EXPECT_EQ(written.Pop(), std::optional<int>(2));
+  std::get<std::shared_ptr<Reservation>>(first)->Commit();
+  EXPECT_EQ(written.Pop(), std::optional<int>(1));
+  EXPECT_EQ(written.size(), 0U);
 }
 
 TEST_F(RouterTest, ACompetingKernelPlanCancelsSpeculationButWaitsForItsPoolSlot) {

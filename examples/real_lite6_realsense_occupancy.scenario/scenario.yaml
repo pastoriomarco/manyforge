@@ -13,7 +13,7 @@
   "saved_status": {
     "checked_content_digest": "sha256:e7701d06aa23ca7d44f74ed90db0c2074f9012e05aff1bc93645b44a22b62ee8",
     "last_known_status": "unknown",
-    "manyforge_version": "0.5.1"
+    "manyforge_version": "0.5.2"
   },
   "scenario_id": "real_lite6_realsense_occupancy",
   "source_snapshot": {

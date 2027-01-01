@@ -178,8 +178,8 @@ struct Run::Impl {
     /// its place (FailInPlace).
     Index late_cause{kNone};
     std::uint64_t late_attempt{0U};
-    /// D33 for a node of a committed gap that fails on A's commit result
-    /// where the route sent to B expected it to pass: B is already sent, so
+    /// D33 for A's deferred trigger failure or a committed gap node
+    /// failing where B's route expected it to pass. B is already sent, so
     /// the gap is passed to B and B is ended for that failure (FailLate)
     /// before the node fails in its place (Run::Arrive).
     Index gap_cause{kNone};
@@ -975,13 +975,6 @@ struct Run::Impl {
       return;
     }
     const bool passing_gap = std::exchange(node.passing_gap, false);
-    if (passing_gap && end_of_leaf != LeafEnd::kSucceeded && setup.observer != nullptr &&
-        !setup.observer->CommittedGapFails(node.attempt) && branches[b].gap_cause == kNone) {
-      branches[b].gap_cause = leaf;
-      branches[b].gap_cause_attempt = node.attempt.node_attempt_id;
-      Propagate(b, leaf, true);  // on to B (sent): its failure is taken once B runs
-      return;
-    }
     if (passing_gap && end_of_leaf == LeafEnd::kSucceeded && setup.observer != nullptr &&
         setup.observer->CommittedGapFails(node.attempt)) {
       // OD-638: recorded with its real result; a defect, not a route. The
@@ -994,7 +987,18 @@ struct Run::Impl {
     }
     const auto successor = end_of_leaf == LeafEnd::kSucceeded && setup.observer != nullptr
         ? setup.observer->CommittedSuccessor(node.attempt) : std::nullopt;
-    if (successor) {
+    const bool failed_gap = passing_gap && end_of_leaf != LeafEnd::kSucceeded &&
+        setup.observer != nullptr && !setup.observer->CommittedGapFails(node.attempt);
+    const bool failed_trigger = !ended && setup.observer != nullptr &&
+        setup.observer->TakeTriggerFailure(node.attempt);
+    if (failed_gap || successor) {
+      // An earlier submit of this attempt may have fired a trigger whose
+      // failure arrived during the retry. Keep the first cause while
+      // traversing the committed route. Run::Arrive ends B for it.
+      if ((failed_gap || failed_trigger) && branches[b].gap_cause == kNone) {
+        branches[b].gap_cause = leaf;
+        branches[b].gap_cause_attempt = node.attempt.node_attempt_id;
+      }
       // The next motion is already sent. Advancing to its bookkeeping is
       // part of taking A's result, even if a Halt or end raced with commit:
       // the tree passes the committed gap in tree order (its route, OD-626)
@@ -1011,6 +1015,10 @@ struct Run::Impl {
         return;
       }
       BranchFinished(b, false);
+      return;
+    }
+    if (failed_trigger) {
+      FailInPlace(b, leaf, node.attempt.node_attempt_id, leaf);
       return;
     }
     // D33 (S5.1): a motion stopped by an earlier node's late failure is
@@ -1119,7 +1127,10 @@ struct Run::Impl {
       case At::kPacing:
         // Nothing runs. A leaf whose result is held (a failure hold) is
         // ended: the observer drops its hold (OD-442), as EndBranch.
+        // Keep the new failure hold on the cause itself when F16 arrived
+        // while that same attempt was parked for an operator Stop.
         if (branch.at != At::kPacing && image.kind(branch.node) == NodeKind::kLeaf &&
+            (branch.node != cause || state[cause].attempt.node_attempt_id != attempt) &&
             HoldsResult(branch.node) && setup.observer != nullptr)
           setup.observer->OnHeldResultEnded(image.spec(branch.node));
         RemoveDeadline(b);
@@ -1852,8 +1863,8 @@ void Run::Arrive(RunEvent event) {
     impl_->Unqueue(branch_index);
     impl_->Enter(branch_index, branch.node);
   }
-  // D33 (OD-621 (1)): a gap node that failed where its route expected it to
-  // pass: B, sent and now running, is ended as a parent ends a node, then
+  // D33: A's trigger or a gap node failed. B, sent and
+  // now running, is ended as a parent ends a node, then
   // the node fails in its place. A branch already ending is ended by its
   // parent: that end wins.
   const Index cause = std::exchange(branch.gap_cause, kNone);

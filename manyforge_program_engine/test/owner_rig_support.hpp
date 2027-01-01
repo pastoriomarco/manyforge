@@ -140,6 +140,9 @@ struct OwnerRigOptions {
   /// S2.7: the run's Program-cycle claim generation (node evidence).
   std::uint64_t claim_generation{0U};
   RecoveryPolicy arm_policy{RecoveryPolicy::kFail};
+  /// The arm motion's `triggers` (null: none).
+  CanonicalValue arm_triggers;
+  bool arm_automatic_retry{false};
   /// The tool motion's `preempted_result` (`failure` or `success`).
   std::string tool_preempted_result{"failure"};
   /// `tool_move` is an `operator.request_choice` holding the `arm` group
@@ -164,7 +167,18 @@ struct OwnerRigOptions {
   /// `arm_move` alone (`tool_move` is never entered).
   /// kRepeatSequence / kRetrySequence: a Repeat / Retry of 2 over the
   /// Sequence `pass` of the two motions (OD-458).
-  enum class Tree : std::uint8_t { kParallelAll, kSequence, kFallback, kRepeat, kRepeatSequence, kRetrySequence };
+  enum class Tree : std::uint8_t {
+    kParallelAll,
+    kSequence,
+    kFallback,
+    kRepeat,
+    kRepeatSequence,
+    kRetrySequence,
+    /// Sequence[arm_move, Parallel `all` pair[tool_move, free_move]].
+    kThenParallel,
+    /// Parallel `one`[Sequence pair[arm_move, tool_move], free_move].
+    kBesideMotion,
+  };
   Tree tree{Tree::kParallelAll};
   /// A third motion, `free_move`, in no named group (only `all` selects
   /// it; its hold scope is itself). It is the composite's last child, or,
@@ -320,7 +334,14 @@ struct OwnerRig {
     rig.services.evidence = owner.get();
     if (options.arm_policy == RecoveryPolicy::kPauseForOperator)
       rig.holding_failures.insert("arm_move");
-    rig.Register("motion.move_to_pose", Move(), "arm_move");
+    CanonicalValue::Object arm_parameters = Move();
+    if (!options.arm_triggers.is_null())
+      arm_parameters.emplace_back("triggers", options.arm_triggers);
+    if (options.arm_automatic_retry) {
+      arm_parameters.emplace_back("automatic_retries", Num(1.0));
+      arm_parameters.emplace_back("automatic_retry_delay_s", Num(0.0));
+    }
+    rig.Register("motion.move_to_pose", std::move(arm_parameters), "arm_move");
     if (options.tool_asks) {
       rig.Register("operator.request_choice",
                    {{"message", Text("Part present?")},
@@ -447,6 +468,12 @@ struct OwnerRig {
       case OwnerRigOptions::Tree::kRetrySequence:
         composite = Retry(id, 2, Sequence("pass", std::move(motions)));
         break;
+      case OwnerRigOptions::Tree::kThenParallel:
+        composite = Sequence(id, {motions.at(0), Parallel("pair", "all", {motions.at(1), motions.at(2)})});
+        break;
+      case OwnerRigOptions::Tree::kBesideMotion:
+        composite = Parallel(id, "one", {Sequence("pair", {motions.at(0), motions.at(1)}), motions.at(2)});
+        break;
     }
     if (options.free_move && options.nested && options.nested_fallback)
       return Fallback("root", {std::move(composite), MotionLeaf("free_move")});
@@ -543,13 +570,15 @@ struct OwnerRig {
     if (!pending && recovery_class == "ordinary_operator_stop")
       recovery_assessment.emplace_back(
           "allowed_actions", CanonicalValue(CanonicalValue::Array{Text("replan_from_stopped_state")}));
+    const auto numbered = operation_ids.find(request);
+    const auto operation = static_cast<std::int64_t>(numbered != operation_ids.end() ? numbered->second : request);
     Object value{{"operation", Obj({{"state", Text(state)},
                                     {"stop_event_id", IntegerValue(stop_event)},
-                                    {"operation_id", IntegerValue(static_cast<std::int64_t>(request))},
+                                    {"operation_id", IntegerValue(operation)},
                                     {"operation_revision", IntegerValue(2)},
                                     {"participants", CanonicalValue(CanonicalValue::Array{
                                                          CanonicalValue(std::move(participant))})}})},
-                 {"operation_id", IntegerValue(static_cast<std::int64_t>(request))},
+                 {"operation_id", IntegerValue(operation)},
                  {"recovery_assessment", CanonicalValue(std::move(recovery_assessment))},
                  {"recovery_participants", CanonicalValue(CanonicalValue::Array{})}};
     // The host's `resident` (a required member: true while the Kernel holds
@@ -587,6 +616,9 @@ struct OwnerRig {
     }
     Deliver(engine.loop, CompleteAcceptedFrame(RequestRef{LinkId::kExecutionHost, request}, sent->arm));
   }
+  /// The operation of a request whose `accepted` a real host sent; any other
+  /// request's has the request's number.
+  std::map<std::uint64_t, std::uint64_t> operation_ids;
   /// Requests accepted or ended through this rig.
   std::set<std::uint64_t> no_accepted_owed;
   void Result(const std::uint64_t request, Object value) {

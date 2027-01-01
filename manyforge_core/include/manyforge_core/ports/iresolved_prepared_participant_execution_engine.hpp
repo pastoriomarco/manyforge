@@ -96,6 +96,8 @@ struct ResolvedPreparedMotionExecutionRequestDTO final {
   /// An empty/missing action cannot implicitly authorize a desired trip.
   std::vector<ResolvedMotionInterruptScopeActionDTO> interrupt_scope_actions{};
   std::optional<std::uint64_t> prepared_request_id{};
+  /// The host's object for this motion (its output triggers); null: none.
+  std::shared_ptr<IExecutionMotionEffects> motion_effects{};
 };
 
 enum class ResolvedPreparedMotionExecutionStateDTO : std::uint8_t {

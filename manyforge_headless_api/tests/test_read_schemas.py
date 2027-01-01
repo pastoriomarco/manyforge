@@ -356,3 +356,22 @@ def test_attempt_facts_name_the_motion_a_blend_joined_into() -> None:
     assert list(validator.iter_errors(facts)) == []
     assert list(validator.iter_errors({**facts, "blend_joined_into": "move_to_drop"})) == []
     assert list(validator.iter_errors({**facts, "blend_joined_into": None})) != []
+
+
+def test_motion_attempt_trigger_rows_are_optional_and_bounded() -> None:
+    schema = response_schema("manyforge.link.ManagerHistoryAttemptFacts")
+    validator = Draft202012Validator(schema)
+    facts = {
+        "program_run_id": 3, "node_instance_id": "move", "node_attempt_id": 7,
+        "started_at_utc_ns": 1, "finished_at_ns": "2", "finished_at_utc_ns": 2,
+        "duration_ms": 1.0, "scene_operation": None, "scene_resource_id": None,
+        "caused_by": None, "ended_by": "target", "assessment": None,
+    }
+    trigger = {
+        "index": 0, "fired": True, "fired_at_ns": 1, "point_used": "point",
+        "lag_s": 0.0, "fired_at_start_by_lag": False, "outcome": None, "error": None,
+    }
+    assert validator.is_valid(facts)
+    assert validator.is_valid({**facts, "triggers": [dict(trigger, index=i) for i in range(8)]})
+    assert not validator.is_valid({**facts, "triggers": [trigger] * 9})
+    assert not validator.is_valid({**facts, "triggers": [dict(trigger, outcome="interrupted")]})

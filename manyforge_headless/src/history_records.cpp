@@ -629,7 +629,29 @@ HistorianEvent StampedActivityEvent(CanonicalValue record,
                       // OD-505 (71): the attempt's deciding F4, typed
                       // (p4.fbs OperationAssessmentValue), or null.
                       "assessment"}, {"detail", "resolved_inputs", "blend_joined_into", "rejected_pose", "pick_evidence",
-                                      "applied_model"});
+                                      "applied_model", "triggers"});
+      if (const auto *triggers = attempt.find_object_member("triggers")) {
+        // The P4 schema checks the typed fields;
+        // keep the same bounds and answer rules as the attempt writer.
+        constexpr std::size_t kMaxTriggers = 8U;
+        Require(triggers->is_array() && triggers->as_array().size() <= kMaxTriggers,
+                code, "attempt.triggers", core::ProblemKind::cardinality);
+        for (const auto &trigger : triggers->as_array()) {
+          Exact(trigger, {"index", "fired", "fired_at_ns", "point_used", "lag_s",
+                          "fired_at_start_by_lag", "outcome", "error"}, "attempt.triggers[]");
+          const auto &index = At(trigger, "index");
+          Require(index.is_number() && index.as_number() >= 0.0 && index.as_number() < kMaxTriggers &&
+                      std::floor(index.as_number()) == index.as_number(),
+                  code, "attempt.triggers[].index", core::ProblemKind::out_of_range);
+          const auto &answer = At(trigger, "outcome");
+          Require(RequiredBool(trigger, "fired") || (At(trigger, "fired_at_ns").is_null() && answer.is_null()),
+                  code, "attempt.triggers[].fired", core::ProblemKind::mismatch);
+          const auto &error = At(trigger, "error");
+          Require(error.is_null() || (answer.is_string() && answer.as_string() != "succeeded" &&
+                                      error.is_object() && optional_fact_text(error, "code")),
+                  code, "attempt.triggers[].error", core::ProblemKind::mismatch);
+        }
+      }
       if (const auto *model = attempt.find_object_member("applied_model")) {
         Require(attempt.find_object_member("rejected_pose") != nullptr, code,
                 "attempt.applied_model", core::ProblemKind::mismatch);
@@ -874,8 +896,9 @@ HistorianEvent StampedActivityEvent(CanonicalValue record,
   // A node attempt carries its error only when it failed or was interrupted
   // (a Stop or a preemption is no error), or its cause when it was not
   // started (OD-440).
-  // A blend miss carries one exactly when an error caused it.
-  Require((run_event && subject == "blend_not_possible") ||
+  // A blend miss carries one exactly when an error caused it, a late trigger
+  // answer when the device gave one.
+  Require((run_event && (subject == "blend_not_possible" || subject == "motion_trigger_answered")) ||
           has_error == (node_attempt
                             ? outcome == "failed" || outcome == "interrupted" ||
                                   outcome == "not_started"
@@ -1378,15 +1401,15 @@ Reads<N> TypedReads(const T &table, const int table_index, const std::array<std:
 }
 
 /// NodeAttemptActivityRecord's reads: the record's members, then the
-/// attempt's in their row order, the last six only when present.
+/// attempt's in their row order, the last seven only when present.
 enum AttemptRead : std::size_t { kAttemptOutcome, kAttemptError, kAttemptNodeId, kAttemptFirst };
-constexpr Names<21> kAttemptReads = {
+constexpr Names<22> kAttemptReads = {
     "outcome", "error", "node_id",
     "program_run_id", "node_instance_id", "node_attempt_id", "started_at_utc_ns",
     "finished_at_ns", "finished_at_utc_ns", "duration_ms", "scene_operation",
     "scene_resource_id", "caused_by", "ended_by", "assessment", "detail", "resolved_inputs",
-    "blend_joined_into", "rejected_pose", "pick_evidence", "applied_model"};
-constexpr std::size_t kAttemptOptionalFirst = kAttemptReads.size() - 6U;
+    "blend_joined_into", "rejected_pose", "pick_evidence", "applied_model", "triggers"};
+constexpr std::size_t kAttemptOptionalFirst = kAttemptReads.size() - 7U;
 
 /// RunEventActivityRecord's reads besides `event`.
 enum RunEventRead : std::size_t {
@@ -1448,9 +1471,9 @@ CanonicalValue NodeAttemptRecord(Reads<kAttemptReads.size()> m) {
 CanonicalValue RunEventRecord(std::optional<CanonicalValue> event_member, Reads<kRunEventReads.size()> m) {
   const auto event = Str(MemberOrNull(event_member));
   const auto outcome = Str(MemberOrNull(m[kRunOutcome]));
-  // A failed run's error; a blend miss's, when an error caused it.
+  // A failed run's error; a blend miss's or a trigger write's, when it has one.
   auto error = MemberOrNull(m[kRunError]);
-  const auto typed = outcome == "failed" || (event == "blend_not_possible" && !error.is_null())
+  const auto typed = outcome == "failed" || ((event == "blend_not_possible" || event == "motion_trigger_answered") && !error.is_null())
                          ? Error(std::move(error))
                          : CanonicalValue(nullptr);
   const auto facts_value = MemberOrNull(m[kRunFacts]);

@@ -10,6 +10,7 @@
 // command body it hands to the host. No sleeps: waits are bounded condition
 // waits; operation and Stop ends are pumped explicitly.
 #include "execution_host_engine_elements.hpp"
+#include "execution_host_motion_triggers.hpp"
 #include "execution_host_typed_values.hpp"
 #include "urgent_stop_element_test_support.hpp"
 
@@ -55,6 +56,7 @@
 #include <optional>
 #include <set>
 #include <span>
+#include <stop_token>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -310,6 +312,44 @@ Body ArmPrepared(const std::uint64_t id, const std::uint64_t source, const std::
   };
 }
 
+/// One output trigger as the engine sends it.
+struct Trigger {
+  std::string output;
+  link::MotionTriggerPointFrom from{link::MotionTriggerPointFrom::start};
+  double distance_m{};
+  bool fired{false};
+  double travelled_m{0.0};
+  bool value{true};
+};
+Offset<flatbuffers::Vector<Offset<link::TriggerRequest>>> Triggers(Fbb &b, const std::vector<Trigger> &triggers) {
+  std::vector<Offset<link::TriggerRequest>> rows;
+  for (const auto &row : triggers) {
+    const auto component = b.CreateString("cell_io");
+    const auto name = b.CreateString(row.output);
+    const auto signal = link::CreateSignalReference(b, component, name);
+    const auto point = link::CreateMotionTriggerPoint(b, row.from, row.distance_m);
+    const auto trigger = link::CreateMotionTrigger(b, signal, row.value, point);
+    const auto travelled = link::CreateTriggerTravelled(b, row.travelled_m, 0.0);
+    rows.push_back(link::CreateTriggerRequest(b, trigger, row.fired, travelled));
+  }
+  return b.CreateVector(rows);
+}
+Body SubmitTriggered(const std::uint64_t id, const std::vector<Trigger> triggers) {
+  return [=](Fbb &b) {
+    const auto submit = link::CreateSubmitCommand(b, Attribution(b), PreparedMotionIntent(b, id));
+    const auto rows = Triggers(b, triggers);
+    return link::CreateSubmitMembers(b, submit, 0, flatbuffers::nullopt, flatbuffers::nullopt, rows).Union();
+  };
+}
+Body ArmTriggered(const std::uint64_t id, const std::uint64_t source, const std::uint64_t prepared,
+                  const std::vector<Trigger> triggers) {
+  return [=](Fbb &b) {
+    const auto submit = link::CreateSubmitCommand(b, Attribution(b), PreparedMotionIntent(b, id));
+    const auto rows = Triggers(b, triggers);
+    return link::CreateArmMembers(b, submit, source, prepared, rows).Union();
+  };
+}
+
 /// OD-651: an arm carrying one confirm item: node `node`'s input plc/di1 at
 /// level true, expecting that check's result true.
 Body ArmConfirmed(const std::uint64_t id, const std::uint64_t source, const std::uint64_t prepared,
@@ -323,6 +363,32 @@ Body ArmConfirmed(const std::uint64_t id, const std::uint64_t source, const std:
                                              link::ArmConfirmExpected::decision,
                                              link::CreateArmConfirmDecision(b, true).Union());
     return link::CreateArmMembers(b, submit, source, prepared, 0, b.CreateVector(std::vector{item})).Union();
+  };
+}
+
+/// One output write in an arm's gap: request `id` of `node` on `device`.
+struct GapWrite {
+  std::uint64_t id{};
+  std::string node;
+  std::string device{"io1"};
+};
+/// An arm whose gap holds `writes`, in tree order.
+Body ArmWithWrites(const std::uint64_t id, const std::uint64_t source, const std::uint64_t prepared,
+                   std::vector<GapWrite> writes) {
+  return [=](Fbb &b) {
+    const auto submit = link::CreateSubmitCommand(b, Attribution(b), PreparedMotionIntent(b, id));
+    std::vector<Offset<link::ArmEffect>> effects;
+    for (const auto &write : writes) {
+      const auto signal = b.CreateString(write.device + "/out1");
+      const auto value = link::CreateValue(b, link::ValueKind::Bool, true);
+      const auto request = link::CreateSetIoOutputRequest(b, signal, value, link::IoOutputOrigin::program);
+      const auto command = link::CreateSetIoOutputCommand(b, request);
+      const auto element = link::CreateElement(b, b.CreateString(write.device));
+      const auto node = link::CreateNodeAddress(b, 4U, b.CreateString(write.node));
+      effects.push_back(link::CreateArmEffect(b, write.id, node, element, link::ArmEffectBody::io_set_io_output,
+                                              command.Union()));
+    }
+    return link::CreateArmMembers(b, submit, source, prepared, 0, 0, b.CreateVector(effects)).Union();
   };
 }
 
@@ -844,6 +910,19 @@ class FakeHost final : public EngineHost {
   std::map<std::uint64_t, StopEndRead> stops_complete;    // event -> end
   std::map<std::uint64_t, ControlEndRead> controls_ended;  // operation -> end
   Gate *submit_gate{};
+  /// An output write waits here once it is sent.
+  Gate *write_gate{};
+  /// A Stop that covers the output devices: the writes admitted before it are
+  /// not made any more, as the device's own adapter refuses them.
+  void StopDevices() {
+    const std::lock_guard lock(mutex_);
+    write_epoch_.request_stop();
+    write_epoch_ = std::stop_source();
+  }
+  std::stop_token WriteStop(const std::string &) noexcept override {
+    const std::lock_guard lock(mutex_);
+    return write_epoch_.get_token();
+  }
   /// The Active TCP reset's tool-offset send (a wait on ROS).
   std::atomic<int> scene_reloads{0};
   void ClosePerceptionRun(bool scene_reloaded) noexcept override {
@@ -924,13 +1003,16 @@ class FakeHost final : public EngineHost {
   std::vector<std::string> pose_components;
 
   ReplyOutcome Run(const link::Command type, const void *body, const Lane lane, Builder &b,
-                   std::stop_token) noexcept override {
+                   const std::stop_token stop) noexcept override {
+    if (type == link::Command::set_io_output && stop.stop_requested())
+      return host_detail::Refuse(Error("component_action_interrupted_by_stop"));
     Call call{type, lane, Inspect(type, body)};
     {
       const std::lock_guard lock(mutex_);
       calls_.push_back(call);
     }
     if (type == link::Command::submit && submit_gate != nullptr) submit_gate->Wait();
+    if (type == link::Command::set_io_output && write_gate != nullptr) write_gate->Wait();
     if (type == link::Command::reset_active_tcp && reset_active_tcp_gate != nullptr) reset_active_tcp_gate->Wait();
     if (const auto refused = refusals.find(type); refused != refusals.end())
       return host_detail::Refuse(refused->second);
@@ -1065,8 +1147,10 @@ class FakeHost final : public EngineHost {
     return std::nullopt;
   }
   ReplyOutcome SubmitTarget(std::uint64_t run, const link::SubmitCommand &submit, std::optional<std::uint64_t> id,
-                            Lane lane, Builder &builder, std::stop_token stop) noexcept override {
+                            std::shared_ptr<core::IExecutionMotionEffects> effects, Lane lane, Builder &builder,
+                            std::stop_token stop) noexcept override {
     EXPECT_EQ(run, kRun);
+    submitted_effects = std::move(effects);
     submitted_via_preparation.store(true);
     submitted_preparation.store(id.value_or(0U));
     return Run(link::Command::submit, &submit, lane, builder, stop);
@@ -1088,6 +1172,13 @@ class FakeHost final : public EngineHost {
   std::optional<link::PreparationDiscardReason> ReadPreparationDiscard(
       std::uint64_t, std::uint64_t, std::string_view, std::string_view) noexcept override {
     return preparation_invalidation;
+  }
+
+  /// The motion's object as the Kernel gets it with a Start.
+  std::shared_ptr<core::IExecutionMotionEffects> submitted_effects;
+  std::variant<double, core::ErrorDTO> OutputLag(std::uint64_t, const SignalKey &output) noexcept override {
+    if (output.component_id != "cell_io") return core::MakeError("io_signal_unknown", core::ErrorReason::signal_not_output);
+    return 0.02;
   }
 
   std::atomic<core::PreparedJoin> joined_preparation{core::PreparedJoin::kNone};
@@ -1149,6 +1240,14 @@ class FakeHost final : public EngineHost {
     const std::lock_guard lock(mutex_);
     cancelled_motions_.push_back(MotionCancel{operation_id, submit_key, attribution != nullptr});
     return std::nullopt;
+  }
+  /// Another Stop already covers the running motion.
+  std::atomic<bool> motion_stopped{false};
+  std::atomic<int> late_stops_asked{0};
+  bool StopForLateFailure(std::uint64_t operation_id, const core::RequestKey &submit_key) noexcept override {
+    const bool sent = !motion_stopped && EngineHost::StopForLateFailure(operation_id, submit_key);
+    ++late_stops_asked;
+    return sent;
   }
   std::optional<ServoGraspCheck> GraspCheckOf(const link::SubmitCommand &) noexcept override {
     ++grasp_check_calls;
@@ -1251,8 +1350,10 @@ class FakeHost final : public EngineHost {
   }
   std::optional<core::ErrorDTO> AdmitValves(const PneumaticPlan &) noexcept override { return admission_refusal; }
   bool NodeHeld(std::uint64_t, const NodeKey &) noexcept override { return node_held; }
-  std::variant<link::ActionOutcome, core::ErrorDTO> WriteValve(std::uint64_t, const NodeKey &,
-                                                               const PneumaticValve &valve) noexcept override {
+  ValveWriteResult WriteValve(std::uint64_t, const NodeKey &, const PneumaticValve &valve,
+                              const std::stop_token &stop) noexcept override {
+    if (stop.stop_requested())
+      return core::MakeError("component_action_interrupted_by_stop", core::ErrorReason::stop_before_output_sent);
     {
       const std::lock_guard lock(mutex_);
       valves_.push_back(valve.device + "/" + valve.signal.signal_name + "=" + (valve.value ? "1" : "0"));
@@ -1445,6 +1546,7 @@ class FakeHost final : public EngineHost {
   bool dwelling_{};
   std::vector<Call> calls_;
   std::vector<std::string> valves_;
+  std::stop_source write_epoch_;
   std::vector<MotionCancel> cancelled_motions_;
   std::vector<RuleWatch> rule_watches_;
 };
@@ -1511,6 +1613,18 @@ struct Facts {
       log.Add(std::string("blend error reason ") +
               (error_reason ? link::EnumNameErrorReason(*error_reason) : "none"));
       log.Add("blend miss " + std::to_string(request));
+    };
+    hooks.trigger_fired = [this](std::uint64_t request, const core::ExecutionTriggerDue &due, double) {
+      log.Add("fired " + std::to_string(request) + "/" + std::to_string(due.index));
+    };
+    hooks.trigger_result = [this](std::uint64_t request, std::uint8_t index, link::TriggerOutcome outcome,
+                                  std::optional<core::ErrorDTO> error) {
+      log.Add("answered " + std::to_string(request) + "/" + std::to_string(index) + " " +
+              link::EnumNameTriggerOutcome(outcome) + (error ? " " + error->code : std::string()));
+    };
+    hooks.late_failure = [this](const LateFailure &failure, std::uint64_t stopped) {
+      log.Add("late failure " + std::to_string(failure.request_id) + " " + std::string(failure.error.code) +
+              " stopped " + std::to_string(stopped));
     };
     return hooks;
   }
@@ -1608,6 +1722,64 @@ class Bench : public ::testing::Test {
       if (std::chrono::steady_clock::now() >= deadline) return false;
       static_cast<void>(signal_.WaitAfter(seen, deadline, {}));
     }
+  }
+
+  /// Test-only, bounded by kBound: end passes until `done()`. A device's
+  /// worker raises the process's change signal, not the bench's.
+  template <typename Done>
+  bool PumpUntil(Done done) {
+    const auto deadline = std::chrono::steady_clock::now() + kBound;
+    while (!done()) {
+      if (std::chrono::steady_clock::now() >= deadline) return false;
+      static_cast<void>(elements_.Pump());
+      std::this_thread::yield();
+    }
+    return true;
+  }
+
+  /// The position of the last `event` (a request's result, after its
+  /// `accepted`), or -1.
+  std::ptrdiff_t Last(const std::string &event) {
+    const auto events = log.Events();
+    const auto found = std::find(events.rbegin(), events.rend(), event);
+    return found == events.rend() ? -1 : events.rend() - found - 1;
+  }
+  /// Test-only, bounded by kBound: until the device's line has made `count`
+  /// output writes (nothing raises the change signal for them).
+  bool Written(const std::size_t count) {
+    const auto deadline = std::chrono::steady_clock::now() + kBound;
+    while (host.CallsOf(link::Command::set_io_output).size() < count) {
+      if (std::chrono::steady_clock::now() >= deadline) return false;
+      std::this_thread::yield();
+    }
+    return true;
+  }
+  /// A (10, operation 100, node a) runs and B (12, operation 101, node b) is
+  /// armed after it with `writes` in the gap.
+  void ArmWithGap(std::vector<GapWrite> writes) {
+    Route(10U, Row::target_submit, Robot(), Submit(10U), "a");
+    Expect(10U, Frame::kAccepted);
+    Route(11U, Row::target_prepare, Robot(), Prepare(11U, 10U), "b");
+    Expect(11U, Frame::kResult);
+    Route(12U, Row::target_arm, Robot(), ArmWithWrites(12U, 10U, 11U, std::move(writes)), "b");
+  }
+  /// The controller accepted B, and the Kernel took it over from A.
+  void CommitB() {
+    ASSERT_TRUE(host.arm_dispatch->TryAdmit());
+    host.arm_dispatch->ObserveBlendResponse(true);
+    host.blend_disposition.store(core::BlendDisposition::kCommitted);
+    End(100U, core::OperationStateKind::kCompleted);
+  }
+  /// After a blend that did not commit: its write was never made, and its
+  /// writer has both its places on the device's line again. A gap write sent
+  /// after all would have been made before these two.
+  void ExpectNoGapWrite() {
+    Route(30U, Row::io_set_io_output, Io(), {}, "glue");
+    Route(31U, Row::io_set_io_output, Io(), {}, "glue");
+    Expect(30U, Frame::kResult);
+    Expect(31U, Frame::kResult);
+    EXPECT_EQ(host.CallsOf(link::Command::set_io_output).size(), 2U);
+    EXPECT_EQ(log.At("frame 20"), -1);
   }
 
   core::ExecutionEventChangeSignal signal_;
@@ -2315,6 +2487,220 @@ TEST_F(Bench, BlendAdmissionDoesNotEnableProgressUntilAfterTheCommitResult) {
   EXPECT_EQ(MotionOutcome(12U, link::L1Result::target_arm), link::MotionOutcome::failed);
 }
 
+// The gap's writes are made once the controller accepted B, in tree order and
+// by the ends thread, not the one that brought the controller's answer. Their
+// answers wait for A's result, which names them; B follows.
+TEST_F(Bench, GapEffectsAreSentAtTheAcceptanceAndAnsweredAfterTheFirstMotionsResult) {
+  ArmWithGap({{20U, "glue"}, {21U, "valve"}});
+  Expect(12U, Frame::kAccepted);
+  ASSERT_TRUE(host.arm_dispatch->TryAdmit());
+  EXPECT_FALSE(elements_.Pump());
+  EXPECT_TRUE(host.CallsOf(link::Command::set_io_output).empty());
+  host.arm_dispatch->ObserveBlendResponse(true);
+  EXPECT_FALSE(elements_.Pump());
+  EXPECT_TRUE(host.CallsOf(link::Command::set_io_output).empty());
+  host.blend_disposition.store(core::BlendDisposition::kCommitted);
+  static_cast<void>(elements_.Pump());
+  // Before A's end is even read.
+  ASSERT_TRUE(Written(2U));
+  EXPECT_EQ(log.At("frame 20"), -1);
+  EXPECT_EQ(log.At("frame 21"), -1);
+
+  End(100U, core::OperationStateKind::kCompleted);
+  const auto committed = Expect(10U, Frame::kResult);
+  const auto *a = committed.Result<link::SubmitResult>(link::L1Result::target_submit);
+  ASSERT_NE(a, nullptr);
+  ASSERT_TRUE(a->ended_by());
+  EXPECT_EQ(*a->ended_by(), link::MotionEndedBy::commit);
+  ASSERT_NE(a->sent(), nullptr);
+  ASSERT_EQ(a->sent()->size(), 2U);
+  EXPECT_EQ(a->sent()->Get(0)->request_id(), 20U);
+  EXPECT_EQ(Str(a->sent()->Get(0)->node()->node_instance_id()), "glue");
+  EXPECT_EQ(a->sent()->Get(0)->node()->node_attempt_id(), 4U);
+  EXPECT_EQ(a->sent()->Get(1)->request_id(), 21U);
+  EXPECT_EQ(Str(a->sent()->Get(1)->node()->node_instance_id()), "valve");
+  EXPECT_NE(Expect(20U, Frame::kResult).Result<link::SetIoOutputReply>(link::L1Result::io_set_io_output), nullptr);
+  EXPECT_NE(Expect(21U, Frame::kResult).Result<link::SetIoOutputReply>(link::L1Result::io_set_io_output), nullptr);
+  EXPECT_LT(Last("frame 10"), Last("frame 20"));
+  EXPECT_LT(Last("frame 20"), Last("frame 21"));
+  EXPECT_LT(Last("frame 10"), log.At("bind operation 12"));
+  EXPECT_EQ(host.CallsOf(link::Command::set_io_output).size(), 2U);
+
+  End(101U, core::OperationStateKind::kCompleted);
+  EXPECT_EQ(MotionOutcome(12U, link::L1Result::target_arm), link::MotionOutcome::succeeded);
+}
+
+// One effect the host cannot take refuses the arm before anything is sent;
+// the effects before it hold no place.
+TEST_F(Bench, AGapEffectTheHostCannotTakeRefusesTheArm) {
+  ArmWithGap({{20U, "glue"}, {21U, "glue"}, {22U, "valve", "io9"}});
+  EXPECT_EQ(Refused(12U), "engine_link_capacity_exceeded");
+  EXPECT_EQ(host.arm_dispatch, nullptr);
+  ExpectNoGapWrite();
+}
+
+TEST_F(Bench, ARejectedBlendSendsNoGapEffect) {
+  ArmWithGap({{20U, "glue"}});
+  Expect(12U, Frame::kAccepted);
+  ASSERT_TRUE(host.arm_dispatch->TryAdmit());
+  host.arm_dispatch->ObserveBlendResponse(false);
+  host.blend_disposition.store(core::BlendDisposition::kRejected);
+  ASSERT_TRUE(PumpUntilEnded());
+  EXPECT_EQ(MotionOutcome(12U, link::L1Result::target_arm), link::MotionOutcome::not_started);
+  End(100U, core::OperationStateKind::kCompleted);
+  const auto exact = Expect(10U, Frame::kResult);
+  const auto *a = exact.Result<link::SubmitResult>(link::L1Result::target_submit);
+  ASSERT_NE(a, nullptr);
+  ASSERT_TRUE(a->ended_by());
+  EXPECT_EQ(*a->ended_by(), link::MotionEndedBy::target);
+  EXPECT_EQ(a->sent(), nullptr);
+  ExpectNoGapWrite();
+}
+
+TEST_F(Bench, ADisarmedBlendSendsNoGapEffect) {
+  ArmWithGap({{20U, "glue"}});
+  Expect(12U, Frame::kAccepted);
+  EXPECT_EQ(host.arm_dispatch->Fence(core::ExecutionDispatchToken::FenceReason::kDisarmed),
+            core::ExecutionDispatchToken::State::kFenced);
+  ASSERT_TRUE(PumpUntilEnded());
+  EXPECT_EQ(MotionOutcome(12U, link::L1Result::target_arm), link::MotionOutcome::not_started);
+  ExpectNoGapWrite();
+}
+
+// A Stop that won before the controller's answer: the acceptance commits
+// nothing.
+TEST_F(Bench, AnAcceptanceAfterAStopSendsNoGapEffect) {
+  using Decision = core::ExecutionDispatchToken::BlendDecision;
+  ArmWithGap({{20U, "glue"}});
+  Expect(12U, Frame::kAccepted);
+  ASSERT_TRUE(host.arm_dispatch->TryAdmit());
+  EXPECT_EQ(host.arm_dispatch->FenceBlendAcceptance(), Decision::kStopped);
+  EXPECT_EQ(host.arm_dispatch->ObserveBlendResponse(true), Decision::kStopped);
+  host.blend_disposition.store(core::BlendDisposition::kStopped);
+  End(100U, core::OperationStateKind::kStopped);
+  ExpectNoGapWrite();
+}
+
+// The write fails while B runs: its failed answer, one Stop of B, the late
+// failure naming B, then B's result naming the write's node.
+TEST_F(Bench, AFailedGapEffectStopsTheRunningMotionWhichNamesItsNode) {
+  host.refusals[link::Command::set_io_output] = Error("io_device_write_failed");
+  ArmWithGap({{20U, "glue"}});
+  Expect(12U, Frame::kAccepted);
+  CommitB();
+  EXPECT_EQ(MotionOutcome(10U), link::MotionOutcome::succeeded);
+  EXPECT_EQ(Refused(20U), "io_device_write_failed");
+  ASSERT_TRUE(WaitFor([&] {
+    static_cast<void>(elements_.Pump());
+    return host.late_stops_asked == 1;
+  }));
+  const auto stops = host.CancelledMotions();
+  ASSERT_EQ(stops.size(), 1U);
+  EXPECT_EQ(stops.front().operation_id, 101U);
+  EXPECT_EQ(stops.front().submit_key, SubmitKeyOf(12U));
+  // The engine learns of it with B's end, not before.
+  const std::string late = "late failure 20 io_device_write_failed stopped 12";
+  EXPECT_EQ(log.At(late), -1);
+
+  End(101U, core::OperationStateKind::kStopped);
+  const auto stopped = Expect(12U, Frame::kResult);
+  const auto *b = stopped.Result<link::SubmitResult>(link::L1Result::target_arm);
+  ASSERT_NE(b, nullptr);
+  EXPECT_EQ(b->outcome(), link::MotionOutcome::stopped_by_earlier_failure);
+  ASSERT_NE(b->caused_by(), nullptr);
+  EXPECT_EQ(Str(b->caused_by()->node_instance_id()), "glue");
+  EXPECT_EQ(b->caused_by()->node_attempt_id(), 4U);
+  EXPECT_LT(Last("frame 20"), log.At(late));
+  EXPECT_LT(log.At(late), Last("frame 12"));
+  EXPECT_EQ(host.CancelledMotions().size(), 1U);
+}
+
+// A Stop that covers B already wins: no second Stop, B's own result, then
+// the late failure naming no motion.
+TEST_F(Bench, ALateFailureUnderAnotherStopLeavesTheMotionsOwnResult) {
+  host.refusals[link::Command::set_io_output] = Error("io_device_write_failed");
+  host.motion_stopped = true;
+  ArmWithGap({{20U, "glue"}});
+  Expect(12U, Frame::kAccepted);
+  CommitB();
+  EXPECT_EQ(Refused(20U), "io_device_write_failed");
+  ASSERT_TRUE(WaitFor([&] {
+    static_cast<void>(elements_.Pump());
+    return host.late_stops_asked == 1;
+  }));
+  EXPECT_TRUE(host.CancelledMotions().empty());
+  End(101U, core::OperationStateKind::kStopped);
+  const auto stopped = Expect(12U, Frame::kResult);
+  const auto *b = stopped.Result<link::SubmitResult>(link::L1Result::target_arm);
+  ASSERT_NE(b, nullptr);
+  EXPECT_EQ(b->outcome(), link::MotionOutcome::interrupted);
+  EXPECT_EQ(b->caused_by(), nullptr);
+  EXPECT_LT(Last("frame 12"), log.At("late failure 20 io_device_write_failed stopped 0"));
+}
+
+TEST_F(Bench, ALateFailureWithNoMotionRunningNamesNone) {
+  elements_.FailLate(LateFailure{kRun, 10U, 20U, std::nullopt, NodeKey{"glue", 4U}, Error("io_device_write_failed")});
+  static_cast<void>(elements_.Pump());
+  EXPECT_GE(log.At("late failure 20 io_device_write_failed stopped 0"), 0);
+  EXPECT_EQ(host.late_stops_asked.load(), 0);
+}
+
+// The write belongs to the blend from A into B. B has ended when it fails:
+// the robot's next motion did not come from that blend and is not stopped.
+TEST_F(Bench, ALateFailureDoesNotStopAMotionOutsideItsBlendChain) {
+  Gate device;
+  host.write_gate = &device;
+  host.refusals[link::Command::set_io_output] = Error("io_device_write_failed");
+  ArmWithGap({{20U, "glue"}});
+  Expect(12U, Frame::kAccepted);
+  CommitB();
+  EXPECT_EQ(MotionOutcome(10U), link::MotionOutcome::succeeded);
+  End(101U, core::OperationStateKind::kCompleted);
+  EXPECT_EQ(MotionOutcome(12U, link::L1Result::target_arm), link::MotionOutcome::succeeded);
+  Route(13U, Row::target_submit, Robot(), Submit(13U), "c");
+  Expect(13U, Frame::kAccepted);
+  ASSERT_TRUE(PoolSettled(13U));
+
+  device.Open();
+  EXPECT_EQ(Refused(20U), "io_device_write_failed");
+  const std::string late = "late failure 20 io_device_write_failed stopped 0";
+  ASSERT_TRUE(WaitFor([&] {
+    static_cast<void>(elements_.Pump());
+    return log.At(late) >= 0;
+  }));
+  EXPECT_EQ(host.late_stops_asked.load(), 0);
+  EXPECT_TRUE(host.CancelledMotions().empty());
+}
+
+// The arm took the write's place on the device's line: a Stop of the device
+// after that prevents the write, even when the controller then accepts B.
+TEST_F(Bench, AStopOfTheDeviceAfterTheArmPreventsTheGapWrite) {
+  ArmWithGap({{20U, "glue"}});
+  Expect(12U, Frame::kAccepted);
+  host.StopDevices();
+  CommitB();
+  EXPECT_EQ(MotionOutcome(10U), link::MotionOutcome::succeeded);
+  EXPECT_EQ(Refused(20U), "component_action_interrupted_by_stop");
+  EXPECT_TRUE(host.CallsOf(link::Command::set_io_output).empty());
+}
+
+// A Stop of the device reaches the writes waiting on its line; the one
+// already sent completes, and one that comes after the Stop is made.
+TEST_F(Bench, AStopOfTheDevicePreventsItsWaitingWrites) {
+  Gate device;
+  host.write_gate = &device;
+  Route(20U, Row::io_set_io_output, Io(), {}, "glue");
+  ASSERT_TRUE(device.Entered());
+  Route(21U, Row::io_set_io_output, Io(), {}, "valve");
+  host.StopDevices();
+  Route(22U, Row::io_set_io_output, Io(), {}, "valve");
+  device.Open();
+  Expect(20U, Frame::kResult);
+  EXPECT_EQ(Refused(21U), "component_action_interrupted_by_stop");
+  Expect(22U, Frame::kResult);
+  EXPECT_EQ(host.CallsOf(link::Command::set_io_output).size(), 2U);
+}
+
 TEST_F(Bench, ASecondBlendMissNamesTheImmediatePredecessor) {
   host.joined_preparation.store(core::PreparedJoin::kReady);
   Route(10U, Row::target_submit, Robot(), Submit(10U), "a");
@@ -2463,6 +2849,402 @@ TEST_F(Bench, AConfirmMissAtBsSendNamesItsNodeThenBIsNotStarted) {
   ASSERT_TRUE(a->ended_by());
   EXPECT_EQ(*a->ended_by(), link::MotionEndedBy::target);
   EXPECT_EQ(a->confirmed(), nullptr);
+}
+
+// --- Output triggers ------------------------------------------------------
+// The host's own object between the engine's request and the Kernel. The tests
+// play the Kernel: they measure the path and say when a point is reached.
+
+core::ExecutionTriggerPath HalfMetreInOneSecond() { return {{0.0, 0.5, 1.0}, {0.0, 0.1, 0.5}, std::nullopt}; }
+
+MotionTriggerRow RowAt(const bool from_end, const bool is_distance, const double value) {
+  MotionTriggerRow row;
+  row.point = {from_end, is_distance, value};
+  return row;
+}
+
+core::ExecutionTriggerSchedule Resolve(std::vector<MotionTriggerRow> rows, core::ExecutionTriggerPath path,
+                                       const MotionTriggers::Travelled travelled = {}) {
+  MotionTriggers triggers({}, std::move(rows), travelled);
+  return triggers.ResolveTriggers(std::move(path));
+}
+
+TEST(MotionTriggersResolve, PointsBecomePathTimeOfTheirOwnMotion) {
+  auto alternative = RowAt(false, true, 0.1);
+  alternative.if_not_blended_in = MotionTriggerPoint{false, true, 0.0};
+  auto fired = RowAt(false, true, 0.2);
+  fired.fired_before = true;
+  const auto schedule =
+      Resolve({RowAt(true, true, 0.1), RowAt(false, true, 0.05), RowAt(true, false, 0.4), alternative, fired,
+               RowAt(false, true, 0.9)},
+              HalfMetreInOneSecond());
+  using Used = core::ExecutionTriggerPointUsed;
+  ASSERT_EQ(schedule.count, 5U);
+  const auto expect = [&](const std::size_t at, const unsigned index, const Used used, const double path_s) {
+    EXPECT_EQ(schedule.points[at].index, index);
+    EXPECT_EQ(schedule.points[at].used, used);
+    EXPECT_NEAR(schedule.points[at].path_s, path_s, 1e-9);
+  };
+  expect(0U, 3U, Used::kIfNotBlendedIn, 0.0);  // its other point is for a motion blended into
+  expect(1U, 5U, Used::kAtStart, 0.0);         // not on this path
+  expect(2U, 1U, Used::kPoint, 0.25);
+  expect(3U, 2U, Used::kPoint, 0.6);
+  expect(4U, 0U, Used::kPoint, 0.875);
+}
+
+TEST(MotionTriggersResolve, APositiveDistanceOnAStationaryTcpFiresAtStart) {
+  const auto schedule = Resolve({RowAt(false, true, 0.00005)}, {{0.0, 1.0}, {0.0, 0.0}, std::nullopt});
+  ASSERT_EQ(schedule.count, 1U);
+  EXPECT_EQ(schedule.points[0].used, core::ExecutionTriggerPointUsed::kAtStart);
+  EXPECT_DOUBLE_EQ(schedule.points[0].path_s, 0.0);
+}
+
+TEST(MotionTriggersResolve, AResumedMotionCountsWhatWasTravelled) {
+  const auto schedule = Resolve({RowAt(false, true, 0.3), RowAt(false, true, 0.1), RowAt(true, true, 0.0)},
+                                HalfMetreInOneSecond(), {0.2, 0.7});
+  using Used = core::ExecutionTriggerPointUsed;
+  ASSERT_EQ(schedule.count, 3U);
+  EXPECT_EQ(schedule.points[0].index, 1U);
+  EXPECT_EQ(schedule.points[0].used, Used::kAtStart);
+  EXPECT_EQ(schedule.points[1].index, 0U);
+  EXPECT_NEAR(schedule.points[1].path_s, 0.5, 1e-9);
+  EXPECT_EQ(schedule.points[2].index, 2U);
+  EXPECT_NEAR(schedule.points[2].path_s, 1.0, 1e-9);
+}
+
+TEST(MotionTriggersResolve, AJoinedPathCutsOffWhatLiesBeforeItsRejoin) {
+  // The motion's own path starts at 2 s of the joined one, which meets it at 2.5 s.
+  core::ExecutionTriggerPath path{{2.0, 2.5, 3.0}, {0.0, 0.1, 0.5}, 2.5};
+  auto main = RowAt(false, true, 0.3);
+  main.if_not_blended_in = MotionTriggerPoint{false, true, 0.0};
+  auto leaving = RowAt(true, true, 0.0);
+  leaving.if_blending_out = MotionTriggerPoint{true, true, 0.2};
+  auto too_early = RowAt(true, true, 0.0);
+  too_early.if_blending_out = MotionTriggerPoint{true, true, 0.45};
+  const auto schedule = Resolve({RowAt(false, true, 0.05), main, leaving, too_early}, path);
+  using Used = core::ExecutionTriggerPointUsed;
+  ASSERT_EQ(schedule.count, 4U);
+  EXPECT_DOUBLE_EQ(schedule.start_s, 2.5);
+  EXPECT_EQ(schedule.points[0].index, 0U);
+  EXPECT_EQ(schedule.points[0].used, Used::kAtCommit);
+  EXPECT_EQ(schedule.points[1].index, 1U);
+  EXPECT_EQ(schedule.points[1].used, Used::kPoint);
+  EXPECT_NEAR(schedule.points[1].path_s, 2.75, 1e-9);
+  EXPECT_EQ(schedule.points[2].index, 2U);
+  ASSERT_TRUE(schedule.points[2].blend_out_path_s);
+  EXPECT_NEAR(*schedule.points[2].blend_out_path_s, 2.75, 1e-9);
+  EXPECT_EQ(schedule.points[3].index, 3U);
+  EXPECT_FALSE(schedule.points[3].blend_out_path_s);
+}
+
+TEST_F(Bench, TriggersAreWrittenOnceAndListedWithTheMotionsResult) {
+  Route(10U, Row::target_submit, Robot(), SubmitTriggered(10U, {{"glue"}, {"air", link::MotionTriggerPointFrom::end}}),
+        "a");
+  Expect(10U, Frame::kAccepted);
+  ASSERT_TRUE(host.submitted_effects);
+  ASSERT_TRUE(host.submitted_effects->HasTriggers());
+  const auto schedule = host.submitted_effects->ResolveTriggers(HalfMetreInOneSecond());
+  ASSERT_EQ(schedule.count, 2U);
+  EXPECT_DOUBLE_EQ(schedule.points[0].lag_s, 0.02);
+  EXPECT_TRUE(host.Valves().empty());
+
+  host.submitted_effects->OnTriggerDue({0U, core::ExecutionTriggerPointUsed::kPoint, 700, false});
+  ASSERT_TRUE(PumpUntil([&] { return host.Valves().size() == 1U && log.At("fired 10/0") >= 0; }));
+  EXPECT_EQ(host.Valves().front(), "cell_io/glue=1");
+  // The last one just before the end: written, and told before the result.
+  host.submitted_effects->OnTriggerDue({1U, core::ExecutionTriggerPointUsed::kPoint, 900, true});
+  host.submitted_effects->OnMotionEnded(1.0);
+  End(100U, core::OperationStateKind::kCompleted);
+  const auto frame = Expect(10U, Frame::kResult);
+  const auto *value = frame.Result<link::SubmitResult>(link::L1Result::target_submit);
+  ASSERT_NE(value, nullptr);
+  EXPECT_EQ(value->outcome(), link::MotionOutcome::succeeded);
+  EXPECT_EQ(value->travelled(), nullptr);
+  ASSERT_NE(value->triggers(), nullptr);
+  ASSERT_EQ(value->triggers()->size(), 2U);
+  const auto *last = value->triggers()->Get(1U);
+  EXPECT_EQ(last->index(), 1U);
+  EXPECT_TRUE(last->fired());
+  ASSERT_TRUE(last->fired_at_ns());
+  EXPECT_EQ(*last->fired_at_ns(), 900U);
+  ASSERT_TRUE(last->fired_at_start_by_lag());
+  EXPECT_TRUE(*last->fired_at_start_by_lag());
+  EXPECT_LT(log.At("fired 10/1"), Last("frame 10"));
+  // Each answer is told once: in the list, or as a fact after the result.
+  ASSERT_TRUE(PumpUntil([&] { return host.Valves().size() == 2U; }));
+  for (const std::uint32_t index : {0U, 1U})
+    if (!value->triggers()->Get(index)->outcome()) {
+      EXPECT_TRUE(PumpUntil([&] { return log.At("answered 10/" + std::to_string(index) + " succeeded") >= 0; }));
+    }
+}
+
+TEST_F(Bench, TwoTriggersOnOneOutputKeepTheirFiringOrderAcrossOnePump) {
+  using From = link::MotionTriggerPointFrom;
+  Route(10U, Row::target_submit, Robot(),
+        SubmitTriggered(10U, {{"glue", From::start, 0.101, false, 0.0, false}, {"glue", From::start, 0.100}}), "a");
+  Expect(10U, Frame::kAccepted);
+  const auto kernel = host.submitted_effects;
+  ASSERT_TRUE(kernel);
+  const auto schedule = kernel->ResolveTriggers(HalfMetreInOneSecond());
+  ASSERT_EQ(schedule.count, 2U);
+  ASSERT_EQ(schedule.points[0].index, 1U);
+  ASSERT_EQ(schedule.points[1].index, 0U);
+  // The participant crossed both points in one sample. Their timestamps tie.
+  for (std::size_t row = 0U; row < schedule.count; ++row) {
+    const auto &point = schedule.points[row];
+    kernel->OnTriggerDue({point.index, point.used, 700, false});
+  }
+  ASSERT_TRUE(PumpUntil([&] { return host.Valves().size() == 2U; }));
+  EXPECT_EQ(host.Valves(), (std::vector<std::string>{"cell_io/glue=1", "cell_io/glue=0"}));
+  ASSERT_GE(log.At("fired 10/1"), 0);
+  EXPECT_LT(log.At("fired 10/1"), log.At("fired 10/0"));
+  kernel->OnMotionEnded(1.0);
+  End(100U, core::OperationStateKind::kCompleted);
+  EXPECT_EQ(MotionOutcome(10U), link::MotionOutcome::succeeded);
+  EXPECT_EQ(host.Valves().size(), 2U);
+}
+
+TEST_F(Bench, ADeviceStopAfterTheTriggerFiredButBeforePumpPreventsItsWrite) {
+  Route(10U, Row::target_submit, Robot(), SubmitTriggered(10U, {{"glue"}}), "a");
+  Expect(10U, Frame::kAccepted);
+  const auto kernel = host.submitted_effects;
+  ASSERT_TRUE(kernel);
+  static_cast<void>(kernel->ResolveTriggers(HalfMetreInOneSecond()));
+  kernel->OnTriggerDue({0U, core::ExecutionTriggerPointUsed::kPoint, 700, false});
+  host.StopDevices();
+  host.motion_stopped = true;
+  ASSERT_TRUE(PumpUntil([&] { return host.late_stops_asked == 1; }));
+  EXPECT_TRUE(host.Valves().empty());
+  EXPECT_TRUE(host.CancelledMotions().empty());
+  kernel->OnMotionEnded(0.75);
+  End(100U, core::OperationStateKind::kStopped);
+  const auto frame = Expect(10U, Frame::kResult);
+  const auto *value = frame.Result<link::SubmitResult>(link::L1Result::target_submit);
+  ASSERT_NE(value, nullptr);
+  EXPECT_EQ(value->outcome(), link::MotionOutcome::interrupted);
+  ASSERT_NE(value->triggers(), nullptr);
+  ASSERT_EQ(value->triggers()->size(), 1U);
+  const auto *entry = value->triggers()->Get(0U);
+  EXPECT_TRUE(entry->fired());
+  ASSERT_TRUE(entry->outcome());
+  EXPECT_EQ(*entry->outcome(), link::TriggerOutcome::failed);
+  ASSERT_NE(entry->error(), nullptr);
+  ASSERT_NE(entry->error()->cause(), nullptr);
+  EXPECT_EQ(entry->error()->cause()->reason(), link::ErrorReason::stop_before_output_sent);
+  const std::string late = "late failure 10 motion_trigger_write_failed stopped 0";
+  ASSERT_TRUE(PumpUntil([&] { return log.At(late) >= 0; }));
+  EXPECT_LT(Last("frame 10"), log.At(late));
+}
+
+TEST_F(Bench, AStoppedMotionTellsWhatFiredAndHowFarItWent) {
+  Route(10U, Row::target_submit, Robot(), SubmitTriggered(10U, {{"glue"}, {"air", link::MotionTriggerPointFrom::end}}),
+        "a");
+  Expect(10U, Frame::kAccepted);
+  auto kernel = host.submitted_effects;
+  static_cast<void>(kernel->ResolveTriggers(HalfMetreInOneSecond()));
+  kernel->OnTriggerDue({0U, core::ExecutionTriggerPointUsed::kPoint, 700, false});
+  kernel->OnMotionEnded(0.75);
+  End(100U, core::OperationStateKind::kStopped);
+  const auto frame = Expect(10U, Frame::kResult);
+  const auto *value = frame.Result<link::SubmitResult>(link::L1Result::target_submit);
+  ASSERT_NE(value, nullptr);
+  EXPECT_EQ(value->outcome(), link::MotionOutcome::interrupted);
+  ASSERT_NE(value->triggers(), nullptr);
+  EXPECT_TRUE(value->triggers()->Get(0U)->fired());
+  EXPECT_FALSE(value->triggers()->Get(1U)->fired());
+  ASSERT_NE(value->travelled(), nullptr);
+  EXPECT_NEAR(value->travelled()->distance_m(), 0.3, 1e-9);
+  EXPECT_NEAR(value->travelled()->time_s(), 0.75, 1e-9);
+
+  // Resume: the fired one is not sent again, the rest starts from here.
+  Route(11U, Row::target_submit, Robot(),
+        SubmitTriggered(11U, {{"glue", link::MotionTriggerPointFrom::start, 0.0, true, 0.3},
+                              {"air", link::MotionTriggerPointFrom::end, 0.0, false, 0.3}}),
+        "a");
+  Expect(11U, Frame::kAccepted);
+  const auto again = host.submitted_effects->ResolveTriggers(HalfMetreInOneSecond());
+  ASSERT_EQ(again.count, 1U);
+  EXPECT_EQ(again.points[0].index, 1U);
+  ASSERT_TRUE(PumpUntil([&] { return host.Valves().size() == 1U; }));
+}
+
+TEST_F(Bench, AWriteThatFailsAfterTheMotionEndedIsToldAfterItsResult) {
+  Gate gate;
+  host.valve_gate = &gate;
+  host.valve_refusal = core::MakeError("cell_latched");
+  Route(10U, Row::target_submit, Robot(), SubmitTriggered(10U, {{"glue"}}), "a");
+  Expect(10U, Frame::kAccepted);
+  static_cast<void>(host.submitted_effects->ResolveTriggers(HalfMetreInOneSecond()));
+  host.submitted_effects->OnTriggerDue({0U, core::ExecutionTriggerPointUsed::kPoint, 700, false});
+  host.submitted_effects->OnMotionEnded(1.0);
+  End(100U, core::OperationStateKind::kCompleted);
+  const auto frame = Expect(10U, Frame::kResult);
+  const auto *value = frame.Result<link::SubmitResult>(link::L1Result::target_submit);
+  ASSERT_NE(value, nullptr);
+  ASSERT_NE(value->triggers(), nullptr);
+  EXPECT_TRUE(value->triggers()->Get(0U)->fired());
+  EXPECT_FALSE(value->triggers()->Get(0U)->outcome());
+  gate.Open();
+  ASSERT_TRUE(PumpUntil([&] { return log.At("answered 10/0 failed motion_trigger_write_failed") >= 0; }));
+  EXPECT_LT(Last("frame 10"), log.At("answered 10/0 failed motion_trigger_write_failed"));
+  const std::string late = "late failure 10 motion_trigger_write_failed stopped 0";
+  ASSERT_TRUE(PumpUntil([&] { return log.At(late) >= 0; }));
+  EXPECT_LT(log.At("answered 10/0 failed motion_trigger_write_failed"), log.At(late));
+}
+
+// Its own motion is the one running: stopped once, and its result names its
+// own node after the late failure.
+TEST_F(Bench, ATriggerThatFailsWhileItsMotionRunsStopsThatMotion) {
+  Gate admission;
+  host.submit_gate = &admission;
+  host.valve_refusal = core::MakeError("cell_latched");
+  Route(10U, Row::target_submit, Robot(), SubmitTriggered(10U, {{"glue"}, {"air", link::MotionTriggerPointFrom::end}}),
+        "a");
+  ASSERT_TRUE(admission.Entered());
+  // The start point is already due when the pool worker returns from Submit.
+  static_cast<void>(host.submitted_effects->ResolveTriggers(HalfMetreInOneSecond()));
+  host.submitted_effects->OnTriggerDue({0U, core::ExecutionTriggerPointUsed::kPoint, 700, false});
+  static_cast<void>(elements_.Pump());
+  EXPECT_TRUE(host.Valves().empty());
+  admission.Open();
+  Expect(10U, Frame::kAccepted);
+  ASSERT_TRUE(PumpUntil([&] { return host.late_stops_asked == 1; }));
+  const std::string answer = "answered 10/0 failed motion_trigger_write_failed";
+  ASSERT_GE(log.At(answer), 0);
+  EXPECT_LT(log.At("frame 10"), log.At("fired 10/0"));
+  EXPECT_LT(log.At("fired 10/0"), log.At(answer));
+  const auto stops = host.CancelledMotions();
+  ASSERT_EQ(stops.size(), 1U);
+  EXPECT_EQ(stops.front().operation_id, 100U);
+  const std::string late = "late failure 10 motion_trigger_write_failed stopped 10";
+  EXPECT_EQ(log.At(late), -1);
+
+  host.submitted_effects->OnMotionEnded(0.75);
+  End(100U, core::OperationStateKind::kStopped);
+  const auto frame = Expect(10U, Frame::kResult);
+  const auto *value = frame.Result<link::SubmitResult>(link::L1Result::target_submit);
+  ASSERT_NE(value, nullptr);
+  EXPECT_EQ(value->outcome(), link::MotionOutcome::stopped_by_earlier_failure);
+  ASSERT_NE(value->caused_by(), nullptr);
+  EXPECT_EQ(Str(value->caused_by()->node_instance_id()), "a");
+  ASSERT_NE(value->triggers(), nullptr);
+  ASSERT_TRUE(value->triggers()->Get(0U)->outcome());
+  EXPECT_EQ(*value->triggers()->Get(0U)->outcome(), link::TriggerOutcome::failed);
+  EXPECT_FALSE(value->triggers()->Get(1U)->fired());
+  ASSERT_NE(value->travelled(), nullptr);
+  EXPECT_NEAR(value->travelled()->distance_m(), 0.3, 1e-9);
+  EXPECT_GE(log.At(late), 0);
+  EXPECT_LT(log.At(answer), log.At(late));
+  EXPECT_LT(log.At(late), Last("frame 10"));
+  static_cast<void>(elements_.Pump());
+  EXPECT_EQ(log.At(answer), Last(answer));
+  EXPECT_EQ(host.CancelledMotions().size(), 1U);
+  EXPECT_EQ(host.Valves().size(), 1U);
+}
+
+// The robot's next motion was started for itself, not blended into: it is not
+// stopped for the write of a motion that had ended before.
+TEST_F(Bench, ALateFailureStopsNoMotionOutsideItsOwnBlends) {
+  Gate gate;
+  host.valve_gate = &gate;
+  host.valve_refusal = core::MakeError("cell_latched");
+  Route(10U, Row::target_submit, Robot(), SubmitTriggered(10U, {{"glue"}}), "a");
+  Expect(10U, Frame::kAccepted);
+  static_cast<void>(host.submitted_effects->ResolveTriggers(HalfMetreInOneSecond()));
+  host.submitted_effects->OnTriggerDue({0U, core::ExecutionTriggerPointUsed::kPoint, 700, false});
+  host.submitted_effects->OnMotionEnded(1.0);
+  End(100U, core::OperationStateKind::kCompleted);
+  Expect(10U, Frame::kResult);
+  Route(11U, Row::target_submit, Robot(), Submit(11U), "b");
+  Expect(11U, Frame::kAccepted);
+  gate.Open();
+  ASSERT_TRUE(PumpUntil([&] { return log.At("late failure 10 motion_trigger_write_failed stopped 0") >= 0; }));
+  EXPECT_EQ(host.late_stops_asked.load(), 0);
+  EXPECT_TRUE(host.CancelledMotions().empty());
+}
+
+TEST_F(Bench, AnAcceptedBlendWritesTheFirstMotionsLastTriggersBeforeTheNextOnes) {
+  host.joined_preparation.store(core::PreparedJoin::kReady);
+  Route(10U, Row::target_submit, Robot(), SubmitTriggered(10U, {{"glue", link::MotionTriggerPointFrom::end}}), "a");
+  Expect(10U, Frame::kAccepted);
+  const auto first = host.submitted_effects;
+  static_cast<void>(first->ResolveTriggers(HalfMetreInOneSecond()));
+  Route(11U, Row::target_prepare, Robot(), Prepare(11U, 10U), "b");
+  Expect(11U, Frame::kResult);
+  Route(12U, Row::target_arm, Robot(),
+        ArmTriggered(12U, 10U, 11U, {{"air"}, {"light", link::MotionTriggerPointFrom::end}}), "b");
+  Expect(12U, Frame::kAccepted);
+  ASSERT_TRUE(host.arm_dispatch);
+  const auto next = host.arm_dispatch->motion_effects();
+  ASSERT_TRUE(next);
+  static_cast<void>(next->ResolveTriggers({{0.8, 1.3, 1.8}, {0.0, 0.1, 0.5}, 1.3}));
+  ASSERT_TRUE(host.arm_dispatch->TryAdmit());
+  EXPECT_TRUE(host.Valves().empty());
+
+  host.arm_dispatch->ObserveBlendResponse(true);
+  static_cast<void>(elements_.Pump());
+  EXPECT_TRUE(host.Valves().empty());
+  // The Kernel applies the blend and marks what it cut off; then the blend
+  // shows as committed.
+  first->OnTriggerDue({0U, core::ExecutionTriggerPointUsed::kAtCommit, 700, false});
+  first->OnMotionEnded(0.8);
+  next->OnTriggerDue({0U, core::ExecutionTriggerPointUsed::kAtCommit, 700, false});
+  host.blend_disposition.store(core::BlendDisposition::kCommitted);
+  ASSERT_TRUE(PumpUntil([&] { return host.Valves().size() == 1U; }));
+  EXPECT_EQ(host.Valves().front(), "cell_io/glue=1");
+  End(100U, core::OperationStateKind::kCompleted);
+  const auto frame = Expect(10U, Frame::kResult);
+  const auto *value = frame.Result<link::SubmitResult>(link::L1Result::target_submit);
+  ASSERT_NE(value, nullptr);
+  ASSERT_NE(value->triggers(), nullptr);
+  ASSERT_TRUE(value->triggers()->Get(0U)->point_used());
+  EXPECT_EQ(*value->triggers()->Get(0U)->point_used(), link::TriggerPointUsed::at_commit);
+  EXPECT_EQ(value->travelled(), nullptr);
+  ASSERT_TRUE(PumpUntil([&] { return log.At("fired 12/0") >= 0; }));
+  EXPECT_LT(log.At("fired 10/0"), Last("frame 10"));
+  EXPECT_LT(Last("frame 10"), log.At("fired 12/0"));
+  ASSERT_TRUE(PumpUntil([&] { return host.Valves().size() == 2U; }));
+  static_cast<void>(elements_.Pump());
+  EXPECT_EQ(host.Valves(), (std::vector<std::string>{"cell_io/glue=1", "cell_io/air=1"}));  // each once
+}
+
+TEST_F(Bench, ARejectedBlendWritesNoneOfTheNextMotionsTriggers) {
+  host.joined_preparation.store(core::PreparedJoin::kReady);
+  Route(10U, Row::target_submit, Robot(), SubmitTriggered(10U, {{"glue", link::MotionTriggerPointFrom::end}}), "a");
+  Expect(10U, Frame::kAccepted);
+  const auto first = host.submitted_effects;
+  static_cast<void>(first->ResolveTriggers(HalfMetreInOneSecond()));
+  Route(11U, Row::target_prepare, Robot(), Prepare(11U, 10U), "b");
+  Expect(11U, Frame::kResult);
+  Route(12U, Row::target_arm, Robot(), ArmTriggered(12U, 10U, 11U, {{"air"}}), "b");
+  Expect(12U, Frame::kAccepted);
+  static_cast<void>(host.arm_dispatch->motion_effects()->ResolveTriggers({{0.8, 1.3, 1.8}, {0.0, 0.1, 0.5}, 1.3}));
+  ASSERT_TRUE(host.arm_dispatch->TryAdmit());
+  host.arm_dispatch->ObserveBlendResponse(false);
+  host.blend_disposition.store(core::BlendDisposition::kRejected);
+  ASSERT_TRUE(PumpUntilEnded());
+  EXPECT_EQ(MotionOutcome(12U, link::L1Result::target_arm), link::MotionOutcome::not_started);
+  // The first motion goes on to its own end, where its trigger is due.
+  first->OnTriggerDue({0U, core::ExecutionTriggerPointUsed::kPoint, 900, false});
+  first->OnMotionEnded(1.0);
+  End(100U, core::OperationStateKind::kCompleted);
+  Expect(10U, Frame::kResult);
+  ASSERT_TRUE(PumpUntil([&] { return host.Valves().size() == 1U; }));
+  EXPECT_EQ(host.Valves().front(), "cell_io/glue=1");
+}
+
+TEST_F(Bench, ATriggerOnAnUnknownOutputRefusesTheStart) {
+  Route(10U, Row::target_submit, Robot(), [](Fbb &b) {
+    const auto submit = link::CreateSubmitCommand(b, Attribution(b), PreparedMotionIntent(b, 10U));
+    const auto signal = link::CreateSignalReference(b, b.CreateString("elsewhere"), b.CreateString("glue"));
+    const auto point = link::CreateMotionTriggerPoint(b, link::MotionTriggerPointFrom::start, 0.0);
+    const auto trigger = link::CreateMotionTrigger(b, signal, true, point);
+    const auto row = link::CreateTriggerRequest(b, trigger, false, link::CreateTriggerTravelled(b, 0.0, 0.0));
+    const auto rows = b.CreateVector(std::vector{row});
+    return link::CreateSubmitMembers(b, submit, 0, flatbuffers::nullopt, flatbuffers::nullopt, rows).Union();
+  }, "a");
+  EXPECT_EQ(Refused(10U), "io_signal_unknown");
+  EXPECT_FALSE(host.submitted_effects);
 }
 
 // OD-651: on A's commit, its result carries what each confirm item read
@@ -2654,6 +3436,7 @@ TEST_F(Bench, ObservedPredecessorStopSettlesAThenUnadmittedBWithoutARefusal) {
   Route(11U, Row::target_prepare, Robot(), Prepare(11U, 10U), "b");
   Expect(11U, Frame::kResult);
   Route(12U, Row::target_arm, Robot(), ArmPrepared(12U, 10U, 11U), "b");
+  ASSERT_TRUE(PumpUntilEnded());
   EXPECT_EQ(MotionOutcome(10U), link::MotionOutcome::interrupted);
   EXPECT_EQ(MotionOutcome(12U, link::L1Result::target_arm), link::MotionOutcome::not_started);
   const auto order = log.Events();

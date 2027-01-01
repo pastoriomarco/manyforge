@@ -14,6 +14,7 @@ PRODUCERS = (
     "manyforge_roboplan/src/execution_host_engine_elements.cpp",
     "manyforge_roboplan/src/execution_host_engine_facts.cpp",
     "manyforge_roboplan/src/execution_host_engine_routing.cpp",
+    "manyforge_roboplan/src/execution_host_motion_triggers.cpp",
     "manyforge_roboplan/src/execution_host_typed_values.cpp",
     "manyforge_roboplan/src/execution_host_surface.cpp",
     "manyforge_roboplan/src/execution_host_surface_engine.cpp",

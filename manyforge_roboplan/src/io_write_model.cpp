@@ -375,6 +375,7 @@ void IoWriteModel::WithdrawLocked(IoWriteRequest &request) {
   // A Stop before the send removes the write (OD-330 (a)); nothing is retried.
   request.retries_left_ = 0U;
   if (PendingRetryLocked()) {
+    decided_at_ns_ = clock_.now();
     RewindBankLocked(*next_seq_, &request);
     PopEndedLocked();
   }
@@ -642,6 +643,7 @@ SetOutputResult IoWriteModel::Write(IoWriteRequest &request, const std::stop_tok
     output.fail = false;
   }
   request.open_ = request.count_;
+  request.stop_ = stop;
   request.retries_left_ = std::min<std::uint8_t>(request.automatic_retries, 10U);
   request.done_ = false;
 
@@ -721,13 +723,36 @@ bool IoWriteModel::Tick() {
     after_ = nullptr;
     return keep;
   };
-  auto *const retry = PendingRetryLocked();
+  auto *retry = PendingRetryLocked();
   if (!retry && table_count_ == 0U) return finish(false);
   const auto now = clock_.now();
   if (!enabled_ || !SendableLocked(now) || adapter_ == nullptr) {
     if (retry) ExpireLocked(now);
     EndTableLocked(Verdict::kNotSubmitted);
     return finish(false);
+  }
+  // The tick may win the lock before a writer woken by Stop.
+  // Check before claiming any part of the frame. Use the writer's own
+  // withdrawal, which leaves already dispatched outputs to their answers.
+  if (retry) {
+    for (auto mask = retry->open; mask; mask &= mask - 1U) {
+      auto &request = *retry->request[std::countr_zero(mask)];
+      if (!request.stop_.stop_requested()) continue;
+      // This is the first frame awaiting replay. With one of its writes
+      // withdrawn neither it nor the frames following it can be replayed.
+      WithdrawLocked(request);
+      retry = nullptr;
+      break;
+    }
+  }
+  if (!retry) {
+    for (auto mask = table_mask_; mask; mask &= mask - 1U) {
+      const auto index = std::countr_zero(mask);
+      if ((table_mask_ & bit(index)) == 0U) continue;  // already withdrawn with its request
+      auto &request = *table_[index].request;
+      if (request.stop_.stop_requested()) WithdrawLocked(request);
+    }
+    if (table_count_ == 0U) return finish(false);
   }
   IoCommand message;
   const std::uint16_t seq = caps_.command_numbering ? *next_seq_ : next_id_;

@@ -454,6 +454,180 @@ def test_move_until_signal_trips_and_completes_over_the_real_wire() -> None:
               f"stage {participant_stop['containing_stage_id']!r} of {chain}")
 
 
+BLEND_OUTPUT_SCENARIO_ID = "mock_lite6_blend_output_process"
+
+
+def _write_blend_output_scenario(
+    directory: Path, triggers: dict[str, list[dict[str, Any]]] | None = None
+) -> Path:
+    """The signal-moves project with a Program of two blended moves and an
+    In flow Set output between them. The first pose move only brings the robot
+    to the start, so both blended moves are prepared while it runs.
+    ``triggers``: the motion triggers of each move, by its instance."""
+
+    from manyforge_composer.backend.scenario_artifacts import (
+        build_scenario_document,
+        load_scenario_artifact,
+        save_scenario_artifact,
+    )
+
+    examples = Path(os.environ["MANYFORGE_EXAMPLE_SCENARIO_ROOT"])
+    source = examples / f"{TRIAL_SCENARIO}.scenario"
+    trial, _ = load_scenario_artifact(str(source), allowed_roots=[str(examples), str(REPOSITORY_ROOT)])
+    program = deepcopy(trial["program_draft"])
+    (root,) = program["forest"]
+    authored = {row["instance_id"]: row for row in root["children"]}
+
+    def move(instance_id: str, position_m: list[float], blend_zone_m: float) -> dict[str, Any]:
+        node = deepcopy(authored["approach_search"])
+        node["instance_id"] = instance_id
+        node["parameters"]["goal"]["position_m"] = position_m
+        node["parameters"]["blend_zone_m"] = blend_zone_m
+        # Keep the original approach speed for the long positioning move.
+        if instance_id != "move_to_side":
+            node["parameters"]["velocity_scale"] = 0.2
+        if triggers and instance_id in triggers:
+            node["parameters"]["triggers"] = triggers[instance_id]
+        return node
+
+    root["children"] = [
+        authored["start_rest"],
+        move("move_to_side", [0.16, 0.08, 0.2], 0.0),
+        move("move_to_corner", [0.2, 0.0, 0.2], 0.03),
+        {
+            "instance_id": "clamp_at_corner", "node_id": "io.set_output", "timing": "in_flow", "children": [],
+            "parameters": {
+                "signal": {"component_id": "station_io", "signal_name": "clamp"}, "value": True,
+            },
+        },
+        move("move_past_corner", [0.16, -0.08, 0.2], 0.0),
+    ]
+    program["blackboard"] = {"keys": [], "namespaces": []}
+    deployment = deepcopy(trial["deployment_draft"])
+    deployment["components"] = [
+        row for row in deployment["components"] if row["component_id"] != "plc_io"
+    ]
+    deployment["policies"]["interrupt_rules"] = []
+    target = directory / f"{BLEND_OUTPUT_SCENARIO_ID}.scenario"
+    scenario = build_scenario_document(
+        scenario_id=BLEND_OUTPUT_SCENARIO_ID,
+        name=BLEND_OUTPUT_SCENARIO_ID,
+        description="Two blended Lite6 moves with an In flow output between them.",
+        program_draft=program,
+        deployment_draft=deployment,
+        manyforge_version=(REPOSITORY_ROOT / "VERSION").read_text(encoding="utf-8").strip(),
+        last_known_status="unknown",
+    )
+    save_scenario_artifact(
+        scenario, str(target), allowed_roots=[str(directory), str(examples), str(REPOSITORY_ROOT)], overwrite=False,
+        source_project_path=str(source),
+    )
+    return target
+
+
+def _assert_station_output_on(stack: ProcessStack, signal: str) -> None:
+    """Check the device sample independently of the attempt record."""
+    with HeadlessHttpClient(stack.base_url, timeout_seconds=10.0) as client:
+        samples = {row["signal_id"]: row for row in client.io_signals()}
+    sample = samples[f"station_io/{signal}"]
+    assert sample["fresh"] and sample["value"] is True, sample
+
+
+@pytest.mark.skipif(_skip_reason() is not None, reason=str(_skip_reason()))
+def test_an_in_flow_output_is_written_between_two_blended_moves() -> None:
+    with _signal_stack(_write_blend_output_scenario) as (stack, project):
+        applied = _load(stack, project, scenario_id=BLEND_OUTPUT_SCENARIO_ID)
+        with HeadlessHttpClient(stack.composer_url, timeout_seconds=30.0) as client:
+            started = _start_run(
+                stack,
+                scenario_id=BLEND_OUTPUT_SCENARIO_ID,
+                source_document_digest=applied["source_document_digest"],
+                applied=applied,
+            )
+            program_run_id = started["capture"]["program_run_id"]
+            _wait_kernel_attention_reconciled(stack)
+            _start_motion(client, started, request_id="blend-output.motion-start")
+            terminal_run = _wait_run_state(
+                client, program_run_id, {"succeeded", "failed", "stopped"}, timeout_seconds=90.0
+            )
+        assert terminal_run["state"] == "succeeded", terminal_run
+        assert terminal_run["operation_failures"] == [], terminal_run
+        _assert_station_output_on(stack, "clamp")
+        nodes = {"move_to_corner", "clamp_at_corner", "move_past_corner"}
+        attempts = _node_attempt_records(stack, program_run_id, nodes)
+        assert set(attempts) == nodes, attempts
+        assert all(row["outcome"] == "succeeded" for row in attempts.values()), attempts
+        # The robot did not stop at the corner: the controller took the joined
+        # path, which is when the output is written.
+        assert attempts["move_to_corner"]["attempt"]["ended_by"] == "commit", attempts
+        assert attempts["move_past_corner"]["attempt"]["ended_by"] == "target", attempts
+
+
+def _lamp_trigger(value: bool, point: dict[str, Any], **alternatives: dict[str, Any]) -> dict[str, Any]:
+    signal = {"component_id": "station_io", "signal_name": "lamp"}
+    return {"signal": signal, "value": value, "point": point, **alternatives}
+
+
+@pytest.mark.skipif(_skip_reason() is not None, reason=str(_skip_reason()))
+def test_motion_triggers_fire_along_two_blended_moves() -> None:
+    triggers = {
+        "move_to_corner": [
+            _lamp_trigger(True, {"from": "start", "distance_m": 0.02}),
+            _lamp_trigger(
+                False, {"from": "end", "distance_m": 0.0},
+                point_if_blending_out={"from": "end", "distance_m": 0.05},
+            ),
+        ],
+        "move_past_corner": [
+            _lamp_trigger(
+                True, {"from": "start", "distance_m": 0.06},
+                point_if_not_blended_in={"from": "start", "distance_m": 0.0},
+            ),
+        ],
+    }
+
+    def write_scenario(directory: Path) -> Path:
+        return _write_blend_output_scenario(directory, triggers)
+
+    with _signal_stack(write_scenario) as (stack, project):
+        applied = _load(stack, project, scenario_id=BLEND_OUTPUT_SCENARIO_ID)
+        with HeadlessHttpClient(stack.composer_url, timeout_seconds=30.0) as client:
+            started = _start_run(
+                stack,
+                scenario_id=BLEND_OUTPUT_SCENARIO_ID,
+                source_document_digest=applied["source_document_digest"],
+                applied=applied,
+            )
+            program_run_id = started["capture"]["program_run_id"]
+            _wait_kernel_attention_reconciled(stack)
+            _start_motion(client, started, request_id="motion-triggers.motion-start")
+            terminal_run = _wait_run_state(
+                client, program_run_id, {"succeeded", "failed", "stopped"}, timeout_seconds=90.0
+            )
+        assert terminal_run["state"] == "succeeded", terminal_run
+        assert terminal_run["operation_failures"] == [], terminal_run
+        _assert_station_output_on(stack, "lamp")
+        attempts = _node_attempt_records(stack, program_run_id, set(triggers))
+        assert set(attempts) == set(triggers), attempts
+        assert attempts["move_to_corner"]["attempt"]["ended_by"] == "commit", attempts
+        rows = [
+            row
+            for node in ("move_to_corner", "move_past_corner")
+            for row in attempts[node]["attempt"]["triggers"]
+        ]
+        assert [row["index"] for row in rows] == [0, 1, 0], rows
+        assert all(row["fired"] for row in rows), rows
+        # None: the write was not answered yet when the move's result went.
+        assert all(row["outcome"] in {"succeeded", None} for row in rows), rows
+        # The second one fires at its own point before the corner, or with the
+        # controller's acceptance when that comes later.
+        assert rows[0]["point_used"] == "point", rows
+        assert rows[1]["point_used"] in {"point_if_blending_out", "at_commit"}, rows
+        assert rows[2]["point_used"] in {"point", "at_commit"}, rows
+        fired_at = [int(row["fired_at_ns"]) for row in rows]
+        assert fired_at == sorted(fired_at), rows
+
+
 IO_SCENARIO_ID = "mock_lite6_io_nodes_process"
 
 

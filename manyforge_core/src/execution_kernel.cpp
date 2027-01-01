@@ -3563,6 +3563,16 @@ ExecutionKernel::make_and_prepare_motion_participant(
       prepared_session->participant->prepared_contract_digest != participant->prepared_contract_digest))
     return reject(ErrorReason::spring_return_sealed_product_changed);
 
+  const auto& effects = prepared_session->authority.motion_effects;
+  std::optional<ExecutionTriggerSchedule> triggers;
+  if (effects && effects->HasTriggers()) {
+    auto path = measure_trigger_path(request, trajectory, plan_phase.plan_request->moving_replacement,
+                                     *prepared_session);
+    if (!path.ok())
+      return Result<std::shared_ptr<const PreparedOperationParticipantDTO>>::Err(path.error());
+    triggers = effects->ResolveTriggers(std::move(path.value()));
+  }
+
   const auto backend_started = trace_preparation ? clock_.now() : 0;
   Result<PrepareParticipantResultDTO> backend_result = [&]() {
     try {
@@ -3613,6 +3623,7 @@ ExecutionKernel::make_and_prepare_motion_participant(
     return Result<std::shared_ptr<const PreparedOperationParticipantDTO>>::Err(
         backend_result.value().error.value_or(MakeError(kErrorExecutionRejected, ErrorReason::backend_prepare_rejected)));
   }
+  if (triggers) execution_backend_.SetMotionTriggers(prepared_session->execution_id, effects, *triggers);
   return Result<std::shared_ptr<const PreparedOperationParticipantDTO>>::Ok(std::move(participant));
 }
 
@@ -4585,6 +4596,64 @@ struct ExecutionKernel::SpeculativeMotion final {
   PreparedJoinResult join_miss{};
   std::shared_ptr<ExecutionDispatchToken> armed;
 };
+
+Result<ExecutionTriggerPath> ExecutionKernel::measure_trigger_path(
+    const ExecuteRequestDTO& request, const TrajectoryDTO& trajectory,
+    const std::optional<MovingReplacementInputDTO>& moving,
+    const PreparedMotionSession& session) const {
+  // A motion blended into has its own path in its standalone plan. The joined
+  // trajectory ends with it, shifted in time, from the rejoin on.
+  const bool joined = session.blend_product != nullptr && session.blend_rejoin_s.has_value();
+  const auto& own = joined ? session.blend_product->ready->trajectory : trajectory;
+  const double end = own.waypoints.back().time_from_start_s;
+  const double shift = joined ? trajectory.waypoints.back().time_from_start_s - end : 0.0;
+  ExecutionTriggerPath path;
+  if (joined) path.joined_from_s = session.blend_rejoin_s;
+  // A take-over starts where it leaves the motion it replaces.
+  const double start =
+      moving && !joined ? moving->divergence_cursor_s - moving->source_cursor_s : 0.0;
+  if (const auto valid = validate_trajectory_for_sampling(own); !valid.ok())
+    return Result<ExecutionTriggerPath>::Err(valid.error());
+  // Chords this short follow the TCP's curve within its rounding.
+  constexpr double kStepS = 0.02;
+  const auto steps = static_cast<std::size_t>(std::ceil(std::max(0.0, end - start) / kStepS));
+  path.path_s.reserve(steps + 1U);
+  path.distance_m.reserve(steps + 1U);
+  TrajectorySampleResult sample;
+  std::optional<Pose3DTO> previous;
+  double distance = 0.0;
+  for (std::size_t step = 0U; step <= steps; ++step) {
+    // A long path may require thousands of FK calls. Stop sampling as
+    // soon as preparation is cancelled, before starting another call.
+    if (session.authority.replacement) {
+      if (session.replacement_cancellation.stop_requested())
+        return Result<ExecutionTriggerPath>::Err(
+            MakeError(kErrorExecutionRejected, ErrorReason::motion_replacement_cancelled));
+    } else {
+      std::lock_guard lock(session.mutex);
+      if (session.cancel_requested)
+        return Result<ExecutionTriggerPath>::Err(
+            MakeError(ErrorCode::kInvalidStateTransition, ErrorReason::prepared_motion_cancelled_pre_dispatch));
+    }
+    const double time_s = step == steps ? end : start + static_cast<double>(step) * kStepS;
+    if (const auto sampled = sample_trajectory_prevalidated(own, time_s, sample); !sampled.ok())
+      return Result<ExecutionTriggerPath>::Err(sampled.error());
+    auto pose = kinematics_.forward_kinematics(
+        FkRequestDTO{RobotStateDTO{own.joint_names, sample.positions_rad, sample.velocities_rad_s},
+                     compiled_frame_name(request.binding.tcp_frame),
+                     compiled_frame_name(request.binding.base_frame)});
+    if (!pose.ok()) return Result<ExecutionTriggerPath>::Err(pose.error());
+    const auto& at = pose.value().position_m;
+    if (previous) {
+      const auto& from = previous->position_m;
+      distance += std::hypot(at.x_m - from.x_m, at.y_m - from.y_m, at.z_m - from.z_m);
+    }
+    previous = pose.value();
+    path.path_s.push_back(time_s + shift);
+    path.distance_m.push_back(distance);
+  }
+  return Result<ExecutionTriggerPath>::Ok(std::move(path));
+}
 
 PreparedJoinResult ExecutionKernel::JoinedPathStatus(std::uint64_t id) const noexcept {
   std::uint64_t generation;

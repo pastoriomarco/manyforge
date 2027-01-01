@@ -670,24 +670,19 @@ shapes:
 
   triggers:
     producers:
-      - "manyforge_roboplan/src/execution_host_responses.cpp:994 (EngineMotionEndValue: always [])"
-      - "manyforge_program_engine/src/run_owner.cpp:2607-2609 (copies result_value.triggers when present and not null)"
-      - "manyforge_program_engine/src/history_records.cpp:217 (null when absent)"
+      - "manyforge_roboplan/src/execution_host_engine_elements.cpp (WriteTriggers, in the motion's result)"
+      - "manyforge_program_engine/src/run_owner.cpp (RecordAttempt copies the result's triggers)"
+      - "manyforge_program_engine/src/history_records.cpp (null when absent)"
     type: array
     presence: nullable
     items: {type: object, shape: trigger_result}
     note: >-
-      No producer ever writes a non-empty array: the only writer is
-      execution_host_responses.cpp:994 (EngineMotionEndValue, the motion end of
-      execution_host_surface_engine.cpp:324), `[]` always; every other attempt has null.
-      The trigger firing itself is not built (execution_host_surface_engine.cpp:509 TODO(S2.3);
-      F14 trigger_fired / F15 trigger_result exist only as names, engine_link.hpp:258-259;
-      l1_values.fbs:830-835 "not built"). 0.4.0-labelled trees carry the same producers.
-      So today `triggers` is exactly [] or null and the element shape is never exercised.
+      One entry per trigger of the motion, fired or not; null for a motion without
+      triggers and for every other node. Rows written before 0.5.2 have [] or null.
 
   trigger_result:
-    producers: []
-    note: "contract shape; no stored row exists (no producer)"
+    producers:
+      - "manyforge_roboplan/src/execution_host_engine_elements.cpp (WriteTriggers)"
     # Keep one entry per trigger, including triggers that never fired.
     members:
       index: {type: unsigned, presence: required, note: "Index 0..7 within the owning motion, which supplies the request ID."}

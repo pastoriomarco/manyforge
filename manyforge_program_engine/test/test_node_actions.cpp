@@ -2147,6 +2147,40 @@ TEST(MotionTriggers, AnOperatorRetryKeepsTheProgressAndANewExecutionResetsIt) {
   }
 }
 
+// The same for a motion stopped because its own trigger's write failed: that
+// is this node's failure. One stopped for another node's failure is not held,
+// its next entry is a new execution.
+TEST(MotionTriggers, AMotionStoppedForItsOwnTriggerKeepsTheProgressForAnOperatorRetry) {
+  struct Case {
+    bool held;
+    const char *cause;
+    bool kept;
+  };
+  for (const Case &with : {Case{true, "n1", true}, Case{false, "n1", false}, Case{true, "other", false}}) {
+    Rig rig({OutcomeKey()});
+    if (with.held)
+      rig.holding_failures.insert("n1");
+    auto first = rig.Make("motion.move_to_pose", TriggeredMove());
+    auto context = rig.Context();
+    ASSERT_TRUE(first->Enter(context).running());
+    CanonicalValue::Object stopped;
+    for (auto &member : FailedAfterTheTrigger())
+      if (member.first != "terminal_error")
+        stopped.emplace_back(member.first, member.first == "outcome" ? Text("stopped_by_earlier_failure")
+                                                                     : std::move(member.second));
+    stopped.emplace_back("caused_by", Obj({{"node_instance_id", Text(with.cause)},
+                                           {"node_attempt_id", Int(static_cast<std::int64_t>(rig.attempts))}}));
+    ASSERT_TRUE(JudgeAct(*first, context, CompleteResultOf(context, context.LastRef(), stopped))
+                    .stopped_by_earlier_failure());
+    auto again = rig.Again();
+    auto next = rig.Context();
+    ASSERT_TRUE(again->Enter(next).running());
+    const auto &trigger = FirstTrigger(next.Last());
+    EXPECT_EQ(Member(trigger, "fired"), Flag(with.kept)) << with.cause << with.held;
+    EXPECT_EQ(Member(Member(trigger, "travelled").as_object(), "distance_m"), Num(with.kept ? 0.2 : 0.0));
+  }
+}
+
 // Gap 21: a node its parent ends (a Parallel that finished, a Program
 // Stop) has ended its execution; a success too.
 TEST(MotionTriggers, AnEndedOrSucceededNodeStartsItsNextExecutionWithNothingFired) {

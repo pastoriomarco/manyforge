@@ -69,6 +69,67 @@ TEST(E4CompletesByItself, UnderAnOperatorStopItsRealResultIsRecorded) {
                   .succeeded());
 }
 
+[[nodiscard]] CanonicalValue::Object OutputParameters(const bool batch) {
+  const auto signal = [](const char *name) {
+    return Obj({{"component_id", Text("plc")}, {"signal_name", Text(name)}});
+  };
+  if (!batch) return {{"signal", signal("out1")}, {"value", Flag(true)}};
+  return {{"outputs", Arr({Obj({{"signal", signal("out1")}, {"value", Flag(true)}}),
+                           Obj({{"signal", signal("out2")}, {"value", Flag(false)}})})}};
+}
+
+enum class WriteResult { kPrevented, kApplied, kNotApplied };
+
+[[nodiscard]] CanonicalValue::Object OutputAnswer(const WriteResult result) {
+  if (result == WriteResult::kApplied)
+    return {{"result", Obj({{"outcome", Text("succeeded")}})}};
+  const bool prevented = result == WriteResult::kPrevented;
+  CanonicalValue::Object error{{"code", Text(prevented ? "component_action_interrupted_by_stop" : "io_output_not_applied")},
+                               {"producer", Text("kernel")}, {"details", Obj({})}};
+  if (prevented) error.emplace_back("reason", Text("stop_before_output_sent"));
+  return {{"result", Obj({{"outcome", Text("failed")}, {"error", Obj(std::move(error))}})}};
+}
+
+// The engine already sent one request to the host. A Stop may still prevent
+// the device send. In either case the host's one answer settles the whole write.
+TEST(E4CompletesByItself, AnOutputRequestKeepsItsTypedResultAcrossEnd) {
+  for (const bool batch : {false, true}) {
+    for (const auto result : {WriteResult::kPrevented, WriteResult::kApplied, WriteResult::kNotApplied}) {
+      SCOPED_TRACE(batch);
+      SCOPED_TRACE(static_cast<int>(result));
+      Rig rig;
+      auto action = rig.Make(batch ? "io.set_outputs" : "io.set_output", OutputParameters(batch));
+      auto context = rig.Context();
+      ASSERT_TRUE(action->Enter(context).running());
+      ASSERT_EQ(context.sent.size(), 1U);
+      const auto write = context.LastRef();
+      EXPECT_EQ(context.Last().command, batch ? "set_io_outputs" : "set_io_output");
+      if (batch) {
+        EXPECT_EQ(Member(Member(context.Last().members, "request").as_object(), "outputs").as_array().size(), 2U);
+      }
+      const auto end = action->End(context);
+      ASSERT_FALSE(end.ended());
+      EXPECT_EQ(end.wait()->requests().size(), 1U);
+      ASSERT_EQ(context.sent.size(), 1U);
+      const auto step = JudgeAct(*action, context, CompleteResultOf(context, write, OutputAnswer(result)));
+      EXPECT_FALSE(step.interrupted());
+      EXPECT_EQ(context.sent.size(), 1U);
+      if (result == WriteResult::kApplied) {
+        EXPECT_TRUE(step.succeeded());
+      } else {
+        ASSERT_TRUE(step.failed());
+        ASSERT_TRUE(step.failure().has_value());
+        if (result == WriteResult::kPrevented) {
+          EXPECT_EQ(step.failure()->code(), "component_action_interrupted_by_stop");
+          EXPECT_EQ(step.failure()->reason(), ErrorReason::stop_before_output_sent);
+        } else {
+          EXPECT_EQ(step.failure()->code(), "io_output_not_applied");
+        }
+      }
+    }
+  }
+}
+
 // --- O: opens something. ---
 
 // CHANGED-BY D4
@@ -321,6 +382,43 @@ TEST(E4Tree, AHeldInterruptedNodeIsEnteredAgainOnceReleased) {
   tree.engine.Settle();
   ASSERT_EQ(tree.engine.host.sent.size(), 2U);
   EXPECT_EQ(tree.engine.host.sent[1].command, "submit");
+}
+
+// The operator holds the tree while the answer arrives. On release a
+// Sequence continues after success and a Fallback after failure. Neither
+// path re-enters the write, even if Stop prevented the device send.
+TEST(E4Tree, ReleasingAHoldContinuesFromTheAtomicOutputResult) {
+  for (const bool batch : {false, true}) {
+    for (const auto result : {WriteResult::kPrevented, WriteResult::kApplied, WriteResult::kNotApplied}) {
+      SCOPED_TRACE(batch);
+      SCOPED_TRACE(static_cast<int>(result));
+      TreeRig tree;
+      auto write = Leaf("write");
+      write.node_id = batch ? "io.set_outputs" : "io.set_output";
+      tree.rig.Register(write.node_id, OutputParameters(batch), "write");
+      const bool applied = result == WriteResult::kApplied;
+      auto root = applied ? Sequence("root", {write, MotionLeaf("m")}) : Fallback("root", {write, MotionLeaf("m")});
+      tree.rig.Root(root);
+      auto &run = tree.Open(std::move(root));
+      tree.engine.Settle();
+      ASSERT_EQ(tree.engine.host.sent.size(), 1U);
+      tree.holds.held = {"write", "m"};
+      tree.Answer(1U, OutputAnswer(result));
+      tree.engine.Settle();
+      ASSERT_EQ(tree.observer.finished.size(), 1U);
+      EXPECT_EQ(tree.observer.finished.front().end, applied ? LeafEnd::kSucceeded : LeafEnd::kFailed);
+      EXPECT_EQ(tree.engine.host.sent.size(), 1U);
+      tree.holds.held.clear();
+      run.HoldsChanged();
+      tree.engine.Settle();
+      ASSERT_EQ(tree.engine.host.sent.size(), 2U);
+      ASSERT_EQ(tree.engine.host.sent.back().command, "submit");
+      tree.Answer(2U, {{"outcome", Text("succeeded")}});
+      tree.engine.Settle();
+      EXPECT_EQ(run.tree_end(), TreeEnd::kSucceeded);
+      EXPECT_EQ(tree.observer.finished.size(), 2U);
+    }
+  }
 }
 
 // E3: a late result of an ended attempt changes no other attempt.

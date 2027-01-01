@@ -797,8 +797,8 @@ class FakeKernel final : public EngineHost {
     const std::lock_guard lock(mutex_);
     return node_held_;
   }
-  std::variant<link::ActionOutcome, core::ErrorDTO> WriteValve(std::uint64_t, const NodeKey &,
-                                                               const PneumaticValve &valve) noexcept override {
+  ValveWriteResult WriteValve(std::uint64_t, const NodeKey &, const PneumaticValve &valve,
+                              const std::stop_token &) noexcept override {
     {
       const std::lock_guard lock(mutex_);
       valves_.push_back(valve.signal.signal_name);

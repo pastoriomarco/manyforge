@@ -77,17 +77,6 @@ inline CanonicalValue StoredRunEvent(const RunEventFacts &facts) {
   return StoredRecord(frame).find_object_member("run_events")->as_array().at(0);
 }
 
-/// One late trigger answer's batch entry as History stores it (D35).
-inline CanonicalValue StoredTriggerAnswer(const TriggerAnswerFacts &facts) {
-  HistoryEncoder encoder;
-  const TriggerAnswerFacts *answers[] = {&facts};
-  const auto frame = encoder.Batch("0123456789abcdef", {}, {}, std::nullopt, answers);
-  EXPECT_FALSE(frame.empty());
-  if (frame.empty())
-    return CanonicalValue();
-  return StoredRecord(frame).find_object_member("trigger_answers")->as_array().at(0);
-}
-
 /// What History receives (P4's records), in the stored forms.
 class HistoryCapture final : public RecordSubmitter {
  public:
@@ -97,9 +86,9 @@ class HistoryCapture final : public RecordSubmitter {
     attempts.push_back(StoredAttempt(attempt));
     return true;
   }
-  void SubmitRunEvent(RunEventFacts &&event) noexcept override { events.push_back(StoredRunEvent(event)); }
-  void SubmitTriggerAnswer(const TriggerAnswerFacts &answer) noexcept override {
-    trigger_answers.push_back(StoredTriggerAnswer(answer));
+  void SubmitRunEvent(RunEventFacts &&event) noexcept override {
+    auto &rows = std::holds_alternative<TriggerAnsweredFacts>(event.facts) ? trigger_answers : events;
+    rows.push_back(StoredRunEvent(event));
   }
   void SubmitRecord(const std::span<const std::uint8_t> frame) noexcept override {
     CanonicalValue record = StoredRecord(frame);
@@ -115,7 +104,7 @@ class HistoryCapture final : public RecordSubmitter {
   bool full{false};
   std::vector<CanonicalValue> attempts;
   std::vector<CanonicalValue> events;
-  /// The late trigger answers (D35), in submission order.
+  /// The late trigger answers among the run events (D35), in submission order.
   std::vector<CanonicalValue> trigger_answers;
   /// Every standalone record (OD-455: also node counts and flight recorders).
   std::vector<CanonicalValue> records;

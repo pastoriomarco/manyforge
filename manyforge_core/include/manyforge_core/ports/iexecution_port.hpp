@@ -108,37 +108,16 @@ enum class ExecutionReplacementPurpose : std::uint8_t {
 };
 
 // ---------------------------------------------------------------------------
-// Phase 5 seam (S5.1-S5.3): what the owner of a motion's request (the host
-// element, P5-H) gives the Kernel's send, acceptance and sample path (P5-K)
-// with the motion's dispatch token. Owner of this block: P5-K. Declarations
-// only: nothing constructs, reads or calls any of it yet, and every default
-// is today's behaviour (no triggers, nothing to confirm).
-//
-// Not here, on purpose:
-// - I/O itself. The robot port asks only for facts the trajectory mechanism
-//   supplies (header above); outputs go through each I/O device's one write
-//   line in the host (D35), never through this port. `IExecutionPort` is
-//   unchanged, so every adapter and fake stays as it is.
-// - Late failures (D26, D33, F16, R5). The host stops the then-running motion
-//   through the Kernel's existing Stop (`stop_into`, reason
-//   `stopped_by_earlier_failure`) and attributes `caused_by` in its own
-//   result; no port or token member is needed.
-// - [S5.0] The firing rule (on which controller sample a point counts as
-//   reached; whether the lag is converted to path time with the applied
-//   factor) and the freshness budget of a confirmation sample. Both wait for
-//   the S5.0 trigger-resolution and fresh-sample figures; P5-K writes them
-//   behind the calls below.
-// - [S5.0] A callback at the controller's acceptance of B. Gap effects and
-//   A's triggers not yet fired are sent from the host's existing hand-over
-//   (`EngineElements::FinishBlend`, `BlendDisposition::kCommitted`) unless the
-//   S5.0 commit-instant figure shows that hand-over is too late; only then
-//   does P5-K add an acceptance member here.
+// What the owner of a motion's request (the host) gives the Kernel with the
+// motion: its output triggers and a blend's confirmation. I/O itself is not
+// here: the participant only says when a trigger is due, and the host writes
+// the output on the I/O device's own line.
 // ---------------------------------------------------------------------------
 
-/// Triggers per motion (contract §3.3, spec 420 §9.2: at most 8).
+/// Triggers per motion.
 inline constexpr std::size_t kExecutionMaxMotionTriggers = 8U;
 
-/// Which point a trigger fired at (contract §4 F14 `point_used`).
+/// Which point a trigger fired at.
 enum class ExecutionTriggerPointUsed : std::uint8_t {
   kPoint,
   kIfNotBlendedIn,
@@ -147,47 +126,51 @@ enum class ExecutionTriggerPointUsed : std::uint8_t {
   kAtStart,
 };
 
-/// One trigger of a goal, resolved by the host before the dispatch
-/// (model §2.6; D30, D34; contract §3.3): distance and from-end points turned
-/// into path time, the "not blended in" alternative chosen, a from-start point
-/// reduced by what the execution already travelled, a point no longer on the
-/// fresh trajectory moved to 0 with `kAtStart`. Fired triggers of the
-/// execution are not listed.
-///
-/// Path time is that of the trajectory this goal carries, as the
-/// participant's original-path cursor counts it: for a blend the joined
-/// trajectory from A's origin (blend-m2m3 `elapsed_path_s` rebase), with B's
-/// points that the blend cuts off left out (they fire at the commit, D30 a).
+/// One trigger of a goal, resolved by the host into path time once the
+/// trajectory is known. Path time is that of the trajectory this goal carries,
+/// as the participant's original-path cursor counts it: for a blend the joined
+/// trajectory from the first motion's origin.
 struct ExecutionTriggerPoint final {
-  /// Position in the motion node's trigger list (F14-F16 correlation).
+  /// Position in the motion node's trigger list.
   std::uint8_t index{0U};
+  /// The point `path_s` stands for. `kAtCommit` and, for a motion blended
+  /// into, `kAtStart` fire when the controller accepted the blend.
   ExecutionTriggerPointUsed used{ExecutionTriggerPointUsed::kPoint};
   double path_s{0.0};
-  /// D34 `point_if_blending_out`, in the same path time; used once B is
-  /// committed. Also the OD-607 (1) send deadline: B is sent no later than
-  /// the earliest of these, lag-compensated.
+  /// `point_if_blending_out`, in the same path time: used once the blend into
+  /// the next motion is accepted. The next motion is sent before the earliest
+  /// of these, less the output's lag.
   std::optional<double> blend_out_path_s{};
-  /// The output's declared lag (OD-607 (2), `lag_s` >= 0, default 0): the
-  /// trigger fires this much before its point (ABB `EquipLag`); a point
-  /// closer to the start than the lag fires at the start (F14
-  /// `fired_at_start_by_lag`).
+  /// The output's declared lag: the trigger fires this much time before its
+  /// point; a point closer to the start than the lag fires at the start.
   double lag_s{0.0};
 
   friend bool operator==(const ExecutionTriggerPoint&, const ExecutionTriggerPoint&) = default;
 };
 
-/// A goal's triggers, preallocated: read on the participant's sample path
-/// without allocation. Ordered by `path_s`, then by `index`.
+/// A goal's triggers not fired yet: a fixed-size value the participant keeps
+/// with the goal and reads on its sample path. Ordered by `path_s`, then by
+/// `index`.
 struct ExecutionTriggerSchedule final {
   std::array<ExecutionTriggerPoint, kExecutionMaxMotionTriggers> points{};
   std::uint8_t count{0U};
+  /// Where the motion's own path starts on the trajectory sent.
+  double start_s{0.0};
 
   friend bool operator==(const ExecutionTriggerSchedule&, const ExecutionTriggerSchedule&) = default;
 };
 
-/// One trigger the participant found due on the controller period (model
-/// §2.6 "Who fires them"). The host writes its output on the device's line
-/// and emits F14 (before the motion's result, R6).
+/// The TCP path of the motion itself, on the time axis of the trajectory sent:
+/// `distance_m[i]` was travelled along it at `path_s[i]`. Both start at the
+/// motion's start and are never empty.
+struct ExecutionTriggerPath final {
+  std::vector<double> path_s;
+  std::vector<double> distance_m;
+  /// A motion blended into: the blend leaves out its path before this time.
+  std::optional<double> joined_from_s{};
+};
+
+/// One trigger the participant found due on a controller report.
 struct ExecutionTriggerDue final {
   std::uint8_t index{0U};
   ExecutionTriggerPointUsed used{ExecutionTriggerPointUsed::kPoint};
@@ -197,19 +180,23 @@ struct ExecutionTriggerDue final {
   bool fired_at_start_by_lag{false};
 };
 
-/// The host's per-motion object behind a dispatch token (one per motion
-/// request, owned by the host's record of it and shared with the token).
-/// Every call: noexcept, bounded, no allocation, I/O, logging, wait or lock
-/// other than a leaf lock (OD-603 (7), C4). Defaults: no triggers, nothing to
-/// confirm.
+/// The host's per-motion object (one per motion request). It lives as long as
+/// the Kernel holds the motion. The noexcept calls are bounded: no allocation,
+/// I/O, logging, wait or lock other than a leaf lock. Defaults: no triggers,
+/// nothing to confirm.
 class IExecutionMotionEffects {
  public:
   virtual ~IExecutionMotionEffects() = default;
 
-  /// This goal's triggers; null: none. Read at the dispatch; stable for the
-  /// token's life.
-  [[nodiscard]] virtual const ExecutionTriggerSchedule* Triggers() const noexcept {
-    return nullptr;
+  /// Whether the motion has triggers: only then is its TCP path measured.
+  [[nodiscard]] virtual bool HasTriggers() const noexcept { return false; }
+
+  /// The motion's triggers on the trajectory about to be sent. Called while
+  /// the motion is prepared, before it can be sent, and again when the same
+  /// motion is prepared again; may allocate.
+  [[nodiscard]] virtual ExecutionTriggerSchedule ResolveTriggers(ExecutionTriggerPath path) {
+    static_cast<void>(path);
+    return {};
   }
 
   /// A blend arm only (D32, D39; OD-603 (4) extension; OD-651): confirm the
@@ -227,11 +214,16 @@ class IExecutionMotionEffects {
   /// allocation, I/O, logging or wait.
   [[nodiscard]] virtual bool ConfirmAtSend() noexcept { return true; }
 
-  /// A trigger found due on this goal's trajectory. Called on the
-  /// participant's sample path, at most once per listed trigger.
+  /// A trigger of the schedule is due. Called on the participant's sample
+  /// path, at most once per trigger and never after the motion's end is visible.
+  /// Takes no lock.
   virtual void OnTriggerDue(const ExecutionTriggerDue& due) noexcept {
     static_cast<void>(due);
   }
+
+  /// Where the motion ended on the trajectory sent. Of several calls the last
+  /// one holds.
+  virtual void OnMotionEnded(double path_s) noexcept { static_cast<void>(path_s); }
 
  protected:
   IExecutionMotionEffects() = default;
@@ -254,9 +246,10 @@ class ExecutionDispatchToken final {
   [[nodiscard]] std::optional<std::uint64_t> execution_id() const noexcept {
     return execution_id_;
   }
-  /// Phase 5: the motion's triggers and armed confirmations; null: none
-  /// (every token today). Fixed at construction.
-  [[nodiscard]] IExecutionMotionEffects* motion_effects() const noexcept { return effects_.get(); }
+  /// The motion's triggers and armed confirmations; null: none.
+  [[nodiscard]] const std::shared_ptr<IExecutionMotionEffects>& motion_effects() const noexcept {
+    return effects_;
+  }
   enum class State { kReserved, kFenced, kAdmitted };
   // Sending freezes the input and speed. Only the exact controller reply
   // can commit a blend, and a Stop can still win until that reply arrives.

@@ -7,6 +7,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 Before 1.0, a minor release (0.x.0) may change public interfaces and file
 formats; such changes are listed explicitly.
 
+## 0.5.2 – 2027-01-01
+
+### Fixed
+
+- A step set to **In flow** between two blended moves, such as **Set output**,
+  now runs at the corner without stopping the robot. Before, the run failed at the
+  corner, Reset failed too, and ManyForge had to be restarted. If the step
+  fails, the robot stops and the run shows which step caused it. See
+  [Blending between moves](docs/authoring/MOTION_DEFAULTS.md#6-blending-between-moves).
+- **Motion triggers** on a move now set their outputs at the chosen point of the
+  move. Before, the move ran but the outputs stayed unchanged and no error was
+  shown. If an output can't be written, the robot stops and the run shows the
+  move that failed. An output answered after its move has ended gets its own
+  History row, `motion_trigger_answered`. See
+  [Setting outputs along a move](docs/authoring/MOTION_DEFAULTS.md#setting-outputs-along-a-move).
+- A Stop that covers an I/O device now also prevents the output writes still
+  waiting behind another write to that device. Before, they were sent after the
+  Stop.
+
 ## 0.5.1 – 2026-12-31
 
 ### Added

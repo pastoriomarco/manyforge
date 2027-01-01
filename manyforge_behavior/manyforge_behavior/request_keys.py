@@ -80,6 +80,8 @@ class Part(enum.IntEnum):
     # OD-450). Never reused.
     OPERATION_RESET = 10
     HELD_PREPARATION_RESET = 11
+    # The host's Stop of a motion after an earlier step failed late.
+    LATE_FAILURE_STOP = 12
 
 
 class Phase(enum.IntEnum):

@@ -41,9 +41,130 @@ jobs:
       contents: read
       actions: read
 
+  # Every suite builds the same object files. Four runners compile a quarter
+  # each, starting from the last published ccache; the suites then start from
+  # the four parts merged. Two compiles at a time keep a runner in its memory.
+  compile:
+    name: Compile part ${{ matrix.part }}/4 (AMD64 Docker)
+    needs: dev-changed
+    if: >-
+      needs.dev-changed.outputs.run == 'true' &&
+      (github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    permissions:
+      contents: read
+      packages: read
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [1, 2, 3, 4]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.workflow_run.head_sha || needs.dev-changed.outputs.sha }}
+
+      - uses: ./.github/actions/ros-reference-image
+        with:
+          token: ${{ secrets.GITHUB_TOKEN }}
+
+      # An image, not the Actions cache: every branch and tag can read it, and
+      # the repository's 10 GB of Actions cache cannot evict it.
+      - name: Get the last published ccache
+        run: |
+          set -euo pipefail
+          ref="ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/manyforge-ros:ccache-amd64"
+          if docker pull -q "$ref"; then
+            id=$(docker create "$ref" none)
+            docker cp "$id:/ccache/." "$CCACHE_HOST_DIR"
+            docker rm "$id"
+          else
+            echo "::notice::No published ccache: this run compiles everything."
+          fi
+
+      # What this build did not use is evicted, so the cache holds one build.
+      - name: Compile this part's object files
+        env:
+          MANYFORGE_TEST_SHARD_INDEX: ${{ matrix.part }}
+          MANYFORGE_TEST_SHARD_COUNT: 4
+        run: |
+          set -euo pipefail
+          sudo chown -R 1000:1000 "$CCACHE_HOST_DIR" "$BUILD_HOST_DIR"
+          docker run --rm --platform linux/amd64 \
+            -e CMAKE_C_COMPILER_LAUNCHER=ccache \
+            -e CMAKE_CXX_COMPILER_LAUNCHER=ccache \
+            -e CCACHE_DIR=/ccache -e CCACHE_MAXSIZE=2G -e CCACHE_COMPILERCHECK=content \
+            -e CCACHE_BASEDIR=/tmp/manyforge-build -e CMAKE_GENERATOR=Ninja \
+            -e CMAKE_BUILD_PARALLEL_LEVEL=2 \
+            -e MANYFORGE_BUILD_DIR=/tmp/manyforge-build \
+            -e MANYFORGE_TEST_SHARD_INDEX \
+            -e MANYFORGE_TEST_SHARD_COUNT \
+            -v "${GITHUB_WORKSPACE}:/workspace:ro" \
+            -v "${CCACHE_HOST_DIR}:/ccache" \
+            -v "${BUILD_HOST_DIR}:/tmp/manyforge-build" \
+            -w /workspace \
+            "manyforge-ros-ci:${GITHUB_SHA}" \
+            /usr/local/bin/docker-entrypoint.ros-jazzy-full.sh \
+            env -u CCACHE_DISABLE bash -c 'start=$(date +%s); ccache --zero-stats; scripts/test-all.sh ros-compile; status=$?; ccache --show-stats; ccache --evict-older-than "$(( $(date +%s) - start ))s" || status=1; exit "$status"'
+          sudo tar -C "$CCACHE_HOST_DIR" -cf "$RUNNER_TEMP/ccache-part-$MANYFORGE_TEST_SHARD_INDEX.tar" .
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ccache-part-${{ matrix.part }}
+          path: ${{ runner.temp }}/ccache-part-${{ matrix.part }}.tar
+          compression-level: 0
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 7
+
+      - name: Report runner resources after the compile
+        if: always()
+        run: |
+          df -h
+          free -h
+          sudo dmesg | grep -Ei 'out of memory|oom-kill|killed process' || true
+
+  # Every later run starts from this cache, so only dev and main write it.
+  publish-ccache:
+    name: Publish the ccache for the next run
+    needs: compile
+    if: >-
+      github.event_name == 'workflow_run'
+      && (github.event.workflow_run.event == 'push' && github.event.workflow_run.head_branch == 'dev')
+      || (github.event_name != 'workflow_run' && (github.ref == 'refs/heads/dev' || github.ref == 'refs/heads/main'))
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      packages: write
+    steps:
+      - name: Download this run's compiled objects
+        uses: actions/download-artifact@v4
+        with:
+          pattern: ccache-part-*
+          path: ${{ runner.temp }}/ccache-parts
+          merge-multiple: true
+
+      - name: Merge them into one ccache
+        run: |
+          mkdir -p "$RUNNER_TEMP/image/ccache"
+          for part in 1 2 3 4; do tar -C "$RUNNER_TEMP/image/ccache" -xf "$RUNNER_TEMP/ccache-parts/ccache-part-$part.tar"; done
+
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Push it as an image
+        run: |
+          ref="ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/manyforge-ros:ccache-amd64"
+          printf 'FROM scratch\nCOPY ccache /ccache\n' > "$RUNNER_TEMP/image/Dockerfile"
+          docker build -t "$ref" "$RUNNER_TEMP/image"
+          docker push "$ref"
+
   ros:
     name: ROS ${{ matrix.suite }} shard ${{ matrix.shard }}/${{ matrix.shards }} (AMD64 Docker)
-    needs: dev-changed
+    needs: [dev-changed, compile]
     if: >-
       needs.dev-changed.outputs.run == 'true' &&
       (github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success')
@@ -57,74 +178,29 @@ jobs:
       matrix:
         # Per push (a main push, or a dev push through ros-image.yml): e2e and
         # stress. Otherwise every suite; ros runs in 4 and ros-e2e in 3 shards
-        # (test-all.sh MANYFORGE_TEST_SHARD_INDEX/COUNT; shard 1 saves the ccache).
+        # (test-all.sh MANYFORGE_TEST_SHARD_INDEX/COUNT).
         include: ${{ fromJSON((github.event_name == 'push' || (github.event.workflow_run.event == 'push' && github.event.workflow_run.head_branch == 'dev')) && '[{"suite":"e2e","shard":1,"shards":1},{"suite":"stress","shard":1,"shards":1}]' || '[{"suite":"ros","shard":1,"shards":4},{"suite":"ros","shard":2,"shards":4},{"suite":"ros","shard":3,"shards":4},{"suite":"ros","shard":4,"shards":4},{"suite":"ros-e2e","shard":1,"shards":3},{"suite":"ros-e2e","shard":2,"shards":3},{"suite":"ros-e2e","shard":3,"shards":3},{"suite":"e2e","shard":1,"shards":1},{"suite":"stress","shard":1,"shards":1}]') }}
     env:
       MANYFORGE_TEST_SCOPE: ${{ (github.event_name == 'push' || (github.event.workflow_run.event == 'push' && github.event.workflow_run.head_branch == 'dev')) && 'push' || 'nightly' }}
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ github.event.workflow_run.head_sha || (github.event_name == 'schedule' && 'dev') || '' }}
+          ref: ${{ github.event.workflow_run.head_sha || needs.dev-changed.outputs.sha }}
 
-      # Outside the read-only workspace mount, as absolute paths: the cache
-      # actions refuse a path with `..` (the ccache was never saved before).
-      - name: Resolve host directories
-        run: |
-          echo "CCACHE_HOST_DIR=${RUNNER_TEMP}/ccache-ros" >> "$GITHUB_ENV"
-          echo "BUILD_HOST_DIR=${RUNNER_TEMP}/manyforge-build" >> "$GITHUB_ENV"
-
-      - name: Free runner disk before image pull
-        run: |
-          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
-          docker image prune -af
-          df -h
-          free -h
-
-      # Some files need about 6 GB to compile: four at once exceed the 16 GB
-      # runner, which is then shut down. Three at a time, with extra swap.
-      - name: Add swap for heavy compiles
-        run: |
-          sudo fallocate -l 16G /mnt/manyforge.swap
-          sudo chmod 600 /mnt/manyforge.swap
-          sudo mkswap /mnt/manyforge.swap
-          sudo swapon /mnt/manyforge.swap
-          free -h
-
-      - uses: docker/login-action@v3
+      - uses: ./.github/actions/ros-reference-image
         with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
+          token: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Pull the reference ROS image by digest
-        id: image
-        run: |
-          set -euo pipefail
-          ref="ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/manyforge-ros:$(scripts/ci/ros-image-inputs.sh)"
-          if ! manifest=$(docker buildx imagetools inspect "$ref" --format '{{json .Manifest}}'); then
-            echo "::error::No reference ROS image $ref for this commit's image inputs. Run the ros-image workflow on this ref first."
-            exit 1
-          fi
-          pinned="${ref%:*}@$(jq -r .digest <<<"$manifest")"
-          docker pull --platform linux/amd64 "$pinned"
-          echo "Reference image: $pinned"
-          echo "pinned=$pinned" >> "$GITHUB_OUTPUT"
-
-      # The image has no ccache (its contents are fixed by ros-image.yml); the
-      # repository's cache derivative adds pinned ccache on top, locally.
-      - name: Add ccache to the reference image
-        env:
-          PINNED: ${{ steps.image.outputs.pinned }}
-        run: |
-          MANYFORGE_DIAGNOSTIC_IMAGE="manyforge-ros-ci:${GITHUB_SHA}" \
-            scripts/ros/build-jazzy-cache-image.sh "$PINNED"
-
-      - name: Restore ccache
-        uses: actions/cache/restore@v4
+      - name: Download this run's compiled objects
+        uses: actions/download-artifact@v4
         with:
-          path: ${{ env.CCACHE_HOST_DIR }}
-          key: ccache-ros-${{ matrix.suite }}-${{ github.run_id }}
-          restore-keys: ccache-ros-${{ matrix.suite }}-
+          pattern: ccache-part-*
+          path: ${{ runner.temp }}/ccache-parts
+          merge-multiple: true
+
+      - name: Merge them into one ccache
+        run: |
+          for part in 1 2 3 4; do tar -C "$CCACHE_HOST_DIR" -xf "$RUNNER_TEMP/ccache-parts/ccache-part-$part.tar"; done
 
       # Same environment as the ros-jazzy-full Compose service: the image
       # entrypoint, host networking and IPC for DDS, the image user (UID 1000).
@@ -149,6 +225,7 @@ jobs:
             -e CMAKE_C_COMPILER_LAUNCHER=ccache \
             -e CMAKE_CXX_COMPILER_LAUNCHER=ccache \
             -e CCACHE_DIR=/ccache -e CCACHE_MAXSIZE=2G -e CCACHE_COMPILERCHECK=content \
+            -e CCACHE_BASEDIR=/tmp/manyforge-build -e CMAKE_GENERATOR=Ninja \
             -e CMAKE_BUILD_PARALLEL_LEVEL=3 \
             -e MANYFORGE_BUILD_DIR=/tmp/manyforge-build \
             -e SUITE -e MANYFORGE_TEST_SCOPE \
@@ -161,13 +238,6 @@ jobs:
             "${image_id}" \
             /usr/local/bin/docker-entrypoint.ros-jazzy-full.sh \
             env -u CCACHE_DISABLE bash -c 'ccache --zero-stats; scripts/test-all.sh "$SUITE"; status=$?; ccache --show-stats; exit "$status"'
-
-      - name: Save ccache
-        if: ${{ !cancelled() && matrix.shard == 1 }}
-        uses: actions/cache/save@v4
-        with:
-          path: ${{ env.CCACHE_HOST_DIR }}
-          key: ccache-ros-${{ matrix.suite }}-${{ github.run_id }}
 
       # The container wrote it as another user, some files for their owner only.
       - name: Make the Mock-cell evidence readable

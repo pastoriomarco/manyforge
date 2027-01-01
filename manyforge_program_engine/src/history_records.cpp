@@ -348,19 +348,6 @@ std::optional<std::string> AttemptRefusal(const AttemptRecordFacts &facts) {
   return std::nullopt;
 }
 
-std::optional<std::string> TriggerAnswerRefusal(const TriggerAnswerFacts &facts) {
-  if (!RunNumber(facts.attempt.program_run_id) || !RunNumber(facts.attempt.node_attempt_id))
-    return std::string("the trigger answer's run or attempt number is out of range");
-  if (!Identity(facts.attempt.node_instance_id))
-    return std::string("the trigger answer's node identity is empty, oversized or not NFC");
-  if (facts.index >= kMaxAttemptTriggers)
-    return std::string("the trigger answer's index is out of range");
-  if (facts.answer.error.has_value() &&
-      (facts.answer.outcome == lk::TriggerOutcome::succeeded || !ErrorCode(*facts.answer.error)))
-    return std::string("the trigger answer's error is malformed or belongs to a succeeded write");
-  return std::nullopt;
-}
-
 std::optional<std::string> RunEventRefusal(const RunEventFacts &facts) {
   if (!RunNumber(facts.program_run_id))
     return std::string("the run event's run number is out of range");
@@ -667,8 +654,7 @@ std::span<const std::uint8_t> HistoryEncoder::Finish(const lk::P4Record type, co
 std::span<const std::uint8_t> HistoryEncoder::Batch(const std::string_view application_start_id,
                                                     const std::span<const AttemptRecordFacts *const> attempts,
                                                     const std::span<const RunEventFacts *const> events,
-                                                    const std::optional<Loss> &loss,
-                                                    const std::span<const TriggerAnswerFacts *const> answers) {
+                                                    const std::optional<Loss> &loss) {
   Storage &s = *storage_;
   encoder_.Begin();
   s.Reset();
@@ -761,21 +747,6 @@ std::span<const std::uint8_t> HistoryEncoder::Batch(const std::string_view appli
       }
     }
     batch->attempts = {entries, attempts.size()};
-    if (!answers.empty()) {
-      auto *rows = b.arena.Make<lk::P4TriggerAnswerIn>(answers.size());
-      for (std::size_t i = 0U; i < answers.size(); ++i) {
-        const TriggerAnswerFacts &answer = *answers[i];
-        lk::P4TriggerAnswerIn &row = rows[i];
-        row.program_run_id = answer.attempt.program_run_id;
-        row.node_instance_id = answer.attempt.node_instance_id;
-        row.node_attempt_id = answer.attempt.node_attempt_id;
-        row.index = answer.index;
-        row.outcome = answer.answer.outcome;
-        if (answer.answer.error.has_value())
-          row.error = Storage::Error(b, encoder_, *answer.answer.error);
-      }
-      batch->trigger_answers = lk::Seq<lk::P4TriggerAnswerIn>{rows, answers.size()};
-    }
     auto *rows = b.arena.Make<lk::P4RunEventIn>(events.size());
     for (std::size_t i = 0U; i < events.size(); ++i) {
       const RunEventFacts &event = *events[i];
@@ -821,6 +792,12 @@ std::span<const std::uint8_t> HistoryEncoder::Batch(const std::string_view appli
         facts->join_measured = miss->check.measured;
         facts->join_allowed = miss->check.allowed;
         row.facts = {lk::P4RunEventFacts::blend_not_possible, facts};
+      } else if (const auto *answered = std::get_if<TriggerAnsweredFacts>(&event.facts)) {
+        auto *facts = b.arena.Make<lk::P4MotionTriggerAnsweredIn>(1U);
+        facts->node_instance_id = answered->node_instance_id;
+        facts->node_attempt_id = answered->node_attempt_id;
+        facts->index = answered->index;
+        row.facts = {lk::P4RunEventFacts::motion_trigger_answered, facts};
       } else {
         row.facts = AuditFacts(b, std::get<AuditEvent>(event.facts));
       }
@@ -1340,12 +1317,17 @@ void HistoryRecorder::RunFinished(const RunId run, const link::P4RunEventOutcome
   SubmitEvent(std::move(entry));
 }
 
-void HistoryRecorder::TriggerAnswered(const TriggerAnswerFacts &facts) {
-  if (auto why = TriggerAnswerRefusal(facts)) {
-    Refused("trigger answer", *why);
-    return;
+void HistoryRecorder::TriggerAnswered(const NodeAttempt &attempt, const std::uint64_t index, TriggerAnswer answer) {
+  RunEventFacts entry;
+  entry.program_run_id = attempt.program_run_id;
+  switch (answer.outcome) {
+    case lk::TriggerOutcome::succeeded: entry.outcome = lk::P4RunEventOutcome::succeeded; break;
+    case lk::TriggerOutcome::failed: entry.outcome = lk::P4RunEventOutcome::failed; break;
+    case lk::TriggerOutcome::unknown: entry.outcome = lk::P4RunEventOutcome::unknown; break;
   }
-  records_.SubmitTriggerAnswer(facts);
+  entry.error = std::move(answer.error);
+  entry.facts = TriggerAnsweredFacts{attempt.node_instance_id, attempt.node_attempt_id, index};
+  SubmitEvent(std::move(entry));
 }
 
 void HistoryRecorder::BlendNotPossible(const NodeAttempt &attempt, const link::P2BlendReasonCode reason,

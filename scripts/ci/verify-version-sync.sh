@@ -110,6 +110,12 @@ for pkg in \
     check "${pkg} package.xml" "$(extract_rospkg_version "${REPO_ROOT}/${pkg}/package.xml")"
 done
 
+# The perception image the component starts, built from this release's sources
+while read -r tag; do
+    check "perception component image tag" "${tag}"
+done < <(grep -oE 'isaac-ros-perception-slim:\S+' \
+    "${REPO_ROOT}/components/perception/manyforge.perception/component.yaml" | cut -d: -f2)
+
 # Python package metadata — __version__ = "X.Y.Z"
 check "manyforge_composer __init__.py" \
     "$(grep -oE '^__version__\s*=\s*"[0-9]+\.[0-9]+\.[0-9]+"' "${REPO_ROOT}/manyforge_composer/__init__.py" \

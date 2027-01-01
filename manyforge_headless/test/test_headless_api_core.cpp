@@ -2942,6 +2942,8 @@ TEST(
     EXPECT_TRUE(Array(duplicate, "audit_event_ids").empty());
     PublishHealthySources(manager_status, "open", index * 2 + 1);
     EXPECT_TRUE(Array(core.AlarmSnapshot(), "alarms").empty());
+    // A full History queue raises an alarm of its own.
+    HeadlessApiCoreTestAccess::WaitForHistorianIdle(core);
     old_condition = condition;
     old_activation = activation;
     old_revision = revision;

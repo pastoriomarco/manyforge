@@ -13,7 +13,7 @@
   "saved_status": {
     "checked_content_digest": "sha256:e4e4cae5244efc77e4deb881a4bca2dda2fc3ebbbdc8aeb16462a0269fb322e5",
     "last_known_status": "unknown",
-    "manyforge_version": "0.5.1"
+    "manyforge_version": "0.5.2"
   },
   "scenario_id": "sim_ur10e_runtime_collision_stop",
   "source_snapshot": {

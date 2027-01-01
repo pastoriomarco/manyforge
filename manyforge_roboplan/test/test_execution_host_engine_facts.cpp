@@ -1082,6 +1082,77 @@ TEST_F(RingTest, BlendMissPrecedesTheArmNotStartedResultWithTheWriterHeld) {
   EXPECT_EQ(terminal->value_as_target_arm()->outcome(), link::MotionOutcome::not_started);
 }
 
+TEST_F(RingTest, ATriggersFactsKeepTheirPlacesAroundTheMotionsResult) {
+  wire_.Connect(8U);
+  publisher_.RunOnce();
+  ASSERT_NE(NextFact(), nullptr);
+  wire_.HoldWriter();
+  publisher_.TriggerFired(17U, {3U, core::ExecutionTriggerPointUsed::kIfBlendingOut, 900, true}, 0.02);
+  ASSERT_TRUE(publisher_.Answer(MotionResultFrame(17U, link::L1Result::target_submit, link::MotionOutcome::succeeded)));
+  publisher_.TriggerResult(17U, 3U, link::TriggerOutcome::failed,
+                           core::MakeError("motion_trigger_write_failed"));
+  publisher_.RunOnce();
+
+  ASSERT_TRUE(wire_.Next().has_value());  // held writer frame
+  const auto *frame = NextFact();
+  ASSERT_NE(frame, nullptr);
+  const auto *fired = frame->fact_as_trigger_fired();
+  ASSERT_NE(fired, nullptr);
+  EXPECT_EQ(fired->subject()->request_id(), 17U);
+  EXPECT_EQ(fired->subject()->index(), 3U);
+  EXPECT_EQ(fired->value()->fired_at_ns(), 900U);
+  EXPECT_EQ(fired->value()->point_used(), link::TriggerPointUsed::point_if_blending_out);
+  EXPECT_DOUBLE_EQ(fired->value()->lag_s(), 0.02);
+  EXPECT_TRUE(fired->value()->fired_at_start_by_lag());
+  const auto result = wire_.Next();
+  ASSERT_TRUE(result);
+  EXPECT_EQ(NameOf(Sent{Sent::Kind::kSend, 0U, *result}), "result:17");
+  frame = NextFact();
+  ASSERT_NE(frame, nullptr);
+  const auto *answered = frame->fact_as_trigger_result();
+  ASSERT_NE(answered, nullptr);
+  EXPECT_EQ(answered->subject()->index(), 3U);
+  EXPECT_EQ(answered->value()->outcome(), link::TriggerOutcome::failed);
+  ASSERT_NE(answered->value()->error(), nullptr);
+  EXPECT_EQ(answered->value()->error()->code()->str(), "motion_trigger_write_failed");
+}
+
+TEST_F(RingTest, ALateFailureStandsBetweenItsAnswerAndTheStoppedMotionsResult) {
+  wire_.Connect(4U);
+  publisher_.RunOnce();
+  ASSERT_NE(NextFact(), nullptr);
+  ASSERT_TRUE(publisher_.Answer(ResultFrame(20U)));
+  publisher_.LateFailure(20U, std::nullopt, core::MakeError("io_device_write_failed"), 17U);
+  ASSERT_TRUE(publisher_.Answer(MotionResultFrame(
+      17U, link::L1Result::target_arm, link::MotionOutcome::stopped_by_earlier_failure)));
+  publisher_.LateFailure(18U, std::uint8_t{1U}, core::MakeError("io_device_write_failed"), 0U);
+  publisher_.RunOnce();
+
+  const auto answer = wire_.Next();
+  ASSERT_TRUE(answer);
+  EXPECT_EQ(NameOf(Sent{Sent::Kind::kSend, 0U, *answer}), "result:20");
+  const auto *frame = NextFact();
+  ASSERT_NE(frame, nullptr);
+  const auto *late = frame->fact_as_late_failure();
+  ASSERT_NE(late, nullptr);
+  EXPECT_EQ(late->subject()->request_id(), 20U);
+  EXPECT_FALSE(late->subject()->index().has_value());
+  EXPECT_EQ(late->value()->stopped_request_id(), 17U);
+  EXPECT_EQ(late->value()->error()->code()->string_view(), "io_device_write_failed");
+  const auto stopped = wire_.Next();
+  ASSERT_TRUE(stopped);
+  EXPECT_EQ(NameOf(Sent{Sent::Kind::kSend, 0U, *stopped}), "result:17");
+  // A trigger's: its motion's request and its index; no motion stopped.
+  frame = NextFact();
+  ASSERT_NE(frame, nullptr);
+  late = frame->fact_as_late_failure();
+  ASSERT_NE(late, nullptr);
+  EXPECT_EQ(late->subject()->request_id(), 18U);
+  ASSERT_TRUE(late->subject()->index().has_value());
+  EXPECT_EQ(*late->subject()->index(), 1U);
+  EXPECT_EQ(late->value()->stopped_request_id(), 0U);
+}
+
 // C3, C17 (R4): a closed run's route slots leave the link only after its
 // `close_run` result, handed over before them, is on the link: the other
 // scopes (owner routes, Stop records) keep their whole room meanwhile.
@@ -1110,8 +1181,8 @@ TEST_F(RingTest, AClosedRunsSlotsLeaveTheLinkAfterItsLastResult) {
 }
 
 // C3, C17 (R4): a run at its structural maximum fits the frame slots its
-// open adds: every leaf route its `accepted`, its request's queued facts (F9:
-// the most) and its `result`, and a Stop on the run's own route its
+// open adds: every leaf route its `accepted`, its request's queued facts
+// and its `result`, and a Stop on the run's own route its
 // `accepted` and `result`, while the Stop's records fill the Stop-ring room.
 TEST_F(RingTest, ARunAtItsStructuralMaximumWithAStopFitsTheSlotsOfItsOpen) {
   constexpr std::size_t kRoutes = 3U;  // two leaf routes and a Stop's
@@ -1128,7 +1199,10 @@ TEST_F(RingTest, ARunAtItsStructuralMaximumWithAStopFitsTheSlotsOfItsOpen) {
   using S = link::PlanningJobState;
   for (std::uint64_t leaf = 1U; leaf < kRoutes; ++leaf) {
     ASSERT_TRUE(send(AcceptedFrame(leaf)));
-    for (const auto state : {S::accepted, S::planning, S::done}) ASSERT_TRUE(send(JobFactFrame(leaf, state)));
+    // As many queued facts as a request can have (an armed motion's with its
+    // triggers); stand-ins of the same frame count.
+    for (std::size_t fact = 0U; fact < kQueuedFactFramesPerRoute; ++fact)
+      ASSERT_TRUE(send(JobFactFrame(leaf, S::planning)));
     ASSERT_TRUE(send(ResultFrame(leaf)));
   }
   ASSERT_EQ(expected.size(), (kRoutes - 1U) * (2U + kQueuedFactFramesPerRoute));

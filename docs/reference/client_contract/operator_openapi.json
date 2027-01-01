@@ -30457,6 +30457,9 @@
           },
           {
             "$ref": "#/components/schemas/manyforge_link_HistRunEventBlendNotPossibleFacts"
+          },
+          {
+            "$ref": "#/components/schemas/manyforge_link_HistRunEventMotionTriggerAnsweredFacts"
           }
         ]
       },
@@ -30586,6 +30589,48 @@
           "node_instance_id",
           "node_attempt_id",
           "outcome",
+          "program_run_id",
+          "occurred_at_ns",
+          "occurred_at_utc_ns"
+        ],
+        "type": "object"
+      },
+      "manyforge_link_HistRunEventMotionTriggerAnsweredFacts": {
+        "additionalProperties": false,
+        "properties": {
+          "index": {
+            "maximum": 18446744073709551615,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "node_attempt_id": {
+            "maximum": 18446744073709551615,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "node_instance_id": {
+            "type": "string"
+          },
+          "occurred_at_ns": {
+            "maximum": 9223372036854775807,
+            "minimum": -9223372036854775808,
+            "type": "integer"
+          },
+          "occurred_at_utc_ns": {
+            "maximum": 9223372036854775807,
+            "minimum": -9223372036854775808,
+            "type": "integer"
+          },
+          "program_run_id": {
+            "maximum": 18446744073709551615,
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "node_instance_id",
+          "node_attempt_id",
+          "index",
           "program_run_id",
           "occurred_at_ns",
           "occurred_at_utc_ns"
@@ -34197,6 +34242,13 @@
             "maximum": 9223372036854775807,
             "minimum": -9223372036854775808,
             "type": "integer"
+          },
+          "triggers": {
+            "items": {
+              "$ref": "#/components/schemas/manyforge_link_TriggerEntry"
+            },
+            "maxItems": 8,
+            "type": "array"
           }
         },
         "required": [

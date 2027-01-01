@@ -1,4 +1,5 @@
 #include "execution_host_engine_elements.hpp"
+#include "execution_host_motion_triggers.hpp"
 #include <manyforge_roboplan/data_exchange.hpp>
 #include "execution_host_perception.hpp"
 
@@ -19,6 +20,7 @@
 #include <algorithm>
 #include <condition_variable>
 #include <exception>
+#include <iterator>
 #include <memory>
 #include <span>
 #include <stop_token>
@@ -548,8 +550,73 @@ struct MotionSummary {
   return fbb.CreateVector(rows);
 }
 
+using TriggerEntries = Offset<flatbuffers::Vector<Offset<link::TriggerEntry>>>;
+
+/// Every trigger of the motion, fired or not.
+[[nodiscard]] TriggerEntries WriteTriggers(Builder &fbb, const MotionTriggers &triggers) {
+  const auto &listed = triggers.Listed();
+  std::vector<Offset<link::TriggerEntry>> rows;
+  rows.reserve(listed.size());
+  for (std::size_t index = 0U; index < listed.size(); ++index) {
+    const auto &entry = listed[index];
+    std::optional<link::TriggerOutcome> outcome;
+    Offset<link::LinkError> error;
+    if (entry.answer) {
+      outcome = TriggerOutcomeOf(*entry.answer);
+      if (*outcome != link::TriggerOutcome::succeeded)
+        error = typed_values::WriteLinkError(fbb, MotionTriggerWriteError(*entry.answer));
+    }
+    link::TriggerEntryBuilder row(fbb);
+    row.add_index(index);
+    row.add_fired(entry.due.has_value());
+    if (entry.due) {
+      row.add_fired_at_ns(static_cast<std::uint64_t>(entry.due->decided_local_ns));
+      row.add_point_used(engine_facts::TriggerPointUsedOf(entry.due->used));
+      row.add_lag_s(triggers.rows()[index].lag_s);
+      row.add_fired_at_start_by_lag(entry.due->fired_at_start_by_lag);
+    }
+    if (outcome) row.add_outcome(*outcome);
+    if (!error.IsNull()) row.add_error(error);
+    rows.push_back(row.Finish());
+  }
+  return fbb.CreateVector(rows);
+}
+
+/// A's commit result's `sent`: the gap effects in tree order; none: omitted.
+[[nodiscard]] Offset<flatbuffers::Vector<Offset<link::SentEffect>>> WriteSent(Builder &fbb,
+                                                                              const MotionEndRead &end,
+                                                                              const MotionFinish &finish) {
+  if (!end.blend_committed || !finish.sent) return {};
+  std::vector<Offset<link::SentEffect>> rows;
+  rows.reserve(finish.sent->size());
+  for (const auto &effect : *finish.sent)
+    rows.push_back(link::CreateSentEffect(
+        fbb, effect.request_id,
+        link::CreateNodeAddress(fbb, effect.node.node_attempt_id, fbb.CreateString(effect.node.node_instance_id))));
+  return fbb.CreateVector(rows);
+}
+
+/// Whether the motion ended by the Stop of the late failure that met it, and
+/// not in its own way before that Stop took effect.
+[[nodiscard]] bool StoppedByEarlierFailure(const MotionEndRead &end, const MotionFinish &finish) {
+  if (!finish.late_stopped || finish.unposted || end.blend_committed || !end.state) return false;
+  const auto summary = Summarize(*end.state);
+  return summary.outcome == link::MotionOutcome::interrupted && !summary.ended_by;
+}
+
 [[nodiscard]] Offset<link::SubmitResult> WriteSubmitResult(Builder &fbb, const MotionEndRead &end,
                                                            const MotionFinish &finish) {
+  const auto sent = WriteSent(fbb, end, finish);
+  TriggerEntries triggers;
+  Offset<link::TriggerTravelled> travelled;
+  if (finish.triggers) {
+    triggers = WriteTriggers(fbb, *finish.triggers);
+    // Where a motion that did not finish got to, for its node's next Start.
+    if (!end.blend_committed && end.state && end.state->state != core::OperationStateKind::kCompleted) {
+      const auto far = finish.triggers->TravelledSoFar();
+      travelled = link::CreateTriggerTravelled(fbb, far.distance_m, far.time_s);
+    }
+  }
   // OD-502 (67): the result's errors are the typed LinkError.
   if (!end.state) {
     const auto error = end.error ? typed_values::WriteLinkError(fbb, *end.error) : Offset<link::LinkError>{};
@@ -557,7 +624,9 @@ struct MotionSummary {
                                ? WriteConfirmations(fbb, *finish.confirmed)
                                : Offset<flatbuffers::Vector<Offset<link::ConfirmationEvidence>>>{};
     link::SubmitResultBuilder result(fbb);
+    if (!sent.IsNull()) result.add_sent(sent);
     if (!confirmed.IsNull()) result.add_confirmed(confirmed);
+    if (!triggers.IsNull()) result.add_triggers(triggers);
     result.add_outcome(end.blend_committed ? link::MotionOutcome::succeeded : link::MotionOutcome::unknown);
     if (end.blend_committed) result.add_ended_by(link::MotionEndedBy::commit);
     else if (!error.IsNull()) result.add_error(error);
@@ -566,6 +635,12 @@ struct MotionSummary {
   const auto &state = *end.state;
   const auto summary = Summarize(state);
   auto outcome = finish.unposted ? link::MotionOutcome::unknown : summary.outcome;
+  Offset<link::NodeAddress> caused_by;
+  if (StoppedByEarlierFailure(end, finish)) {
+    const auto &node = finish.late.front().node;
+    outcome = link::MotionOutcome::stopped_by_earlier_failure;
+    caused_by = link::CreateNodeAddress(fbb, node.node_attempt_id, fbb.CreateString(node.node_instance_id));
+  }
   std::optional<core::ErrorDTO> grasp_error;
   if (finish.grasp_confirmed && !*finish.grasp_confirmed) {
     // Today's runner: a Close without evidence fails the node with
@@ -589,7 +664,11 @@ struct MotionSummary {
                              ? WriteConfirmations(fbb, *finish.confirmed)
                              : Offset<flatbuffers::Vector<Offset<link::ConfirmationEvidence>>>{};
   link::SubmitResultBuilder result(fbb);
+  if (!sent.IsNull()) result.add_sent(sent);
   if (!confirmed.IsNull()) result.add_confirmed(confirmed);
+  if (!triggers.IsNull()) result.add_triggers(triggers);
+  if (!travelled.IsNull()) result.add_travelled(travelled);
+  if (!caused_by.IsNull()) result.add_caused_by(caused_by);
   if (end.blend_committed) result.add_ended_by(link::MotionEndedBy::commit);
   else if (summary.ended_by) result.add_ended_by(*summary.ended_by);
   result.add_operation(operation);
@@ -655,8 +734,87 @@ struct MotionSummary {
     if (capacity->element) arm.element = *capacity->element;
     if (capacity->key) arm.key = std::string(*capacity->key);
     error.details.Set(std::move(arm));
+  } else if (in.details.type == link::ErrorDetails::program_run && in.details.value != nullptr) {
+    const auto *problem = static_cast<const link::ErrorDetailsProgramRunIn *>(in.details.value)->problem;
+    return Invalid(std::string(problem->path), problem->problem);
   }
   return error;
+}
+
+/// The request row of an arm's effect: the same command in its own frame.
+[[nodiscard]] L1Request RowOf(const link::ArmEffectBody body) noexcept {
+  switch (body) {
+    case link::ArmEffectBody::io_set_io_output: return L1Request::io_set_io_output;
+    case link::ArmEffectBody::io_set_io_outputs: return L1Request::io_set_io_outputs;
+    case link::ArmEffectBody::target_gripper_command: return L1Request::target_gripper_command;
+    case link::ArmEffectBody::values_publish_program_bbkeys: return L1Request::values_publish_program_bbkeys;
+    case link::ArmEffectBody::rules_set_rule_active: return L1Request::rules_set_rule_active;
+    case link::ArmEffectBody::io_clear_outside_change: return L1Request::io_clear_outside_change;
+    case link::ArmEffectBody::target_submit: return L1Request::target_submit;
+    case link::ArmEffectBody::NONE: break;
+  }
+  return L1Request::NONE;
+}
+
+/// `effect` as the request frame the engine would have sent for it; empty when
+/// it does not fit one.
+[[nodiscard]] std::string EffectFrame(const link::ArmEffect &effect, const std::uint64_t run) {
+  auto &encoder = CommandEncoder();
+  encoder.Begin();
+  const auto body = link::CopyArmEffectBody(encoder, effect.body_type(), effect.body());
+  if (encoder.failed()) return {};
+  link::ElementIn element;
+  if (const auto *id = effect.element()->component_id()) element.component_id = id->string_view();
+  if (const auto *id = effect.element()->command_target_id()) element.command_target_id = id->string_view();
+  link::NodeAddressIn node;
+  node.node_attempt_id = effect.node()->node_attempt_id();
+  node.node_instance_id = effect.node()->node_instance_id()->string_view();
+  link::L1RequestFrameIn request;
+  request.request_id = effect.request_id();
+  request.program_run_id = run;
+  request.node = &node;
+  request.element = &element;
+  request.body = {RowOf(effect.body_type()), nullptr, body};
+  return Finish(encoder, link::L1Message::request, request);
+}
+
+/// The failure a gap effect's result carries, judged as the engine judges it
+/// for the effect's node; nullopt for a success. A published value has none:
+/// the engine's publisher deals with a refused one.
+[[nodiscard]] std::optional<core::ErrorDTO> GapFailureOf(const L1Request row, const link::L1ResultFrame &result) {
+  const auto failure = [](const link::LinkError *error, core::ErrorDTO otherwise) {
+    if (error == nullptr) return otherwise;
+    core::ErrorDTO own;
+    error->UnPackTo(&own);
+    return own;
+  };
+  if (row == L1Request::values_publish_program_bbkeys) return std::nullopt;
+  if (result.error() != nullptr) return failure(result.error(), {});
+  switch (row) {
+    case L1Request::io_set_io_output:
+    case L1Request::io_set_io_outputs: {
+      const link::IoOutputWriteResult *write = nullptr;
+      if (const auto *one = result.value_as_io_set_io_output()) write = one->result();
+      else if (const auto *several = result.value_as_io_set_io_outputs()) write = several->result();
+      if (write != nullptr && write->outcome() == link::ActionOutcome::succeeded) return std::nullopt;
+      return failure(write != nullptr ? write->error() : nullptr,
+                     Error(core::error_codes::kOwnerRequestFailed, core::ErrorReason::output_write_failed));
+    }
+    case L1Request::target_gripper_command: {
+      const auto *command = result.value_as_target_gripper_command();
+      if (command != nullptr && command->outcome() == link::GripperCommandOutcome::succeeded) return std::nullopt;
+      return failure(command != nullptr ? command->error() : nullptr, Error(core::error_codes::kOperationFailed));
+    }
+    case L1Request::target_submit: {
+      const auto *submit = result.value_as_target_submit();
+      if (submit != nullptr && submit->outcome() == link::MotionOutcome::succeeded) return std::nullopt;
+      const auto *error = submit == nullptr                     ? nullptr
+                          : submit->terminal_error() != nullptr ? submit->terminal_error()
+                                                                : submit->error();
+      return failure(error, Error(core::error_codes::kOperationFailed));
+    }
+    default: return std::nullopt;
+  }
 }
 
 }  // namespace
@@ -679,6 +837,11 @@ link::MotionOutcome MotionOutcomeOf(const core::OperationStateKind state,
 std::string MotionCancelStopKey(const core::RequestKey &submit_key) {
   constexpr std::uint8_t kOperationStopPart = 8U;
   return core::RequestKeyText(submit_key.WithPart(kOperationStopPart));
+}
+
+std::string LateFailureStopKey(const core::RequestKey &submit_key) {
+  constexpr std::uint8_t kLateFailureStopPart = 12U;
+  return core::RequestKeyText(submit_key.WithPart(kLateFailureStopPart));
 }
 
 const link::IoWatchRegistration &EngineElements::Registration::table() const {
@@ -713,7 +876,8 @@ std::optional<core::ErrorDTO> EngineHost::DiscardTargetPreparation(
 }
 
 ReplyOutcome EngineHost::SubmitTarget(std::uint64_t, const link::SubmitCommand &submit,
-                                      std::optional<std::uint64_t>, Lane lane, Builder &builder,
+                                      std::optional<std::uint64_t>,
+                                      std::shared_ptr<core::IExecutionMotionEffects>, Lane lane, Builder &builder,
                                       std::stop_token stop) noexcept {
   return Run(link::Command::submit, &submit, lane, builder, stop);
 }
@@ -924,7 +1088,8 @@ engine_routing::EngineRequestRouter::Handlers EngineElements::Handlers() {
       },
       [this](RoutedRequest request, Reply reply, std::stop_token stop) {
         OnPool(std::move(request), std::move(reply), stop);
-      }};
+      },
+      [this](const std::string &device) { return host_.WriteStop(device); }};
 }
 
 void EngineElements::Start() {
@@ -951,7 +1116,64 @@ void EngineElements::Run(const std::stop_token stop) {
   }
 }
 
+std::variant<std::shared_ptr<MotionTriggers>, core::ErrorDTO> EngineElements::MakeTriggers(
+    const RoutedRequest &request, const flatbuffers::Vector<Offset<link::TriggerRequest>> *triggers,
+    const std::uint64_t blend_chain) {
+  if (triggers == nullptr || triggers->size() == 0U) return std::shared_ptr<MotionTriggers>{};
+  const auto run = RunOf(request.frame());
+  const auto node = NodeOf(request.frame());
+  if (!run || !node || router_ == nullptr) return Invalid("submit.triggers", core::ProblemKind::not_allowed);
+  auto rows = MotionTriggerRowsOf(*triggers);
+  for (auto &row : rows) {
+    auto lag = host_.OutputLag(*run, row.output.signal);
+    if (auto *unknown = std::get_if<core::ErrorDTO>(&lag)) return std::move(*unknown);
+    row.lag_s = std::get<double>(lag);
+  }
+  const auto &before = *triggers->Get(0U)->travelled();
+  auto made = std::make_shared<MotionTriggers>(
+      MotionTriggers::Owner{*run, request.request.request_id(), blend_chain, *node}, std::move(rows),
+      MotionTriggers::Travelled{before.distance_m(), before.time_s()});
+  for (std::size_t index = 0U; index < made->rows().size(); ++index) {
+    const auto &row = made->rows()[index];
+    if (row.fired_before) continue;
+    auto write = router_->ReserveDeviceWrite(
+        row.output.device, *run, node->node_instance_id + "/" + std::to_string(index),
+        [this, index, run = *run, node = *node, output = row.output, stop = host_.WriteStop(row.output.device),
+         kept = std::weak_ptr(made)] {
+          auto answer = host_.WriteValve(run, node, output, stop);
+          if (const auto owner = kept.lock()) owner->Answered(index, std::move(answer));
+        });
+    if (auto *refusal = std::get_if<engine_routing::Refusal>(&write)) return ErrorOf(*refusal);
+    made->Reserve(index, std::move(std::get<std::shared_ptr<engine_routing::Reservation>>(write)));
+  }
+  return made;
+}
+
+void EngineElements::ReportTriggers() {
+  std::vector<std::shared_ptr<MotionTriggers>> open;
+  {
+    std::lock_guard lock(mutex_);
+    open.reserve(triggers_.size());
+    for (const auto &[request_id, triggers] : triggers_) open.push_back(triggers);
+  }
+  for (const auto &triggers : open) {
+    triggers->SendDue();
+    FailTriggers(*triggers, triggers->Report(facts_));
+    if (!triggers->Settled()) continue;
+    std::lock_guard lock(mutex_);
+    triggers_.erase(triggers->owner().request_id);
+  }
+}
+
+void EngineElements::FailTriggers(const MotionTriggers &triggers,
+                                  std::vector<std::pair<std::uint8_t, core::ErrorDTO>> failures) {
+  const auto &owner = triggers.owner();
+  for (auto &[index, error] : failures)
+    FailLate(LateFailure{owner.program_run_id, owner.blend_chain, owner.request_id, index, owner.node, std::move(error)});
+}
+
 bool EngineElements::Pump() {
+  ReportTriggers();
   struct Probe {
     std::uint64_t request_id;
     OpenedKind kind;
@@ -987,7 +1209,7 @@ bool EngineElements::Pump() {
       while (urgent != urgent_stops_.end() && urgent->first < request_id)
         append_urgent();
       if (opened.kind == OpenedKind::kStop && opened.id == 0U) continue;
-      if (opened.kind == OpenedKind::kBlend && opened.id != 0U)
+      if (opened.kind == OpenedKind::kBlend && (opened.id != 0U || opened.predecessor_end))
         blends.push_back(request_id);
       else if ((opened.kind == OpenedKind::kOperation && !opened.successor_request) ||
                opened.kind == OpenedKind::kStop || opened.kind == OpenedKind::kControl)
@@ -1016,7 +1238,9 @@ bool EngineElements::Pump() {
     }
   }
   for (const auto request_id : blends)
-    if (FinishBlend(request_id)) ended = true;
+    if (FinishStaleArm(request_id) || FinishBlend(request_id)) ended = true;
+  // After the blends: a motion the controller accepted is the running one.
+  StopForLateFailures();
   for (const auto &probe : probes) {
     // Memory reads through the port, no lock held.
     if (probe.kind == OpenedKind::kOperation) {
@@ -1038,7 +1262,7 @@ bool EngineElements::Pump() {
         FinishOnPool(std::move(*opened), std::move(*end));
         continue;
       }
-      AnswerMotionEnd(*opened->reply, opened->row, *end, MotionFinish{});
+      AnswerMotionEnd(*opened->reply, opened->row, *end, FinishOf(*opened));
       continue;
     }
     auto &encoder = AnswerEncoder();
@@ -1078,17 +1302,104 @@ bool EngineElements::Pump() {
   return ended;
 }
 
+void EngineElements::FailLate(LateFailure failure) {
+  {
+    std::lock_guard lock(mutex_);
+    late_failures_.push_back(std::move(failure));
+  }
+  signal_.Notify();
+}
+
+void EngineElements::StopForLateFailures() {
+  using Token = core::ExecutionDispatchToken;
+  std::vector<LateFailure> failures;
+  {
+    std::lock_guard lock(mutex_);
+    failures.swap(late_failures_);
+  }
+  for (auto &failure : failures) {
+    bool met = false;
+    std::uint64_t request_id{};
+    std::uint64_t operation{};
+    std::optional<core::RequestKey> submit_key;
+    {
+      std::lock_guard lock(mutex_);
+      const auto running = std::find_if(opened_.begin(), opened_.end(), [&](const auto &entry) {
+        const auto &opened = entry.second;
+        return opened.kind == OpenedKind::kOperation && opened.node &&
+               opened.program_run_id == failure.program_run_id && opened.blend_chain == failure.blend_chain;
+      });
+      if (running != opened_.end()) {
+        met = true;
+        auto &motion = running->second;
+        if (motion.successor_request) {
+          // An armed blend goes no further. One the controller accepted is
+          // the running motion as soon as FinishBlend has handed over to it:
+          // the failure waits for that.
+          auto &dispatch = *opened_.at(*motion.successor_request).dispatch;
+          if (dispatch.Fence(Token::FenceReason::kDisarmed) == Token::State::kAdmitted &&
+              dispatch.FenceBlendAcceptance() == Token::BlendDecision::kAccepted) {
+            late_failures_.push_back(std::move(failure));
+            continue;
+          }
+        }
+        if (!motion.late_stopped && motion.submit_key) {
+          motion.late_stopped = true;
+          request_id = running->first;
+          operation = motion.id;
+          submit_key = motion.submit_key;
+        }
+        motion.late.push_back(std::move(failure));
+      }
+    }
+    if (!met) {
+      if (facts_.late_failure) facts_.late_failure(std::move(failure), 0U);
+      continue;
+    }
+    if (!submit_key || host_.StopForLateFailure(operation, *submit_key)) continue;
+    // The motion had ended or another Stop covers it: its own result stands.
+    std::lock_guard lock(mutex_);
+    if (const auto motion = opened_.find(request_id); motion != opened_.end()) motion->second.late_stopped = false;
+  }
+}
+
+MotionFinish EngineElements::FinishOf(Opened &opened) {
+  if (opened.triggers) {
+    // Ahead of whatever the engine sends after the result.
+    opened.triggers->SendDue();
+    opened.triggers->List(facts_);
+  }
+  MotionFinish finish;
+  finish.triggers = opened.triggers;
+  finish.late = std::move(opened.late);
+  finish.late_stopped = opened.late_stopped;
+  return finish;
+}
+
 bool EngineElements::AnswerMotionEnd(Reply &reply, const link::L1Request row, const MotionEndRead &end,
                                      const MotionFinish &finish) {
+  const bool stopped = StoppedByEarlierFailure(end, finish);
+  const auto fail_late = [&] {
+    if (!facts_.late_failure) return;
+    for (const auto &failure : finish.late) facts_.late_failure(failure, stopped ? reply.request_id() : 0U);
+  };
+  if (stopped) fail_late();
   auto &encoder = AnswerEncoder();
   encoder.Begin();
   auto bytes = ResultFrame(encoder, reply.request_id(), ArmsOf(row).result,
                            WriteSubmitResult(encoder.builder(), end, finish).Union());
-  if (bytes.empty()) {
-    RefuseTooLarge(reply);
-    return false;
+  const bool fits = !bytes.empty();
+  bool queued = false;
+  if (fits) queued = reply.Result(std::move(bytes));
+  else RefuseTooLarge(reply);
+  if (!stopped) fail_late();
+  if (finish.triggers) {
+    finish.triggers->ReleaseUnsent();
+    // The ends thread tells the answers the result does not list.
+    finish.triggers->ResultQueued();
+    signal_.Notify();
   }
-  return reply.Result(std::move(bytes));
+  return queued;
 }
 
 void EngineElements::FinishOnPool(Opened opened, MotionEndRead end) {
@@ -1098,16 +1409,18 @@ void EngineElements::FinishOnPool(Opened opened, MotionEndRead end) {
     MotionEndRead end;
     std::optional<ServoGraspCheck> check;
     std::string component;
+    MotionFinish finish;
   };
-  auto finishing = std::make_shared<Finishing>(
-      Finishing{std::move(*opened.reply), opened.row, std::move(end), std::move(opened.grasp_check), opened.component_id});
+  auto finishing = std::make_shared<Finishing>(Finishing{std::move(*opened.reply), opened.row, std::move(end),
+                                                         std::move(opened.grasp_check), opened.component_id,
+                                                         FinishOf(opened)});
   const auto pool = router_ != nullptr ? router_->PlanningPool() : nullptr;
   const bool posted =
       pool != nullptr &&
       pool->Post(core::PlanningPoolElement{core::ControllableComponentId(opened.component_id),
                                            core::CommandTargetId(opened.command_target_id)},
                  [this, finishing]() {
-                   MotionFinish finish;
+                   auto &finish = finishing->finish;
                    const auto summary = Summarize(*finishing->end.state);
                    // D27: the stop pose replaces the stop state.
                    if (summary.final_state != nullptr) {
@@ -1123,15 +1436,16 @@ void EngineElements::FinishOnPool(Opened opened, MotionEndRead end) {
                    AnswerMotionEnd(finishing->reply, finishing->row, finishing->end, finish);
                  });
   if (!posted) {
-    MotionFinish unknown;
-    unknown.unposted = true;
-    AnswerMotionEnd(finishing->reply, finishing->row, finishing->end, unknown);
+    finishing->finish.unposted = true;
+    AnswerMotionEnd(finishing->reply, finishing->row, finishing->end, finishing->finish);
   }
 }
 
 void EngineElements::Keep(const std::uint64_t request_id, Opened opened) {
   std::lock_guard lock(mutex_);
   RecycleUrgentStopLocked(urgent_stops_.extract(request_id));
+  // With its motion: a write that fails at once finds the one to stop.
+  if (opened.triggers) triggers_.insert_or_assign(request_id, opened.triggers);
   opened_.insert_or_assign(request_id, std::move(opened));
 }
 
@@ -1284,6 +1598,10 @@ void EngineElements::Serve(RoutedRequest request, Reply reply, const std::stop_t
       case L1Request::target_apply_operation_recovery_query: TargetControl(request, std::move(reply), stop); return;
       case L1Request::run_reset: ControlRequest(request, std::move(reply), arms.command, frame.body()); return;
       case L1Request::values_publish_program_bbkeys: PublishValues(request, std::move(reply)); return;
+      case L1Request::io_set_io_output:
+      case L1Request::io_set_io_outputs:
+        ServeToday(request, std::move(reply), arms.command, frame.body(), request.write_stop);
+        return;
       case L1Request::run_current_facts: facts_.current_facts(std::move(request), std::move(reply)); return;
       default: ServeToday(request, std::move(reply), arms.command, frame.body(), stop); return;
     }
@@ -1563,6 +1881,37 @@ void EngineElements::DiscardTargetPreparation(const RoutedRequest &request, Repl
   Result(reply, encoder, link::L1Result::target_discard_preparation, result.Union());
 }
 
+std::variant<Gap, core::ErrorDTO> EngineElements::ReserveGap(const RoutedRequest &arm, const std::uint64_t run,
+                                                              const std::uint64_t blend_chain) {
+  const auto *effects = arm.frame().body_as_target_arm()->effects();
+  if (effects == nullptr || effects->size() == 0U) return Gap{};
+  auto kept = std::make_shared<std::vector<GapEffect>>();
+  std::vector<RoutedRequest> requests;
+  kept->reserve(effects->size());
+  requests.reserve(effects->size());
+  for (const link::ArmEffect *effect : *effects) {
+    auto bytes = EffectFrame(*effect, run);
+    if (bytes.empty()) return Invalid("target_arm.effects", core::ProblemKind::too_large);
+    auto parsed = engine_routing::ParseRoutedRequest(
+        engine_link::ReceivedRequest(engine_link::Link::kL1, std::move(bytes)));
+    if (auto *refused = std::get_if<engine_routing::Refusal>(&parsed)) return ErrorOf(*refused);
+    kept->push_back(GapEffect{effect->request_id(),
+                              NodeKey{effect->node()->node_instance_id()->str(), effect->node()->node_attempt_id()},
+                              RowOf(effect->body_type())});
+    requests.push_back(std::move(std::get<RoutedRequest>(parsed)));
+  }
+  auto reserved = router_->Reserve(
+      std::move(requests),
+      [this, run, blend_chain, effects = kept](const std::uint64_t request_id, const std::string &frame) {
+        const auto effect = std::find_if(effects->begin(), effects->end(),
+                                         [&](const auto &candidate) { return candidate.request_id == request_id; });
+        auto error = GapFailureOf(effect->row, *link::GetL1Frame(frame.data())->message_as_result());
+        if (error) FailLate(LateFailure{run, blend_chain, request_id, std::nullopt, effect->node, std::move(*error)});
+      });
+  if (auto *refused = std::get_if<engine_routing::Refusal>(&reserved)) return ErrorOf(*refused);
+  return Gap{std::move(kept), std::get<std::shared_ptr<engine_routing::Reservation>>(std::move(reserved))};
+}
+
 void EngineElements::Arm(RoutedRequest request, Reply reply, const std::stop_token stop) {
   const auto &frame = request.frame();
   const auto run = RunOf(frame);
@@ -1592,13 +1941,38 @@ void EngineElements::Arm(RoutedRequest request, Reply reply, const std::stop_tok
     }
     confirm = std::make_shared<BlendConfirmEffects>(std::get<ConfirmBinding>(std::move(bound)), std::move(items.items));
   }
-  auto dispatch = std::make_shared<core::ExecutionDispatchToken>(std::nullopt, confirm);
+  // Every trigger's write is reserved now, and the gap effects are requests of
+  // their elements from now on, sent once the controller accepted B; one the
+  // host cannot take refuses the arm.
+  std::uint64_t blend_chain{};
+  {
+    std::lock_guard lock(mutex_);
+    if (const auto found = opened_.find(source); found != opened_.end()) blend_chain = found->second.blend_chain;
+  }
+  auto made = MakeTriggers(request, members.triggers(), blend_chain);
+  if (const auto *refused = std::get_if<core::ErrorDTO>(&made)) {
+    Refuse(reply, *refused);
+    return;
+  }
+  const auto &triggers = std::get<std::shared_ptr<MotionTriggers>>(made);
+  auto reserved = ReserveGap(request, *run, blend_chain);
+  if (const auto *refused = std::get_if<core::ErrorDTO>(&reserved)) {
+    Refuse(reply, *refused);
+    return;
+  }
+  auto &gap = std::get<Gap>(reserved);
+  std::shared_ptr<MotionEffects> effects;
+  if (confirm || triggers) effects = std::make_shared<MotionEffects>(confirm, triggers);
+  auto dispatch = std::make_shared<core::ExecutionDispatchToken>(std::nullopt, std::move(effects));
   Opened armed;
   armed.confirm = confirm;
+  armed.triggers = triggers;
+  armed.gap = gap;
   armed.kind = OpenedKind::kBlend;
   armed.program_run_id = run;
   armed.row = L1Request::target_arm;
   armed.predecessor_request = source;
+  armed.blend_chain = blend_chain;
   armed.node = node;
   armed.dispatch = dispatch;
   armed.submit_key = core::ParseRequestKey(submit.operation()->request_context()->request_key()->string_view());
@@ -1626,6 +2000,8 @@ void EngineElements::Arm(RoutedRequest request, Reply reply, const std::stop_tok
     }
   }
   if (!predecessor) {
+    if (gap.requests) gap.requests->Release();
+    if (triggers) triggers->ReleaseUnsent();
     Refuse(reply, Invalid("target_arm.after_request_id", core::ProblemKind::unknown_reference));
     return;
   }
@@ -1645,15 +2021,32 @@ void EngineElements::Arm(RoutedRequest request, Reply reply, const std::stop_tok
 }
 
 void EngineElements::ReleaseArm(const std::uint64_t id, const std::uint64_t source) {
+  decltype(opened_)::node_type released;
   {
     std::lock_guard lock(mutex_);
     const auto found = opened_.find(source);
     if (found != opened_.end() && found->second.successor_request == id)
       found->second.successor_request.reset();
-    opened_.erase(id);
+    released = opened_.extract(id);
+  }
+  if (!released.empty()) {
+    if (released.mapped().gap.requests) released.mapped().gap.requests->Release();
+    if (released.mapped().triggers) released.mapped().triggers->ReleaseUnsent();
   }
   signal_.Notify();
 }
+
+namespace {
+
+void AnswerArmNotStarted(Reply &reply) {
+  auto &encoder = AnswerEncoder();
+  encoder.Begin();
+  link::SubmitResultBuilder result(encoder.builder());
+  result.add_outcome(link::MotionOutcome::not_started);
+  Result(reply, encoder, link::L1Result::target_arm, result.Finish().Union());
+}
+
+}  // namespace
 
 void EngineElements::AdmitArm(const RoutedRequest &request, Reply reply,
                                const std::uint64_t predecessor,
@@ -1680,11 +2073,7 @@ void EngineElements::AdmitArm(const RoutedRequest &request, Reply reply,
     discard_preparation();
     EndMock(id);
     ReleaseArm(id, source);
-    auto &encoder = AnswerEncoder();
-    encoder.Begin();
-    link::SubmitResultBuilder result(encoder.builder());
-    result.add_outcome(link::MotionOutcome::not_started);
-    Result(reply, encoder, link::L1Result::target_arm, result.Finish().Union());
+    AnswerArmNotStarted(reply);
   };
   if (stop.stop_requested() ||
       dispatch->state() == core::ExecutionDispatchToken::State::kFenced) {
@@ -1716,12 +2105,14 @@ void EngineElements::AdmitArm(const RoutedRequest &request, Reply reply,
     if (lost_source) {
       auto end = host_.MotionEnd(predecessor);
       if (end && end->state && end->state->stop_event_id) {
-        auto previous = Take(source);
-        if (previous && previous->reply) {
-          EndMock(source);
-          AnswerMotionEnd(*previous->reply, previous->row, *end, MotionFinish{});
+        discard_preparation();
+        {
+          std::lock_guard lock(mutex_);
+          auto &armed = opened_.at(id);
+          armed.predecessor_end = std::move(end);
+          armed.reply.emplace(std::move(reply));
         }
-        not_started();
+        signal_.Notify();
         return;
       }
     }
@@ -1834,9 +2225,34 @@ link::P2BlendReasonCode BlendSendRefusalReason(const std::optional<core::ErrorRe
   }
 }
 
+bool EngineElements::FinishStaleArm(const std::uint64_t id) {
+  std::optional<Reply> reply;
+  std::optional<MotionEndRead> end;
+  std::uint64_t source{};
+  {
+    std::lock_guard lock(mutex_);
+    const auto found = opened_.find(id);
+    if (found == opened_.end() || !found->second.predecessor_end) return false;
+    end.swap(found->second.predecessor_end);
+    reply.swap(found->second.reply);
+    source = *found->second.predecessor_request;
+  }
+  if (auto previous = Take(source); previous && previous->reply) {
+    EndMock(source);
+    AnswerMotionEnd(*previous->reply, previous->row, *end, FinishOf(*previous));
+  }
+  EndMock(id);
+  ReleaseArm(id, source);
+  AnswerArmNotStarted(*reply);
+  return true;
+}
+
 bool EngineElements::FinishBlend(const std::uint64_t id) {
   std::shared_ptr<core::ExecutionDispatchToken> dispatch;
   std::shared_ptr<const BlendConfirmEffects> confirm;
+  Gap gap;
+  std::shared_ptr<MotionTriggers> ending;
+  std::shared_ptr<MotionTriggers> triggers;
   std::uint64_t operation{};
   std::uint64_t source{};
   std::uint64_t predecessor{};
@@ -1847,10 +2263,15 @@ bool EngineElements::FinishBlend(const std::uint64_t id) {
       return false;
     dispatch = armed->second.dispatch;
     confirm = armed->second.confirm;
+    gap = armed->second.gap;
+    triggers = armed->second.triggers;
     operation = armed->second.id;
     source = *armed->second.predecessor_request;
     const auto found = opened_.find(source);
-    if (found != opened_.end()) predecessor = found->second.id;
+    if (found != opened_.end()) {
+      predecessor = found->second.id;
+      ending = found->second.triggers;
+    }
   }
   const auto state = host_.BlendState(operation, dispatch);
   if (state == core::BlendDisposition::kWaiting) return false;
@@ -1872,6 +2293,13 @@ bool EngineElements::FinishBlend(const std::uint64_t id) {
       preparations_.erase(kept);
     }
   };
+  if (committed) {
+    // The one place that orders the outputs around a blend: what A had left
+    // (all marked before the blend shows as committed), the gap effects, and
+    // at the end of this function what the blend cut off B.
+    if (ending) ending->SendDue();
+    if (gap.requests) gap.requests->Commit();
+  }
   if (committed || stopped) {
     auto end = host_.MotionEnd(predecessor);
     if (!end) return false;
@@ -1888,12 +2316,17 @@ bool EngineElements::FinishBlend(const std::uint64_t id) {
     end->blend_committed = committed;
     // OD-651: A's commit result carries what each confirm item read at B's
     // send (the engine records the gap's confirmed nodes with it).
-    MotionFinish finish;
-    if (committed) finish.confirmed = confirm;
+    auto finish = FinishOf(*finished);
+    if (committed) {
+      finish.confirmed = confirm;
+      finish.sent = gap.effects;
+    }
     if (finished->reply)
       predecessor_result_queued = AnswerMotionEnd(*finished->reply, finished->row, *end, finish);
   }
   if (committed) {
+    // A's result names the effects sent, so their answers follow it.
+    if (gap.requests) gap.requests->Publish();
     // The existing publisher queues the ordinary result before binding B.
     // Neither F11 nor B's earlier accepted frame binds B's operation.
     bool has_reply = false;
@@ -1906,9 +2339,12 @@ bool EngineElements::FinishBlend(const std::uint64_t id) {
       armed.blend_source_node.clear();
       armed.dispatch.reset();
       armed.confirm.reset();
+      armed.gap = {};
       has_reply = armed.reply.has_value();
+      if (armed.triggers) triggers_.insert_or_assign(id, armed.triggers);
     }
     if (has_reply && predecessor_result_queued) facts_.bind_operation(id, operation);
+    if (triggers) triggers->SendDue();
   } else {
     {
       std::lock_guard lock(mutex_);
@@ -1920,7 +2356,9 @@ bool EngineElements::FinishBlend(const std::uint64_t id) {
       settle_preparation_locked(armed->second);
       finished.emplace(std::move(opened_.extract(armed).mapped()));
     }
+    if (gap.requests) gap.requests->Release();
     EndMock(id);
+    if (finished->triggers) finished->triggers->ReleaseUnsent();
     if (finished->reply) {
       if (!stopped && state != core::BlendDisposition::kDisarmed) {
         // OD-652: a miss names the check that refused B at its send, never a
@@ -1946,11 +2384,7 @@ bool EngineElements::FinishBlend(const std::uint64_t id) {
         if (facts_.blend_not_possible)
           facts_.blend_not_possible(id, code, node, refusal);
       }
-      auto &encoder = AnswerEncoder();
-      encoder.Begin();
-      link::SubmitResultBuilder result(encoder.builder());
-      result.add_outcome(link::MotionOutcome::not_started);
-      Result(*finished->reply, encoder, link::L1Result::target_arm, result.Finish().Union());
+      AnswerArmNotStarted(*finished->reply);
     }
   }
   signal_.Notify();
@@ -1990,19 +2424,32 @@ void EngineElements::Submit(const RoutedRequest &request, Reply reply, const std
   const auto *participants = submit->operation()->participants();
   const bool robot_motion = participants != nullptr && participants->size() == 1U &&
       participants->Get(0)->payload_type() == link::OperationPayload::motion;
-  if ((preparation_id || blending) && (!run || !MatchesRobotMotion(*submit->operation(), *run, request.element))) {
-    RefuseStarted(reply, mock_simulation, Invalid(blending ? "submit.blend_zone_m" : "submit.preparation_id", core::ProblemKind::not_allowed));
+  const bool triggered = members->triggers() != nullptr && members->triggers()->size() != 0U;
+  if ((preparation_id || blending || triggered) && (!run || !MatchesRobotMotion(*submit->operation(), *run, request.element))) {
+    RefuseStarted(reply, mock_simulation, Invalid(blending         ? "submit.blend_zone_m"
+                                                   : preparation_id ? "submit.preparation_id"
+                                                                    : "submit.triggers",
+                                                   core::ProblemKind::not_allowed));
     if (mock) EndMock(request_id);
     return;
   }
+  auto made = MakeTriggers(request, members->triggers(), request_id);
+  if (const auto *refused = std::get_if<core::ErrorDTO>(&made)) {
+    RefuseStarted(reply, mock_simulation, *refused);
+    if (mock) EndMock(request_id);
+    return;
+  }
+  const auto &triggers = std::get<std::shared_ptr<MotionTriggers>>(made);
   if (robot_motion && run) {
     std::lock_guard lock(mutex_);
     const auto current = preparations_.find(request.element);
     if (current != preparations_.end() && current->second.run == *run)
       preparations_.erase(current);
   }
-  auto outcome = preparation_id
-      ? host_.SubmitTarget(*run, *submit, preparation_id, request.row->lane, fbb, stop)
+  auto outcome = preparation_id || triggers
+      ? host_.SubmitTarget(*run, *submit, preparation_id,
+                           triggers ? std::make_shared<MotionEffects>(nullptr, triggers) : nullptr,
+                           request.row->lane, fbb, stop)
       : host_.Run(link::Command::submit, submit, request.row->lane, fbb, stop);
   if (const auto *refusal = std::get_if<ReplyRefusal>(&outcome)) {
     RefuseStarted(reply, mock_simulation, refusal->error);
@@ -2017,6 +2464,7 @@ void EngineElements::Submit(const RoutedRequest &request, Reply reply, const std
   const auto accepted_value = WriteSubmitAccepted(fbb, *value, mock_simulation);
   Opened opened;
   opened.kind = OpenedKind::kOperation;
+  opened.blend_chain = request_id;
   opened.program_run_id = RunOf(frame);
   opened.node = NodeOf(frame);
   opened.row = row;
@@ -2037,6 +2485,7 @@ void EngineElements::Submit(const RoutedRequest &request, Reply reply, const std
       participants->Get(0)->payload_type() == link::OperationPayload::capability_command)
     opened.grasp_check = host_.GraspCheckOf(*submit);
   opened.reply.emplace(std::move(reply));
+  opened.triggers = triggers;
   Keep(request_id, std::move(opened));
   // A cancel that met the admission (router `StopInFlight`) stops it now.
   if (stop.stop_requested()) static_cast<void>(CancelAdmitted(request_id, nullptr));
@@ -2452,6 +2901,7 @@ void EngineElements::CloseRun(const RoutedRequest &request, Reply reply, const s
     return;
   }
   std::vector<Opened> scoped;
+  decltype(triggers_) triggers;  // released outside the lock
   decltype(route_slots_)::node_type slots;
   std::vector<std::stop_source> exchanges;
   std::vector<std::pair<engine_routing::ElementKey, std::uint64_t>> preparations;
@@ -2477,6 +2927,10 @@ void EngineElements::CloseRun(const RoutedRequest &request, Reply reply, const s
       } else {
         ++it;
       }
+    }
+    for (auto it = triggers_.begin(); it != triggers_.end();) {
+      const auto row = it++;
+      if (row->second->owner().program_run_id == run) triggers.insert(triggers_.extract(row));
     }
     slots = route_slots_.extract(run);
   }
@@ -3049,7 +3503,7 @@ void EngineElements::GripperCommand(const RoutedRequest &request, Reply reply, c
     struct Done {
       std::mutex mutex;
       std::condition_variable_any ready;
-      std::optional<std::variant<link::ActionOutcome, core::ErrorDTO>> answer;
+      std::optional<ValveWriteResult> answer;
     };
     auto done = std::make_shared<Done>();
     std::optional<core::ErrorDTO> refused;
@@ -3058,7 +3512,7 @@ void EngineElements::GripperCommand(const RoutedRequest &request, Reply reply, c
                                 link::ErrorDetailsKernelRefusalT{});
     } else if (auto stalled = router_->EnqueueDeviceWrite(valve.device, run, node.node_instance_id,
                                                           [this, done, run, node, valve] {
-                                                            auto answer = host_.WriteValve(run, node, valve);
+                                                            auto answer = host_.WriteValve(run, node, valve, {});
                                                             std::lock_guard lock(done->mutex);
                                                             done->answer = std::move(answer);
                                                             done->ready.notify_all();
@@ -3069,7 +3523,7 @@ void EngineElements::GripperCommand(const RoutedRequest &request, Reply reply, c
       end(link::GripperCommandOutcome::failed, &*refused);
       return;
     }
-    std::variant<link::ActionOutcome, core::ErrorDTO> answer;
+    std::optional<ValveWriteResult> answer;
     {
       // The device's worker answers; no lock of ours is held here. Only the
       // router's teardown ends the wait early (an engine cancel never comes
@@ -3079,16 +3533,12 @@ void EngineElements::GripperCommand(const RoutedRequest &request, Reply reply, c
         end(link::GripperCommandOutcome::unknown);
         return;
       }
-      answer = std::move(*done->answer);
+      answer = std::move(done->answer);
     }
-    if (const auto *error = std::get_if<core::ErrorDTO>(&answer)) {
-      end(link::GripperCommandOutcome::failed, error);
-      return;
-    }
-    const auto outcome = std::get<link::ActionOutcome>(answer);
-    if (outcome != link::ActionOutcome::succeeded) {
-      end(outcome == link::ActionOutcome::unknown ? link::GripperCommandOutcome::unknown
-                                                  : link::GripperCommandOutcome::failed);
+    if (answer->outcome != link::ActionOutcome::succeeded) {
+      end(answer->outcome == link::ActionOutcome::unknown ? link::GripperCommandOutcome::unknown
+                                                          : link::GripperCommandOutcome::failed,
+          answer->error ? &*answer->error : nullptr);
       return;
     }
     ++written;

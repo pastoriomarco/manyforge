@@ -70,6 +70,47 @@ TEST(StopClassRace, AWaitingOperatorClassDoesNotFinishTheMotionBeforeTheStopClas
                   .interrupted());
 }
 
+// A motion the host stopped for an earlier node's late failure keeps the robot
+// until it is closed. The Kernel classes that Stop as an operator's; neither
+// the class nor the node's own `pause_for_operator` keeps the operation. The
+// node ends once the close answered, whichever of result and assessment is first.
+TEST(StopClassRace, AMotionStoppedByAnEarlierFailureClosesItsOperationBeforeItEnds) {
+  for (const bool pauses : {false, true})
+    for (const bool assessed_first : {false, true}) {
+      SCOPED_TRACE(std::string(pauses ? "pauses" : "fails") + (assessed_first ? ", assessed first" : ", result first"));
+      Rig rig({RefOutcomeKey("n1")});
+      if (pauses)
+        rig.holding_failures.insert("n1");
+      auto action = rig.Make("motion.move_to_pose", RefMoveParameters());
+      auto context = rig.Context();
+      ASSERT_TRUE(action->Enter(context).running());
+      const auto submit = context.LastRef();
+      auto result = fx::LoadFixtureObject("l1", "motion_interrupted_resident");
+      auto value = Member(result, "value").as_object();
+      fx::ReplaceFixtureMember(value, "outcome", Text("stopped_by_earlier_failure"));
+      fx::ReplaceFixtureMember(value, "caused_by",
+                               Obj({{"node_instance_id", Text("glue")}, {"node_attempt_id", Int(4)}}));
+      fx::ReplaceFixtureMember(result, "value", Obj(std::move(value)));
+      const auto settled = StopAssessment("ordinary_operator_stop", "action_required", "", true);
+      const auto first = JudgeAct(*action, context, L1Answer(context, submit, assessed_first ? settled : result));
+      ASSERT_TRUE(first.running());
+      EXPECT_EQ(context.sent.size(), 1U);
+      const auto closing = JudgeAct(*action, context, L1Answer(context, submit, assessed_first ? result : settled));
+      ASSERT_TRUE(closing.running());
+      ASSERT_EQ(context.sent.size(), 2U);
+      EXPECT_EQ(context.Last().command, "close_operation");
+      const auto ended = JudgeAct(*action, context,
+                                  L1Answer(context, context.LastRef(),
+                                           fx::LoadFixtureObject("l1", "close_operation_accepted")));
+      ASSERT_TRUE(ended.stopped_by_earlier_failure());
+      const auto *details = ended.failure()->error().details_as_execution_abort();
+      ASSERT_NE(details, nullptr);
+      ASSERT_NE(details->caused_by(), nullptr);
+      EXPECT_EQ(details->caused_by()->node_instance_id()->string_view(), "glue");
+      EXPECT_EQ(details->caused_by()->node_attempt_id(), 4U);
+    }
+}
+
 // v2_owner.py `_fail_to_tree`: `pause_for_operator` holds the failed operation
 // live for the operator: no close, the node ends at once.
 TEST(StopClassRace, AProgramStopOfAPauseForOperatorNodeEndsWithoutClosing) {

@@ -563,6 +563,14 @@ terminal, with the typed error code and message (each payload's
   `error` when failed, and `run_event`: `program_run_id`, `occurred_at_ns`,
   `occurred_at_utc_ns` and the event's facts. Severity: INFO, WARN when the run
   failed or stopped.
+- `motion_trigger_answered` — one per motion trigger whose output write was
+  answered after its motion's attempt was recorded; the attempt then shows
+  the trigger fired with a null `outcome`. Sent by the Program runner like
+  the run events above. `run_event` names the motion (`program_run_id`,
+  `node_instance_id`, `node_attempt_id`) and the trigger (`index`, its place
+  in the motion's list). `outcome` is the write's (`succeeded`, `failed`,
+  `unknown`), with its `error` when it has one. Severity: INFO, WARN when it
+  did not succeed.
 - `historian_records_lost` — one WARN row when a run of records that History
   could not take ends, with `lost_count`, `reason_code` and the first and last
   lost time (`first_lost_utc_ns`, `last_lost_utc_ns`). Losses the Program

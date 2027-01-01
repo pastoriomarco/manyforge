@@ -11,6 +11,9 @@ on:
       run:
         description: "'true' when the calling workflow should run its jobs"
         value: ${{ jobs.check.outputs.run }}
+      sha:
+        description: "The dev commit a scheduled run tests; empty for other triggers"
+        value: ${{ jobs.check.outputs.sha }}
 
 jobs:
   check:
@@ -19,6 +22,7 @@ jobs:
     timeout-minutes: 5
     outputs:
       run: ${{ steps.check.outputs.run }}
+      sha: ${{ steps.check.outputs.sha }}
     steps:
       - id: check
         env:
@@ -26,6 +30,7 @@ jobs:
         run: |
           set -euo pipefail
           run=true
+          sha=
           if [ "$GITHUB_EVENT_NAME" = schedule ]; then
             api="repos/$GITHUB_REPOSITORY"
             workflow_id=$(gh api "$api/actions/runs/$GITHUB_RUN_ID" --jq .workflow_id)
@@ -38,3 +43,4 @@ jobs:
             echo "dev at ${sha}; finished runs of this workflow on it: ${tested}; run=${run}"
           fi
           echo "run=${run}" >> "$GITHUB_OUTPUT"
+          echo "sha=${sha}" >> "$GITHUB_OUTPUT"

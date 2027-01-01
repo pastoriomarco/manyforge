@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.14)
-project(manyforge_roboplan VERSION 0.5.1 LANGUAGES CXX)
+project(manyforge_roboplan VERSION 0.5.2 LANGUAGES CXX)
 
 # The package version is checked against the release VERSION by CI.
 set_property(SOURCE src/camera_component_adapter.cpp test/test_camera_component_adapter.cpp
@@ -852,6 +852,7 @@ add_library(manyforge_roboplan_engine_routing STATIC
   src/execution_host_engine_routing.cpp
   src/execution_host_engine_facts.cpp
   src/execution_host_engine_elements.cpp
+  src/execution_host_motion_triggers.cpp
   src/execution_host_simulation_requests.cpp
   src/execution_host_perception.cpp
   src/execution_host_typed_values.cpp

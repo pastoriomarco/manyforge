@@ -153,6 +153,14 @@ controller, the first move follows its exact path to the endpoint and the
 next move starts normally from standstill. Check Runtime and History for the
 reported outcome. A missing controller answer is not a rejection.
 
+A step between the two moves whose **Timing** is **In flow**, such as **Set
+output**, does not prevent the blend. It is sent when the controller accepts
+the joined path, shortly before the robot enters the corner. Several such
+steps are sent in Program order. Without a blend nothing is sent early:
+the first move stops at its target, the steps run, then the next move starts.
+If a step sent this way fails, the next move is already running. It is
+stopped, and Runtime and History name the failed step as the cause.
+
 A competing motion can be admitted while the controller is answering a
 scheduled replacement. Its priority is compared once that answer settles.
 The successor's priority applies if the replacement was accepted, and the
@@ -176,6 +184,33 @@ fails. To let a motion of higher priority take over in every direction, use
 Apply checks the configured lane and Stop settings even before the
 controller connects. It cannot confirm live controller readiness.
 See [Stop settings for blending](../operations/STOP_PROFILES.md#stop-settings-for-blending).
+
+### Setting outputs along a move
+
+**Motion triggers** (`triggers`) on a move set outputs while the robot moves,
+without a separate step. Each one names an output, its value and a point: a
+distance along the TCP path or a time, from the start or the end of the move.
+An output that declares a lag is sent that much earlier. Each trigger fires
+once. The move does not wait for the output's answer.
+
+- **Blended into**: a start point that the blend cuts off fires when the
+  controller accepts the joined path. Set `point_if_not_blended_in` for a
+  different point when the move starts from standstill.
+- **Blending out**: an end point is no longer reached, so the trigger fires when
+  the controller accepts the joined path. Set `point_if_blending_out` to choose
+  a point before the corner. While the controller has not answered yet, a
+  trigger due there waits for the answer.
+- **Order at the corner**: first what the first move had left, then the **In
+  flow** steps between the moves, then what the blend cut off the next move.
+- **Not on the path**: a point beyond the move's length fires at its start.
+- **Stop**: triggers that fired stay done, the others don't fire. When the same
+  move is resumed, only the others fire, and distances from the start include
+  the part already travelled.
+- **Failed write**: the move that is running is stopped, and the move with the
+  trigger fails with `motion_trigger_write_failed`.
+
+History lists every trigger of a move, whether it fired, when and at which
+point.
 
 ## 7. Automatic motion retries
 

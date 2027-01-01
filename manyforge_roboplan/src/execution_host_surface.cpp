@@ -482,6 +482,17 @@ ExecutionCommandSurface::ExecutionCommandSurface(
                 [this](std::uint64_t id, link::P2BlendReasonCode reason, std::string node,
                        std::optional<link::ErrorReason> error_reason) {
                   engine_facts_.BlendNotPossible(id, reason, std::move(node), error_reason);
+                },
+                [this](std::uint64_t id, const core::ExecutionTriggerDue &due, double lag_s) {
+                  engine_facts_.TriggerFired(id, due, lag_s);
+                },
+                [this](std::uint64_t id, std::uint8_t index, link::TriggerOutcome outcome,
+                       std::optional<core::ErrorDTO> error) {
+                  engine_facts_.TriggerResult(id, index, outcome, std::move(error));
+                },
+                [this](engine_elements::LateFailure failure, const std::uint64_t stopped_request_id) {
+                  engine_facts_.LateFailure(failure.request_id, failure.index, std::move(failure.error),
+                                            stopped_request_id);
                 }},
             core::execution_event_change_signal()),
         engine_router_(
@@ -3654,7 +3665,8 @@ ReplyOutcome ExecutionCommandSurface::SetRuntimeScaleControlResponse(
 ReplyOutcome ExecutionCommandSurface::WriteOutputs(
     const std::vector<core::IoSignalId> &signals, const bool manual,
     core::ResourceAddressedExecutionKernel &addressed_kernel,
-    const std::function<SetOutputResult(IIoOutputWriter &, std::stop_token)> &write, const link::Reply type,
+    const std::function<SetOutputResult(IIoOutputWriter &, std::stop_token)> &write,
+    const std::stop_token &admitted, const link::Reply type,
     flatbuffers::FlatBufferBuilder &fbb) const {
   const auto &component_id = signals.front().controllable_component_id.value();
   const auto target = composition_access_.component_runtime
@@ -3707,9 +3719,9 @@ ReplyOutcome ExecutionCommandSurface::WriteOutputs(
     return RefuseKernel(core::MakeError("component_action_unsupported", std::move(details)));
   }
   // OD-330 (a): the write carries the token of the component's Stop epoch
-  // taken with its adapter (`AdapterForEffect`); a write already sent
-  // completes with its real result.
-  const auto written = write(*writer, target.stop);
+  // taken at its admission to its device's line, else with its adapter
+  // (`AdapterForEffect`); a write already sent completes with its real result.
+  const auto written = write(*writer, admitted.stop_possible() ? admitted : target.stop);
   // The write's anomalies are counted by now: the Program's key reads the
   // raised counter before this write's result (the engine publisher keeps
   // hand-offs in call order).
@@ -3728,7 +3740,7 @@ ReplyOutcome ExecutionCommandSurface::WriteOutputs(
 }
 
 ReplyOutcome ExecutionCommandSurface::SetIoOutputResponse(
-    const Command &command, core::ResourceAddressedExecutionKernel &addressed_kernel,
+    const Command &command, core::ResourceAddressedExecutionKernel &addressed_kernel, const std::stop_token admitted,
     flatbuffers::FlatBufferBuilder &fbb) const {
   Require(command.io_output_signal.has_value(), "set I/O output command has no signal");
   const auto &signal = *command.io_output_signal;
@@ -3737,12 +3749,12 @@ ReplyOutcome ExecutionCommandSurface::SetIoOutputResponse(
                         return writer.SetOutput(signal.name, command.io_output_value, stop,
                                                 command.io_write_options);
                       },
-                      link::Reply::set_io_output, fbb);
+                      admitted, link::Reply::set_io_output, fbb);
 }
 
 // OD-432: several outputs of one component in one device command.
 ReplyOutcome ExecutionCommandSurface::SetIoOutputsResponse(
-    const Command &command, core::ResourceAddressedExecutionKernel &addressed_kernel,
+    const Command &command, core::ResourceAddressedExecutionKernel &addressed_kernel, const std::stop_token admitted,
     flatbuffers::FlatBufferBuilder &fbb) const {
   Require(!command.io_outputs.empty(), "set I/O outputs command has no output");
   std::vector<core::IoSignalId> signals;
@@ -3757,7 +3769,7 @@ ReplyOutcome ExecutionCommandSurface::SetIoOutputsResponse(
                       [&](IIoOutputWriter &writer, const std::stop_token stop) {
                         return writer.SetOutputs(writes, stop, command.io_write_options);
                       },
-                      link::Reply::set_io_outputs, fbb);
+                      admitted, link::Reply::set_io_outputs, fbb);
 }
 
 [[nodiscard]] ReplyOutcome
@@ -4925,7 +4937,8 @@ ReplyOutcome ExecutionCommandSurface::ExecuteLogicalProduct(
       const auto result = command.blend_predecessor
           ? kernel->arm_motion(*command.operation, *command.preparation_id,
                                *command.blend_predecessor, command.blend_token)
-          : kernel->execute_with_preparation(*command.operation, command.preparation_id);
+          : kernel->execute_with_preparation(*command.operation, command.preparation_id,
+                                             command.motion_effects);
       if (!result.ok()) {
         ReplyRefusal refusal;
         refusal.error = result.error();
@@ -5962,9 +5975,9 @@ void ExecutionCommandSurface::RunDeferredLane(DeferredLane &lane,
                         pending->command,
                         AtomicResponseCapacity(pending->client.get()), fbb)
               : pending->command.kind == CommandKind::kSetIoOutput
-                  ? SetIoOutputResponse(pending->command, StableKernel(), fbb)
+                  ? SetIoOutputResponse(pending->command, StableKernel(), {}, fbb)
               : pending->command.kind == CommandKind::kSetIoOutputs
-                  ? SetIoOutputsResponse(pending->command, StableKernel(), fbb)
+                  ? SetIoOutputsResponse(pending->command, StableKernel(), {}, fbb)
               : pending->command.kind == CommandKind::kSetRuntimeScaleControl
                   ? SetRuntimeScaleControlResponse(pending->command, StableKernel(), fbb)
                   : DeferredResponse(pending->command,

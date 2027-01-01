@@ -15,7 +15,7 @@
 //     deciding members' edges in first-seen order ("ordered", 145 A); a
 //     subject's fact moves to the tail, never ahead of a frame queued before
 //     the change it shows;
-//   - "queued" facts (F1, F5, F9, F10, F11, F13) and, until decision 157 (iii) is built,
+//   - "queued" facts (F1, F5, F9, F10, F11, F13-F16) and, until decision 157 (iii) is built,
 //     "pending" F4: each change its own frame.
 // What the queue does not give, and this publisher keeps:
 //   - R1: every fact naming a request precedes its result (read again at the
@@ -28,8 +28,7 @@
 //   - dedup: a subject is published only when its encoded value changed.
 // The publisher's own coalescing (one send per subject per iteration) and its
 // FIFO of `accepted` frames and element events are gone: `accepted` goes to
-// EngineLinkReceiver::Send from its producer; the never-built facts (F2,
-// F14-F16) are not produced (OD-491).
+// EngineLinkReceiver::Send from its producer; F2 is not produced.
 //
 // Facts are published by exception (OD-456). A change to a fact's source
 // marks the kind it changed (`core::execution_fact_marks()`): a Kernel
@@ -70,8 +69,8 @@
 // Deployment's). An index is reused only when the link holds no fact of it
 // (`SubjectPending`). "Queued" facts take frame slots: F5's are added at
 // construction (FactEdgeCapacity(stop_record) per Stop-ring record), the
-// per-request F1/F9/F10/F11/F13 ones per route at a run's open (RunFrameSlots, added by
-// the elements through FactHooks::add_frame_slots).
+// per-request F1/F9/F10/F11/F13-F16 ones per route at a run's open
+// (RunFrameSlots, added by the elements through FactHooks::add_frame_slots).
 //
 // Rules (AGENTS.md, "Concurrency and real-time rules"):
 // - One mutex guards the hand-off queue only: a push or a swap, memory only,
@@ -87,6 +86,7 @@
 //   (the Kernel's read API returns values).
 
 #include <manyforge_core/execution_event_change_signal.hpp>
+#include <manyforge_core/ports/iexecution_port.hpp>
 #include <manyforge_core/resource_addressed_execution_kernel.hpp>
 #include <manyforge_core/stop_state.hpp>
 #include <manyforge_core/types/io_rule_state.hpp>
@@ -124,15 +124,35 @@ using link::L1Fact;
 
 /// Frame slots one route may need for its request's "queued" facts beyond
 /// its `accepted` and `result`: a route carries a watch, a planning job,
-/// a preparation, or an arm. An arm can announce readiness and exact-stop
-/// disposition at most once each, and report a terminal miss once.
+/// a preparation, an arm, or an effect sent at a blend. An arm can announce
+/// readiness and exact-stop disposition at most once each, and report a
+/// terminal miss once. A motion, armed or not, has up to 8 triggers, each
+/// fired once, answered once and failing late once; an effect can fail late
+/// once.
 inline constexpr std::size_t kQueuedFactFramesPerRoute = std::max({
     link::catalog::FactEdgeCapacity(L1Fact::watch_matched, 0U),
     link::catalog::FactEdgeCapacity(L1Fact::job, 0U),
     link::catalog::FactEdgeCapacity(L1Fact::preparation_discarded, 0U),
     link::catalog::FactEdgeCapacity(L1Fact::blend_status, 0U) +
-        link::catalog::FactEdgeCapacity(L1Fact::blend_not_possible, 0U),
+        link::catalog::FactEdgeCapacity(L1Fact::blend_not_possible, 0U) +
+        static_cast<std::uint32_t>(core::kExecutionMaxMotionTriggers) *
+            (link::catalog::FactEdgeCapacity(L1Fact::trigger_fired, 0U) +
+             link::catalog::FactEdgeCapacity(L1Fact::trigger_result, 0U) +
+             link::catalog::FactEdgeCapacity(L1Fact::late_failure, 0U)),
+    link::catalog::FactEdgeCapacity(L1Fact::late_failure, 0U),
 });
+
+/// The point a trigger fired at, as the link names it.
+[[nodiscard]] constexpr link::TriggerPointUsed TriggerPointUsedOf(const core::ExecutionTriggerPointUsed used) noexcept {
+  switch (used) {
+    case core::ExecutionTriggerPointUsed::kPoint: break;
+    case core::ExecutionTriggerPointUsed::kIfNotBlendedIn: return link::TriggerPointUsed::point_if_not_blended_in;
+    case core::ExecutionTriggerPointUsed::kIfBlendingOut: return link::TriggerPointUsed::point_if_blending_out;
+    case core::ExecutionTriggerPointUsed::kAtCommit: return link::TriggerPointUsed::at_commit;
+    case core::ExecutionTriggerPointUsed::kAtStart: return link::TriggerPointUsed::at_start;
+  }
+  return link::TriggerPointUsed::point;
+}
 
 /// R4, C17: the link's frame slots of a run's routes (`open_run`
 /// `route_capacity`: its leaves', its Stops' at their structural maximum and
@@ -368,6 +388,18 @@ class EngineFactPublisher {
   void BlendNotPossible(std::uint64_t request_id, link::P2BlendReasonCode reason,
                         std::string node_instance_id,
                         std::optional<link::ErrorReason> error_reason = std::nullopt);
+  /// F14: a trigger of the motion's request fired; before the motion's result.
+  void TriggerFired(std::uint64_t request_id, const core::ExecutionTriggerDue &due, double lag_s);
+  /// F15: the answer of a trigger's write that the motion's result does not
+  /// list; after that result.
+  void TriggerResult(std::uint64_t request_id, std::uint8_t index, link::TriggerOutcome outcome,
+                     std::optional<core::ErrorDTO> error);
+  /// F16: an effect (`index` null) or a motion's trigger failed after the
+  /// motion went on; `stopped_request_id` is the motion stopped for it, 0 for
+  /// none. Published in the hand-off order, so after the failed answer and
+  /// before the stopped motion's result.
+  void LateFailure(std::uint64_t request_id, std::optional<std::uint8_t> index, core::ErrorDTO error,
+                   std::uint64_t stopped_request_id);
   /// O20: a baseline frame of the run was refused `bb_source_not_ready`
   /// (before that refusal's hand-off). The ready fact is published once, on
   /// the first read whose probe answers ready, with subject {program_run_id};
@@ -439,6 +471,23 @@ class EngineFactPublisher {
     std::string node_instance_id;
     std::optional<link::ErrorReason> error_reason;
   };
+  struct TriggerFiredEntry {
+    std::uint64_t request_id;
+    core::ExecutionTriggerDue due;
+    double lag_s;
+  };
+  struct TriggerResultEntry {
+    std::uint64_t request_id;
+    std::uint8_t index;
+    link::TriggerOutcome outcome;
+    std::optional<core::ErrorDTO> error;
+  };
+  struct LateFailureEntry {
+    std::uint64_t request_id;
+    std::optional<std::uint8_t> index;
+    core::ErrorDTO error;
+    std::uint64_t stopped_request_id;
+  };
   struct PendingSourceEntry {
     std::uint64_t program_run_id;
     ReadyProbe probe;
@@ -461,7 +510,8 @@ class EngineFactPublisher {
     std::function<bool(std::string)> answer;
   };
   using Entry = std::variant<ResultEntry, BindOperationEntry, BindWatchEntry, BindJobEntry,
-                             PreparationDiscardedEntry, BlendStatusEntry, BlendNotPossibleEntry, PendingSourceEntry,
+                             PreparationDiscardedEntry, BlendStatusEntry, BlendNotPossibleEntry, LateFailureEntry,
+                             PendingSourceEntry, TriggerFiredEntry, TriggerResultEntry,
                              OpenRunEntry, CloseRunEntry, ReleaseSlotsEntry, ChangeEntry, ResyncEntry,
                              CurrentFactsEntry>;
   /// The mark kind whose read holds `fact`'s current value.

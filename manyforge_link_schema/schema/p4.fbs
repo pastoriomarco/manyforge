@@ -98,8 +98,8 @@ table P4NodeAttempt {
   /// Absent before resolution and from flight-recorder copies.
   resolved_inputs:P4ResolvedInputs (omittable);
   /// A motion's triggers, every one fired or not (D35); the answers still
-  /// outstanding when the attempt is recorded are null here and arrive in
-  /// `trigger_answers`. Omitted for a node with no triggers.
+  /// outstanding when the attempt is recorded are null here and arrive as
+  /// `motion_trigger_answered` run events. Omitted for a node with no triggers.
   triggers:[TriggerEntry] (omittable, capacity: 8);
   /// The node instance whose motion joined this motion's blend (B of the
   /// blend A to B); absent when none did. The attempt batch carries it; the
@@ -113,17 +113,14 @@ table P4NodeAttempt {
   applied_model:P4AppliedModel (omittable);
 }
 
-/// The answer of a trigger's output write that arrived after its motion's
-/// attempt was recorded (D35: a committed row is never changed). The Manager
-/// completes the motion's trigger entry from it.
+/// Retired: a late trigger answer is the run event `motion_trigger_answered`.
 table P4TriggerAnswer {
-  program_run_id:ulong;
-  node_instance_id:string (required, capacity: "identity");
-  node_attempt_id:ulong;
-  /// The trigger's index in the motion's list.
-  index:ulong;
-  outcome:TriggerOutcome;
-  error:LinkError (nullable);
+  program_run_id:ulong (deprecated);
+  node_instance_id:string (deprecated);
+  node_attempt_id:ulong (deprecated);
+  index:ulong (deprecated);
+  outcome:TriggerOutcome (deprecated);
+  error:LinkError (deprecated);
 }
 
 /// `lost_since_last_batch` (records_writer.cpp:203-210): the
@@ -138,8 +135,8 @@ table P4BatchLoss {
 
 /// `outcome` (HR:395 [a-z_]{1,64}): `started` (cycle_owner.cpp:1002),
 /// the run's end state (cycle_owner.cpp:1762-1763), `recorded` (an audit
-/// event, run_owner.cpp:3497).
-enum P4RunEventOutcome : ubyte { started, stopped, succeeded, failed, recorded }
+/// event, run_owner.cpp:3497); a trigger write's own outcome, `unknown` included.
+enum P4RunEventOutcome : ubyte { started, stopped, succeeded, failed, recorded, unknown }
 
 /// program_run_started (cycle_owner.cpp:989-1003): each member only when it
 /// is text.
@@ -230,6 +227,16 @@ table P4BlendNotPossible {
   join_allowed:double = null (omittable);
 }
 
+/// A motion trigger's output write answered after its motion's attempt was
+/// recorded (D35: a committed row is never changed). `outcome` and `error`
+/// are the write's.
+table P4MotionTriggerAnswered {
+  node_instance_id:string (required, capacity: "identity");
+  node_attempt_id:ulong;
+  /// The trigger's index in the motion's list.
+  index:ulong;
+}
+
 /// The run event by `event` (HR:394 [a-z0-9_]{1,64}; I-134). The facts are
 /// at most 29 members (HR:20, 401-402).
 union P4RunEventFacts {
@@ -243,7 +250,8 @@ union P4RunEventFacts {
   program_node_mock_simulation:P4AuditMockSimulation,
   program_runtime_controls_reset:P4AuditRuntimeControlsReset,
   program_node_retry:P4AuditNodeRetry,
-  blend_not_possible:P4BlendNotPossible
+  blend_not_possible:P4BlendNotPossible,
+  motion_trigger_answered:P4MotionTriggerAnswered
 }
 
 /// One run event: exactly 7 members (RunEventRecord HR:391-417, I-134).
@@ -255,7 +263,8 @@ table P4RunEvent {
   occurred_at_utc_ns:long;
   /// program_run_finished of a failed run only (its typed error, producer
   /// cleared, cycle_owner.cpp:1757-1761; OD-511 (c)); blend_not_possible: the
-  /// joined path's refusal, or why the next motion could not be planned.
+  /// joined path's refusal, or why the next motion could not be planned;
+  /// motion_trigger_answered: why the write did not succeed.
   error:LinkError (nullable);
   /// JSON: `event` (a member of the JSON only, beside `facts`) is the value's
   /// name, `facts` its table: today's stored run-event row (OD-470 (be) 107).
@@ -273,8 +282,7 @@ table P4NodeAttemptBatch {
   /// Not read by the Manager (I-132).
   application_start_id:string (required);
   attempts:[P4NodeAttempt] (required);
-  /// Late answers of trigger writes (phase 5), in arrival order.
-  trigger_answers:[P4TriggerAnswer] (omittable, capacity: 64);
+  trigger_answers:[P4TriggerAnswer] (deprecated);
   /// Carried forward when the batch fails (records_writer.cpp:223-226).
   lost_since_last_batch:P4BatchLoss (nullable);
   run_events:[P4RunEvent] (required);

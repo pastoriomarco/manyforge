@@ -52,6 +52,7 @@
 #include <string_view>
 #include <utility>
 #include <variant>
+#include <vector>
 
 namespace manyforge::engine_link {
 struct SelectionAnswer;
@@ -92,6 +93,8 @@ struct RoutedRequest {
   ReceivedRequest request;
   ElementKey element;
   const CatalogRow *row{nullptr};
+  /// An output write's: `Handlers::write_stop` at its admission.
+  std::stop_token write_stop{};
   [[nodiscard]] const link::L1RequestFrame &frame() const noexcept { return *request.l1(); }
 };
 
@@ -165,9 +168,8 @@ inline constexpr std::size_t kRunScopeRequests = 12U;
 /// Requests outside a run (`program_run_id` null), per element.
 inline constexpr std::size_t kOutsideRunOutstanding = kOutstandingPerAddressingNode;
 
-/// What the captured Program does not carry yet: Program v5's
-/// `look_ahead_motions` and triggers (contract §7).
-// TODO(S2.3): fill from the Program v5 capture.
+/// What the captured Program does not carry yet: its `look_ahead_motions`
+/// (contract §7).
 struct CapacityInputs {
   std::uint32_t look_ahead_motions{};
 };
@@ -202,6 +204,10 @@ struct RunCapacities {
 // The router
 
 class EngineRequestRouter;
+class Reservation;
+/// The answers of a reservation's requests, held until it is published;
+/// defined in the source.
+struct HeldAnswers;
 /// The router's shared state (its tables, queues and workers); defined in
 /// the source.
 struct RouterState;
@@ -249,6 +255,7 @@ class Reply final {
 
  private:
   friend class EngineRequestRouter;
+  friend class Reservation;
   Reply(std::shared_ptr<RouterState> state, std::uint64_t request_id, ReplyTicket ticket)
       : state_(std::move(state)), request_id_(request_id), ticket_(std::move(ticket)) {}
   void Release();
@@ -256,8 +263,43 @@ class Reply final {
   std::shared_ptr<RouterState> state_;
   std::uint64_t request_id_{};
   ReplyTicket ticket_;
+  /// A reserved request's answers go through these; null: straight out.
+  std::shared_ptr<HeldAnswers> held_;
   bool counted_{};
   bool finished_{};
+};
+
+/// Told of each result of a reservation's requests (its request id and the
+/// encoded frame), after the frame was handed to the link. The thread that
+/// answered, or `Reservation::Publish`'s.
+using AnsweredFn = std::function<void(std::uint64_t request_id, const std::string &result_frame)>;
+
+/// Requests, or one device write, admitted ahead of the event that sends them:
+/// their capacity is taken and their lines run, so sending them cannot be
+/// refused.
+class Reservation final {
+ public:
+  struct Items;
+  Reservation(std::shared_ptr<RouterState> state, std::unique_ptr<Items> items) noexcept;
+  /// `Release()`.
+  ~Reservation();
+  Reservation(const Reservation &) = delete;
+  Reservation &operator=(const Reservation &) = delete;
+
+  /// Starts every request in the reserved order, as its arrival would: into
+  /// its element's line or the pool, or handled on this thread. Their answers
+  /// are held. Not under a lock, never in a callback. Repeating it, or calling
+  /// it after `Release`, does nothing.
+  void Commit();
+  /// After `Commit`: the answers held so far go out in the order they were
+  /// given, later ones at once. Not under a lock.
+  void Publish();
+  /// Without a `Commit`: nothing is sent and the capacity returns.
+  void Release() noexcept;
+
+ private:
+  std::shared_ptr<RouterState> state_;
+  std::unique_ptr<Items> items_;
 };
 
 class EngineRequestRouter final {
@@ -292,6 +334,10 @@ class EngineRequestRouter final {
     /// result comes later through the kept `Reply`). `stop` is requested by
     /// `StopInFlight`.
     std::function<void(RoutedRequest, Reply, std::stop_token stop)> pool;
+    /// When an output write to `device` is admitted or reserved, on that
+    /// thread: requested by the next Stop that covers the device, so a write
+    /// still waiting on the line is not sent after it. Memory only.
+    std::function<std::stop_token(const std::string &device)> write_stop{};
   };
 
   EngineRequestRouter(Sink sink, Handlers handlers, std::size_t pool_workers);
@@ -336,9 +382,18 @@ class EngineRequestRouter final {
   /// unrun). The port keeps only the router's shared state alive.
   [[nodiscard]] std::shared_ptr<core::IPlanningPool> PlanningPool() const;
 
+  /// Admits `requests` together, to be sent by the reservation: each is
+  /// counted, queued and answered as if it had arrived on the link. The
+  /// refusal of one refuses all, and nothing stays counted.
+  [[nodiscard]] std::variant<std::shared_ptr<Reservation>, Refusal> Reserve(
+      std::vector<RoutedRequest> requests, AnsweredFn answered);
+  /// The same for one device write (EnqueueDeviceWrite), sent by `Commit`.
+  [[nodiscard]] std::variant<std::shared_ptr<Reservation>, Refusal> ReserveDeviceWrite(
+      const std::string &device_component_id, std::optional<std::uint64_t> program_run_id,
+      std::string writer, std::function<void()> write);
+
   /// An element's own write entering a device's line: a pneumatic gripper's
-  /// valve, a trigger at its fire time, an armed effect at a commit
-  /// (S1.7, S4.3). Counted per `writer` under O10 like a link write, no
+  /// valve. Counted per `writer` under O10 like a link write, no
   /// link capacity. `write` runs on the device's worker. A third outstanding
   /// write of one writer is refused `io_device_stalled` (returned) and the
   /// device counts as stalled.
@@ -347,6 +402,9 @@ class EngineRequestRouter final {
       std::string writer, std::function<void()> write);
 
  private:
+  static std::variant<std::shared_ptr<Reservation>, Refusal> Admit(
+      const std::shared_ptr<RouterState> &state, std::unique_ptr<Reservation::Items> items);
+
   std::shared_ptr<RouterState> state_;
 };
 

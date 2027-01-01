@@ -1144,6 +1144,8 @@ RunOwner::NodeRecovery RunOwner::RecoveryFor(const std::string &node, const std:
   const NodeRecord *record = Node(node);
   if (record == nullptr || !record->request.has_value() || record->cancelled)
     return out;  // a node the tree ended has nothing to recover (D4)
+  if (!record->active && StoppedForLateFailure(*record))
+    return out;  // it closed its operation as it ended
   std::string &blocked = out.blocked;
   if (!record->hold.has_value()) {
     const NodeStopFacts facts = FactsOf(node, *record);
@@ -3163,6 +3165,14 @@ bool RunOwner::EndsByItsResult(const NodeRecord &record) {
   return result->outcome() == link::MotionOutcome::preempted || result->outcome() == link::MotionOutcome::superseded;
 }
 
+bool RunOwner::StoppedForLateFailure(const NodeRecord &record) const {
+  const link::SubmitResult *result = record.rows.submit_result.get();
+  return (result != nullptr && result->outcome() == link::MotionOutcome::stopped_by_earlier_failure) ||
+         std::any_of(late_failures_.begin(), late_failures_.end(), [&](const LateFailure &entry) {
+           return entry.stopped_request_id == record.request->request_id;
+         });
+}
+
 void RunOwner::RecordStops() {
   // M6: a node's outcome follows its record, the scope and RunEnding(): the
   // nodes marked since the last visit, and every Stop candidate when the
@@ -3188,6 +3198,8 @@ void RunOwner::RecordStops() {
     NodeRecord &record = *records_[stop_visit_[at]];
     if (!record.request.has_value() || record.cancelled)
       continue;  // D4/E4: a node the tree ended shows only its result
+    if (StoppedForLateFailure(record))
+      continue;  // the causing node fails in its place: nothing to resume
     const NodeStopFacts facts = FactsOf(node, record);
     // An ended node is judged too while its interruption is not recorded:
     // its F4 usually follows the result that ended it (its route is kept).
@@ -3219,6 +3231,12 @@ void RunOwner::RecordStops() {
       continue;  // undecided until its participants' stops ended
     if (outcome.kind == StopOutcomeKind::kFail && record.request_type == link::L1Request::target_submit &&
         EndsByItsResult(record))
+      continue;
+    // The Kernel classes the host's Stop for an earlier failure as an
+    // operator's. Without a Stop holding the node, its result tells them
+    // apart; its arrival runs this again.
+    if (outcome.kind == StopOutcomeKind::kHoldIntervention && !held && record.active &&
+        record.request_type == link::L1Request::target_submit && record.rows.submit_result.get() == nullptr)
       continue;
     const std::int64_t event =
         facts.snapshot.has_value() && facts.snapshot->stop_event_id.has_value()
@@ -3706,6 +3724,7 @@ void RunOwner::OnRequestSent(const NodeAttempt &attempt, const RequestRef reques
     ReleaseRouteIfDone(attempt.node_instance_id, *record->request);
   }
   record->request = request;
+  record->late_triggers = 0U;
   record->request_row = row;
   record->request_type = link::L1Request::NONE;
   record->has_element = false;
@@ -3819,6 +3838,19 @@ void RunOwner::OnLeafFinished(const NodeAttempt &attempt, const LeafEnd end,
   // hold: `held`, its attempt `stopped` when it runs again (OD-448).
   const bool pneumatic_held = !ended_by_parent && end == LeafEnd::kInterrupted &&
                               PneumaticHeld(attempt.node_instance_id, *record);
+  if (record->trigger_count != 0U) {
+    // The tree verdict decides, not the submit outcome (preempted_result
+    // can mean success). A stopped motion held for Resume hasn't failed
+    // its parent. A failed trigger must supersede that Resume.
+    NodeSpec spec;
+    spec.node_instance_id = attempt.node_instance_id;
+    const bool eligible = !ended_by_parent &&
+        (end == LeafEnd::kSucceeded || (end == LeafEnd::kInterrupted && Held(spec)));
+    if (!eligible) record->trigger_failure.reset();
+    for (LateAnswer &late : late_answers_)
+      if (!late.effect && late.attempt == attempt)
+        late.passed = eligible && !record->trigger_failure.has_value();
+  }
   record->active = false;
   if (end != LeafEnd::kSucceeded || ended_by_parent)
     for (auto &[robot, prep] : preparations_)
@@ -3990,16 +4022,14 @@ void RunOwner::RecordAttempt(const NodeAttempt &attempt, const LeafEnd end,
                              AttemptInputs *instant_inputs) {
   // runtime.py `_attempt_result` and `_NodeAttemptHistory._close`, with v3's
   // members (contract §7): one entry per attempt, at its end.
-  if (setup_.history == nullptr) {
-    // No History: a motion's later trigger answers have nothing to complete.
-    if (record.request.has_value())
-      if (LateAnswer *late = LateAnswerOf(*record.request); late != nullptr && !late->effect && late->attempt == attempt) {
-        late->recorded = true;
-        late->early = {};
-        SettleLateAnswer(*late);
-      }
+  // Every submit of an automatic retry shares this record. Completed
+  // answers are already merged; outstanding ones follow it as F15.
+  if (record.trigger_count != 0U)
+    for (LateAnswer &late : late_answers_)
+      if (!late.effect && late.attempt == attempt)
+        late.recorded = true;
+  if (setup_.history == nullptr)
     return;
-  }
   // program_runtime.py `_SCENE_OPERATIONS`.
   static const std::map<std::string, std::string, std::less<>> kSceneOperations{
       {"scene.add_object", "add_object"},
@@ -4083,41 +4113,10 @@ void RunOwner::RecordAttempt(const NodeAttempt &attempt, const LeafEnd end,
                        : *ended_by == link::MotionEndedBy::commit    ? link::P4AttemptEndedBy::commit
                        : *ended_by == link::MotionEndedBy::condition ? link::P4AttemptEndedBy::condition
                                                                      : link::P4AttemptEndedBy::end_reached;
-    // v5 (D35): every trigger of the motion, fired or not, as its result
-    // lists them; an answer that came after the result and before this
-    // record (a held attempt) is merged in, the later ones follow as
-    // `trigger_answers` (KeepTriggerAnswers, OnTriggerResult).
-    if (const auto *triggers = result->triggers()) {
-      LateAnswer *late = record.request.has_value() ? LateAnswerOf(*record.request) : nullptr;
-      if (late != nullptr && (late->effect || late->attempt != attempt))
-        late = nullptr;
-      for (const link::TriggerEntry *entry : *triggers) {
-        if (facts.trigger_count == kMaxAttemptTriggers)
-          break;  // the schema's bound (8): the row was admitted within it
-        TriggerRecord &trigger = facts.triggers[facts.trigger_count++];
-        trigger.index = entry->index();
-        trigger.fired = entry->fired();
-        trigger.fired_at_ns = OptionalOf(entry->fired_at_ns());
-        trigger.point_used = OptionalOf(entry->point_used());
-        trigger.lag_s = OptionalOf(entry->lag_s());
-        trigger.fired_at_start_by_lag = OptionalOf(entry->fired_at_start_by_lag());
-        if (const auto outcome = entry->outcome(); outcome.has_value()) {
-          TriggerAnswer answer{*outcome, std::nullopt};
-          if (entry->error() != nullptr)
-            answer.error = TypedError::CopyOf(*entry->error());
-          trigger.answer = std::move(answer);
-        } else if (late != nullptr && entry->index() < kMaxMotionTriggers && late->early[entry->index()]) {
-          trigger.answer = std::move(*late->early[entry->index()]);
-          late->early[entry->index()].reset();
-        }
-      }
-      if (late != nullptr) {
-        late->recorded = true;
-        // Settled once this record is submitted (below): its later answers
-        // name a recorded attempt.
-      }
-    }
   }
+  facts.trigger_count = record.trigger_count;
+  for (std::size_t i = 0U; i < facts.trigger_count; ++i)
+    facts.triggers[i] = std::move(record.triggers[i]);
   if (const auto operation = kSceneOperations.find(leaf.node_id); operation != kSceneOperations.end())
     facts.scene_operation = operation->second;
   // OD-505 (71): the deciding F4, typed: the row a recorded Stop's hold was
@@ -4131,9 +4130,6 @@ void RunOwner::RecordAttempt(const NodeAttempt &attempt, const LeafEnd end,
     facts.assessment.Keep(std::string_view(reinterpret_cast<const char *>(deciding.bytes().data()), deciding.bytes().size()),
                           deciding.get());
   setup_.history->AttemptFinished(std::move(facts), instant, instant_inputs);
-  if (record.request.has_value())
-    if (LateAnswer *late = LateAnswerOf(*record.request); late != nullptr && !late->effect && late->recorded)
-      SettleLateAnswer(*late);
 }
 
 void RunOwner::EnterFailurePause(const std::string &node, const NodeFailure &failure) {
@@ -5972,15 +5968,42 @@ bool RunOwner::OnLateAnswerFrame(const LinkFrame &frame) {
   return true;
 }
 
-void RunOwner::KeepTriggerAnswers(const NodeRecord &record, const link::SubmitResult &result) {
+void RunOwner::KeepTriggerAnswers(NodeRecord &record, const link::SubmitResult &result) {
   const auto *triggers = result.triggers();
   if (triggers == nullptr || !record.request.has_value())
     return;
   std::uint8_t pending = 0U;
-  for (const link::TriggerEntry *entry : *triggers)
-    if (entry->fired() && !entry->outcome().has_value() && entry->index() < kMaxMotionTriggers)
-      pending |= static_cast<std::uint8_t>(1U << entry->index());
-  if (pending == 0U)
+  std::uint8_t failure_follows = 0U;
+  for (const link::TriggerEntry *entry : *triggers) {
+    const auto index = entry->index();
+    if (index >= kMaxMotionTriggers) continue;
+    // The list is indexed by the authored trigger. Re-submission can
+    // extend it with newly fired rows, never erase a previous answer.
+    const auto first = record.triggers.begin();
+    const auto last = first + record.trigger_count;
+    auto row = std::find_if(first, last, [&](const TriggerRecord &item) { return item.index == index; });
+    if (row == last) {
+      ++record.trigger_count;
+      row->index = index;
+    }
+    if (!entry->fired() || row->fired) continue;
+    row->fired = true;
+    row->fired_at_ns = OptionalOf(entry->fired_at_ns());
+    row->point_used = OptionalOf(entry->point_used());
+    row->lag_s = OptionalOf(entry->lag_s());
+    row->fired_at_start_by_lag = OptionalOf(entry->fired_at_start_by_lag());
+    const auto bit = static_cast<std::uint8_t>(1U << index);
+    if (const auto outcome = entry->outcome(); outcome.has_value()) {
+      row->answer = TriggerAnswer{*outcome, std::nullopt};
+      if (entry->error() != nullptr)
+        row->answer->error = TypedError::CopyOf(*entry->error());
+      if (*outcome != link::TriggerOutcome::succeeded && (record.late_triggers & bit) == 0U)
+        failure_follows |= bit;
+    } else {
+      pending |= bit;
+    }
+  }
+  if (pending == 0U && !failure_follows)
     return;
   // D35: the answers follow the result (F15); the route stays until they
   // and any late failure (F16, R5) arrived (BookkeepingPending).
@@ -5988,6 +6011,7 @@ void RunOwner::KeepTriggerAnswers(const NodeRecord &record, const link::SubmitRe
   late.request = *record.request;
   late.attempt = NodeAttempt{setup_.program_run_id, *ids_[record.slot], record.attempt, image_of_slot_[record.slot]};
   late.pending = pending;
+  late.failure_follows = failure_follows;
   late_answers_.push_back(std::move(late));
 }
 
@@ -6002,11 +6026,17 @@ void RunOwner::OnTriggerResult(const link::TriggerResultFact &fact) {
   if (const link::LinkError *error = fact.value()->error())
     answer.error = TypedError::CopyOf(*error);
   // R5: a write that did not succeed is a late failure; F16 follows.
-  late->failure_follows = late->failure_follows || answer.outcome != link::TriggerOutcome::succeeded;
-  if (!late->recorded)
-    late->early[index] = std::move(answer);
-  else if (setup_.history != nullptr)
-    setup_.history->TriggerAnswered(TriggerAnswerFacts{late->attempt, index, std::move(answer)});
+  if (answer.outcome != link::TriggerOutcome::succeeded)
+    late->failure_follows |= static_cast<std::uint8_t>(1U << index);
+  if (!late->recorded) {
+    NodeRecord &record = *Node(late->attempt);
+    for (std::size_t i = 0U; i < record.trigger_count; ++i)
+      if (record.triggers[i].index == index) {
+        record.triggers[i].answer = std::move(answer);
+        break;
+      }
+  } else if (setup_.history != nullptr)
+    setup_.history->TriggerAnswered(late->attempt, index, std::move(answer));
   SettleLateAnswer(*late);
 }
 
@@ -6014,27 +6044,76 @@ void RunOwner::OnLateFailure(const link::LateFailureFact &fact) {
   NodeFailure failure = TypedError::CopyOf(*fact.value()->error());
   const RequestRef subject{LinkId::kExecutionHost, fact.subject()->request_id()};
   const RequestRef stopped{LinkId::kExecutionHost, fact.value()->stopped_request_id()};
+  // Apply the failure once per attempt, even if several of its writes fail. Keep
+  // every request routed for its remaining answers and failures.
+  LateAnswer *source = LateAnswerOf(subject);
+  const bool apply = source != nullptr && (source->effect || source->passed);
+  if (source != nullptr && !source->effect) {
+    const auto index = fact.subject()->index();
+    if (!index.has_value() || *index >= kMaxMotionTriggers) return;
+    source->failure_follows &= static_cast<std::uint8_t>(~(1U << *index));
+    if (source->passed)
+      for (LateAnswer &other : late_answers_)
+        if (!other.effect && other.attempt == source->attempt)
+          other.passed = false;
+  }
   const auto running = request_nodes_.find(stopped);
   const NodeRecord *holder = running != request_nodes_.end() ? std::as_const(*this).Node(running->second) : nullptr;
   if (holder != nullptr && holder->active && holder->request == std::optional<RequestRef>(stopped)) {
-    // D33: kept until the stopped motion's result, which names the cause.
-    late_failures_.push_back(LateFailure{stopped.request_id, std::move(failure)});
-  } else if (const LateAnswer *late = LateAnswerOf(subject); late != nullptr) {
+    if (const auto index = fact.subject()->index(); subject == stopped && index.has_value() && *index < kMaxMotionTriggers) {
+      auto &own = Node(running->second)->late_triggers;
+      own = static_cast<std::uint8_t>(own | (1U << *index));
+    }
+    // D33: kept until the stopped motion's result, which names the cause:
+    // the first one, when several failed.
+    if (std::none_of(late_failures_.begin(), late_failures_.end(),
+                     [&](const LateFailure &entry) { return entry.stopped_request_id == stopped.request_id; }))
+      late_failures_.push_back(LateFailure{stopped.request_id, std::move(failure)});
+    if (holder->hold.has_value()) {
+      // An operator Stop landed on the motion the failure had stopped: it is
+      // not resumed, the causing node fails in its place.
+      NodeRecord &record = *Node(running->second);
+      record.hold.reset();
+      record.offer_id = 0U;
+      record.status = "running";
+      run_->HoldsChanged();
+      UpdateInterventionState();
+      Changed();
+    }
+  } else if (apply) {
     // OD-621 (1): no motion was stopped for it (its motion had stopped
     // exactly, or none runs). The cause fails in its place at once: the run
     // ends what its branch runs (Run::FailLate). After the tree's end (the
     // run waits for its owed answers, OD-621 (3)) it fails the run.
-    const NodeAttempt cause = late->attempt;
+    const NodeAttempt cause = source->attempt;
     FailInPlace(cause, failure);
     if (tree_end_.has_value())
       late_failed_at_end_ = true;
     else
       run_->FailLate(cause.node_instance_id, cause.node_attempt_id);
+  } else if (source != nullptr) {
+    // The result may already be on the link while its leaf still has to
+    // decide (including automatic retries). Keep the first cause until
+    // then. A failure already taken by the parent only completes History.
+    NodeRecord &record = *Node(source->attempt);
+    if (record.active && record.attempt == source->attempt.node_attempt_id && !record.trigger_failure)
+      record.trigger_failure = std::move(failure);
   }
   if (LateAnswer *late = LateAnswerOf(subject)) {
-    late->failure_follows = false;
+    if (late->effect) late->failure_follows = 0U;
     SettleLateAnswer(*late);
   }
+}
+
+bool RunOwner::TakeTriggerFailure(const NodeAttempt &attempt) {
+  const NodeRecord *record = std::as_const(*this).Node(attempt);
+  if (record == nullptr || !record->trigger_failure || record->attempt != attempt.node_attempt_id)
+    return false;
+  auto &pending = Node(attempt)->trigger_failure;
+  NodeFailure failure = std::move(*pending);
+  pending.reset();
+  FailInPlace(attempt, failure);
+  return true;
 }
 
 void RunOwner::RecordGapEffect(LateAnswer &late) {
@@ -6050,7 +6129,7 @@ void RunOwner::RecordGapEffect(LateAnswer &late) {
 
 void RunOwner::SettleLateAnswer(LateAnswer &late) {
   const bool done = late.effect ? late.recorded && late.answer.has_value() && !late.failure_follows
-                                : late.recorded && late.pending == 0U && !late.failure_follows;
+                                : late.pending == 0U && !late.failure_follows;
   if (!done)
     return;
   const RequestRef request = late.request;
@@ -6099,6 +6178,14 @@ void RunOwner::FailInPlace(const NodeAttempt &attempt, const NodeFailure &failur
   // once the tree has ended (OD-621 (3)).
   const auto &cause = attempt.node_instance_id;
   NodeRecord *record = Node(cause);
+  const bool held_cause = record->held_attempt && record->held_attempt->attempt == attempt;
+  if (held_cause) {
+    // The trigger failed while its motion was held. End the interrupted
+    // attempt now, retaining the Stop assessment for RecoveryFor. Resume
+    // must retire the stopped operation even though the tree moved on.
+    RecordAttempt(attempt, LeafEnd::kInterrupted, &ProgramNodeInterrupted(), *record);
+    record->held_attempt.reset();
+  }
   if (setup_.leaves.at(cause).motion && state_ != RunState::kStopping)
     Audit(AuditEvent::MotionFailed{cause, attempt.node_attempt_id, std::nullopt, failure,
                                    std::nullopt, std::nullopt});
@@ -6107,6 +6194,12 @@ void RunOwner::FailInPlace(const NodeAttempt &attempt, const NodeFailure &failur
   if (setup_.leaves.at(cause).recovery_policy == RecoveryPolicy::kPauseForOperator &&
       state_ != RunState::kStopping && !tree_end_.has_value() && run_->CauseFailsItself(cause))
     EnterFailurePause(cause, failure);
+  else if (held_cause && preparation_factory_ != nullptr) {
+    // The parent takes the held motion's failure now. A Retry
+    // decorator starts afresh. An operator Retry above keeps progress.
+    if (NodeCarry *carry = preparation_factory_->CarryOf(cause))
+      carry->triggers.Reset();
+  }
   Changed();
 }
 

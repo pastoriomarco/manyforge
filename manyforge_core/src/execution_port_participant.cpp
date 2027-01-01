@@ -298,6 +298,7 @@ struct ExecutionPortParticipant::Execution {
   /// Original-path cursor retained at the end (continuation).
   std::optional<double> stopped_cursor_s;
   double cursor_s{0.0};
+  MotionTriggers triggers;
   // Same existing Stop join clock mapping, without a second progress authority.
   StopReplacementCursorMapDTO delivery_clock{};
 
@@ -350,6 +351,11 @@ struct ExecutionPortParticipant::Replacement {
   double source_cursor_s{};
   double divergence_cursor_s{};
   std::optional<double> blend_cut_s;
+  /// The path time that decided when this blend was sent: an alternative
+  /// trigger point up to here is reached as the controller accepts it.
+  double blend_send_due_s{};
+  /// The applied speed factor at that send; the speed stays until the answer.
+  double blend_factor{1.0};
   /// The joined goal in the port's send form, built before the send's
   /// deadline check (a blend's at preparation; the send only shifts its
   /// times). Kept here after the send and retired with this.
@@ -1153,6 +1159,72 @@ PrepareParticipantResultDTO ExecutionPortParticipant::PrepareReplacement(
   return accepted;
 }
 
+void ExecutionPortParticipant::MotionTriggers::Fire(const std::size_t row,
+                                                    const ExecutionTriggerPointUsed used,
+                                                    const bool at_start_by_lag,
+                                                    const TimePoint now) noexcept {
+  fired = static_cast<std::uint8_t>(fired | (1U << row));
+  effects->OnTriggerDue({schedule.points[row].index, used, now, at_start_by_lag});
+}
+
+void ExecutionPortParticipant::MotionTriggers::FireRest(const TimePoint now) noexcept {
+  for (std::size_t row = 0U; row < schedule.count; ++row)
+    if ((fired & (1U << row)) == 0U) Fire(row, schedule.points[row].used, false, now);
+}
+
+void ExecutionPortParticipant::SetMotionTriggers(const std::uint64_t execution_id,
+                                                 std::shared_ptr<IExecutionMotionEffects> effects,
+                                                 const ExecutionTriggerSchedule& schedule) {
+  std::lock_guard lock(mutex_);
+  if (replacement_ && replacement_->candidate_id == execution_id) {
+    replacement_->execution->triggers = {std::move(effects), schedule};
+    return;
+  }
+  prepared_triggers_id_ = execution_id;
+  prepared_triggers_ = {std::move(effects), schedule};
+}
+
+double ExecutionPortParticipant::AppliedFactor(
+    const ExecutionControllerSampleDTO& sample) const noexcept {
+  return lane_.supports_scale ? sample.applied_factor.value_or(0.0) : 1.0;
+}
+
+std::optional<ExecutionDispatchToken::BlendDecision>
+ExecutionPortParticipant::TriggerBlendDecisionLocked(const Execution& execution) const noexcept {
+  if (!replacement_ || !replacement_->blend_cut_s || replacement_->execution.get() == &execution)
+    return std::nullopt;
+  const auto& candidate = *replacement_->execution;
+  const auto& token = candidate.dispatch_token;
+  if (!token) return std::nullopt;
+  if (token->state() == ExecutionDispatchToken::State::kAdmitted) return token->blend_decision();
+  if (token->fence_reason() == ExecutionDispatchToken::FenceReason::kStopped)
+    return ExecutionDispatchToken::BlendDecision::kStopped;
+  if (candidate.dispatch_pending) return ExecutionDispatchToken::BlendDecision::kPending;
+  return std::nullopt;
+}
+
+void ExecutionPortParticipant::FireDueTriggers(Execution& execution, const double cursor_s,
+                                               const double factor, const TimePoint now) noexcept {
+  auto& triggers = execution.triggers;
+  // Lag cannot advance a trigger onto the predecessor's part of a joined path.
+  if (triggers.schedule.count == 0U || triggers.cancelled || cursor_s < triggers.schedule.start_s) return;
+  using Decision = ExecutionDispatchToken::BlendDecision;
+  const auto decision = TriggerBlendDecisionLocked(execution);
+  // Only rejection restores the ordinary schedule. ApplyBlend owns
+  // all outstanding points after acceptance, even within this evaluation.
+  if (decision == Decision::kStopped || decision == Decision::kAccepted) return;
+  for (std::size_t row = 0U; row < triggers.schedule.count; ++row) {
+    const auto& point = triggers.schedule.points[row];
+    if ((triggers.fired & (1U << row)) != 0U ||
+        (decision == Decision::kPending && point.blend_out_path_s))
+      continue;
+    // The lag is time, the cursor is path time.
+    const double lag = factor * point.lag_s;
+    if (cursor_s + lag < point.path_s) continue;
+    triggers.Fire(row, point.used, lag > 0.0 && point.path_s - triggers.schedule.start_s < lag, now);
+  }
+}
+
 std::optional<double> ExecutionPortParticipant::BlendLeadLocked(
     const ExecutionGoalObservationDTO& predecessor) const noexcept {
   const auto margin = config_.stop.replacement_start_allowance_s;
@@ -1162,6 +1234,18 @@ std::optional<double> ExecutionPortParticipant::BlendLeadLocked(
     return std::nullopt;
   return static_cast<double>(*predecessor.accepted_stamp_ns - execution_->submit_stamp_ns) /
              1e9 + *margin;
+}
+
+double ExecutionPortParticipant::BlendSendLimitLocked(const double cut_s,
+                                                       const double factor) const noexcept {
+  double limit = cut_s;
+  const auto& triggers = execution_->triggers;
+  for (std::size_t row = 0U; row < triggers.schedule.count; ++row) {
+    const auto& point = triggers.schedule.points[row];
+    if ((triggers.fired & (1U << row)) == 0U && point.blend_out_path_s)
+      limit = std::min(limit, *point.blend_out_path_s - factor * point.lag_s);
+  }
+  return limit;
 }
 
 void ExecutionPortParticipant::HoldUntil(const TimePoint release,
@@ -1186,7 +1270,7 @@ bool ExecutionPortParticipant::BlendDue(
       return true;
     const auto lead = BlendLeadLocked(*predecessor);
     const auto now = clock_.now();
-    const auto factor = lane_.supports_scale ? sample->applied_factor.value_or(0.0) : 1.0;
+    const auto factor = AppliedFactor(*sample);
     if (!lead || !std::isfinite(factor) || factor <= 0.0 ||
         !std::isfinite(sample->cursor_s) || sample->local_receipt_stamp_ns > now ||
         (config_.stop.controller_state_max_age_ns != 0 &&
@@ -1197,7 +1281,8 @@ bool ExecutionPortParticipant::BlendDue(
     const auto sample_period = lane_.state_rate_hz > 0.0 ? 1.0 / lane_.state_rate_hz : 0.0;
     return execution_->OriginalCursor(sample->cursor_s) +
                factor * (*lead + sample_period +
-                         static_cast<double>(now - sample->local_receipt_stamp_ns) / 1e9) >= cut_s;
+                         static_cast<double>(now - sample->local_receipt_stamp_ns) / 1e9) >=
+           BlendSendLimitLocked(cut_s, factor);
   } catch (...) {
     return true;  // stop scheduling and let the dispatch check decide
   }
@@ -1244,11 +1329,17 @@ PreparedMotionReplacementDispatchDTO ExecutionPortParticipant::DispatchBlend(
       !ReplacementScaleInputsValidLocked(*sample, candidate->trajectory))
     return refused(ErrorReason::motion_replacement_scale_or_source_unqualified);
   const auto lead = BlendLeadLocked(*predecessor);
-  const auto factor = lane_.supports_scale ? sample->applied_factor.value_or(0.0) : 1.0;
+  const auto factor = AppliedFactor(*sample);
   const auto cursor = execution_->OriginalCursor(sample->cursor_s);
   if (!lead || !std::isfinite(factor) || factor <= 0.0 || cursor < pending.source_cursor_s)
     return refused(ErrorReason::motion_replacement_delivery_lead_expired);
   const auto age_s = static_cast<double>(now - sample->local_receipt_stamp_ns) / 1e9;
+  const auto send_limit_s = BlendSendLimitLocked(cut_s, factor);
+  if (cursor + factor * age_s >= send_limit_s)
+    return refused(ErrorReason::motion_replacement_preparation_deadline_expired);
+  pending.blend_factor = factor;
+  pending.blend_send_due_s =
+      send_limit_s + (lane_.state_rate_hz > 0.0 ? factor / lane_.state_rate_hz : 0.0);
   ExecutionLaneFactsDTO lane;
   lane.supports_scale = lane_.supports_scale;
   lane.controller_update_rate_hz = lane_.controller_update_rate_hz;
@@ -1261,6 +1352,18 @@ PreparedMotionReplacementDispatchDTO ExecutionPortParticipant::DispatchBlend(
   auto start = compute_stop_replacement_start({cursor, factor, age_s, *lead, cut_s}, *sample, lane);
   if (!start.ok() || !start.value().scheduled)
     return refused(ErrorReason::motion_replacement_delivery_lead_expired);
+
+  // The alternative limits the actual send. Keep the joined goal's stamp.
+  // Keep the scheduled release and let the port enforce the earlier deadline.
+  auto latest_send_ns = scheduled_replacement_times(start.value(), lane)->latest_send_ns;
+  if (send_limit_s < cut_s) {
+    const auto until_limit_ns = (send_limit_s - cursor) / factor * 1e9;
+    if (until_limit_ns <= static_cast<double>(latest_send_ns - sample->local_receipt_stamp_ns)) {
+      latest_send_ns = sample->local_receipt_stamp_ns + std::llround(until_limit_ns) - 1;
+      if (*start.value().scheduled->experiment->release_local_ns > latest_send_ns)
+        return refused(ErrorReason::motion_replacement_preparation_deadline_expired);
+    }
+  }
 
   candidate->key = successor;
   candidate->association = std::make_shared<ExecutionSampleAssociation>(
@@ -1290,8 +1393,6 @@ PreparedMotionReplacementDispatchDTO ExecutionPortParticipant::DispatchBlend(
   auto blend_goal = std::move(pending.send_goal);
   pending.stop_goal->key = successor;
   pending.stop_goal->planned_controller_offset_s = start.value().controller_offset_s;
-  // The send deadline, checked once: by the port, immediately before the send.
-  const auto latest_send_ns = scheduled_replacement_times(start.value(), lane)->latest_send_ns;
   const auto release = plan_replacement_release(start.value(), clock_, latest_send_ns);
   const auto helper = candidate->stop_helper;
   const auto port = candidate->port;
@@ -1366,6 +1467,28 @@ void ExecutionPortParticipant::ApplyBlend(const std::uint64_t candidate_id) {
       prepared_membership_.active_execution_id() == candidate_id)
     return;
   auto candidate = replacement_->execution;
+  const auto accepted_at = clock_.now();
+  {
+    // The first motion ends here: its triggers not fired yet, then those the
+    // blend cut off the next motion.
+    auto& ending = execution_->triggers;
+    const double reached_s = std::max(replacement_->blend_send_due_s, execution_->cursor_s);
+    for (std::size_t row = 0U; row < ending.schedule.count; ++row) {
+      if ((ending.fired & (1U << row)) != 0U) continue;
+      const auto& point = ending.schedule.points[row];
+      const bool at_point = point.blend_out_path_s &&
+          *point.blend_out_path_s - replacement_->blend_factor * point.lag_s <= reached_s;
+      ending.Fire(row, at_point ? ExecutionTriggerPointUsed::kIfBlendingOut
+                                : ExecutionTriggerPointUsed::kAtCommit, false, accepted_at);
+    }
+    ending.Ended(execution_->cursor_s);
+    auto& next = candidate->triggers;
+    for (std::size_t row = 0U; row < next.schedule.count; ++row) {
+      const auto used = next.schedule.points[row].used;
+      if (used == ExecutionTriggerPointUsed::kAtCommit || used == ExecutionTriggerPointUsed::kAtStart)
+        next.Fire(row, used, false, accepted_at);
+    }
+  }
   // Acceptance crosses the ownership boundary. Keep both goal records
   // until the exact predecessor result is observed by the backend.
   execution_->terminal = true;
@@ -1912,6 +2035,7 @@ void ExecutionPortParticipant::ApplyReplacement(const std::uint64_t candidate_id
   std::unique_lock lock(mutex_);
   const auto now = replacement_->proven_at;
   static_assert(std::is_nothrow_swappable_v<PreparedGoalRecord>);
+  execution_->triggers.Ended(execution_->cursor_s);
   execution_->terminal = true;
   execution_->snapshot.state = ExecutionState::kStopped;
   execution_->snapshot.timestamp_ns = now;
@@ -1953,6 +2077,7 @@ void ExecutionPortParticipant::ApplyReplacement(const std::uint64_t candidate_id
 ExecutionPortCommandResultDTO ExecutionPortParticipant::CancelExecution(
     Execution& execution, std::unique_lock<std::mutex>& lock,
     std::chrono::steady_clock::time_point deadline) {
+  execution.triggers.cancelled = true;
   const auto attempt = execution.cancel_attempt;
   const bool unadopted =
       replacement_ && prepared_membership_.active_execution_id() != replacement_->candidate_id;
@@ -2051,6 +2176,7 @@ Result<void> ExecutionPortParticipant::RetirePreparedExecution(const std::uint64
   if (active == execution_id) {
     owner_rebuild_observation_.reset();
     prepared_goal_.reset();
+    prepared_triggers_ = {};
     // A committed candidate is no longer pending after its exact owner
     // retirement. Do not carry its receipt into an unrelated ordinary goal.
     if (replacement_ && replacement_->candidate_id == execution_id) replacement_.reset();
@@ -2262,6 +2388,8 @@ ExecutionHandle ExecutionPortParticipant::Dispatch(
   execution->generation = next_execution_generation_++;
   execution->key = key;
   execution->trajectory = motion.trajectory;
+  if (prepared_triggers_id_ == prepared_membership_.active_execution_id())
+    execution->triggers = std::exchange(prepared_triggers_, {});
   execution->port = port_;
   execution->stop_helper = helper_;
   execution->epoch = readiness.binding_epoch;
@@ -2602,6 +2730,11 @@ bool ExecutionPortParticipant::WaitForCompletion(const std::shared_ptr<Execution
 
 void ExecutionPortParticipant::Finish(Execution& execution, const ExecutionState state,
                                       std::optional<ErrorDTO> error) {
+  // On the way to the end between the last two reports.
+  if (state == ExecutionState::kCompleted && !execution.triggers.cancelled && !execution.stopping &&
+      TriggerBlendDecisionLocked(execution) != ExecutionDispatchToken::BlendDecision::kStopped)
+    execution.triggers.FireRest(clock_.now());
+  execution.triggers.Ended(execution.cursor_s);
   execution.terminal = true;
   execution.published_progress_sample.reset();
   execution.snapshot.timestamp_ns = clock_.now();
@@ -2694,6 +2827,8 @@ void ExecutionPortParticipant::ObserveSample(Execution& execution,
   }
   const auto total = duration_s(execution.trajectory);
   execution.cursor_s = std::clamp(original_cursor_s, 0.0, total);
+  if (execution_.get() == &execution && !execution.stopping && !execution.terminal)
+    FireDueTriggers(execution, execution.cursor_s, AppliedFactor(sample), now);
   if (publish_progress) {
     auto published_sample = sample;
     const auto published =
@@ -2781,6 +2916,7 @@ void ExecutionPortParticipant::Evaluate(Execution& execution, std::unique_lock<s
           : delivered ? original_path_cursor(execution.delivery_clock, *delivered)
                       : execution.cursor_s;
       execution.stopped_cursor_s = std::clamp(stopped_s, 0.0, end_s);
+      execution.triggers.Ended(*execution.stopped_cursor_s);
     } else if (!helper_->HasLiveGoal()) {
       Finish(execution, ExecutionState::kInterventionRequired, execution.last_stage_error);
     }

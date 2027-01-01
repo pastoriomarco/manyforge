@@ -9,6 +9,7 @@ on:
       - "**/setup.py"
       - "**/package.json"
       - "**/CMakeLists.txt"
+      - "components/perception/manyforge.perception/component.yaml"
       - "scripts/ci/verify-version-sync.sh"
       - ".github/workflows/version-sync.yml"
   push:
@@ -20,6 +21,7 @@ on:
       - "**/setup.py"
       - "**/package.json"
       - "**/CMakeLists.txt"
+      - "components/perception/manyforge.perception/component.yaml"
       - "scripts/ci/verify-version-sync.sh"
       - ".github/workflows/version-sync.yml"
   workflow_dispatch:

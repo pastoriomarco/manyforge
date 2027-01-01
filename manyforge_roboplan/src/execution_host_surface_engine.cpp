@@ -24,6 +24,7 @@
 #include <manyforge_core/types/error_catalog.generated.hpp>
 #include <manyforge_core/types/request_key.hpp>
 #include <manyforge_core/types/observed_set.hpp>
+#include <manyforge_deployment/io_signal_catalog.hpp>
 #include <manyforge_link_schema/execution_command_generated.h>
 #include <manyforge_link_schema/execution_reply_generated.h>
 #if defined(MANYFORGE_ROS2_CONTROL_EXECUTION_HOST)
@@ -193,9 +194,9 @@ ReplyOutcome ExecutionCommandSurface::EngineResponse(const Command &command, con
     case CommandKind::kClearOutsideChange:
       return RuleEffectResponse(command, fbb);
     case CommandKind::kSetIoOutput:
-      return SetIoOutputResponse(command, StableKernel(), fbb);
+      return SetIoOutputResponse(command, StableKernel(), stop, fbb);
     case CommandKind::kSetIoOutputs:
-      return SetIoOutputsResponse(command, StableKernel(), fbb);
+      return SetIoOutputsResponse(command, StableKernel(), stop, fbb);
     case CommandKind::kPublishProgramBlackboard:
       return ProgramBlackboardResponse(*command.blackboard_publication, StableKernel(), fbb);
     case CommandKind::kRegisterIoWatch:
@@ -474,14 +475,31 @@ std::optional<link::PreparationDiscardReason> ExecutionCommandSurface::EngineHos
 }
 
 ReplyOutcome ExecutionCommandSurface::EngineHostPort::SubmitTarget(
-    std::uint64_t, const link::SubmitCommand &submit, const std::optional<std::uint64_t> id, const Lane lane,
-    FlatBufferBuilder &builder, const std::stop_token stop) noexcept {
+    std::uint64_t, const link::SubmitCommand &submit, const std::optional<std::uint64_t> id,
+    std::shared_ptr<core::IExecutionMotionEffects> effects, const Lane lane, FlatBufferBuilder &builder,
+    const std::stop_token stop) noexcept {
   try {
     auto command = DecodeCommand(link::Command::submit, &submit);
     command.preparation_id = id;
+    command.motion_effects = std::move(effects);
     return surface_.EngineResponse(command, lane, stop, builder);
   } catch (const std::exception &error) {
     return Refuse(ExecutionCommandExceptionError(error));
+  }
+}
+
+std::variant<double, core::ErrorDTO> ExecutionCommandSurface::EngineHostPort::OutputLag(
+    const std::uint64_t run, const engine_elements::SignalKey &output) noexcept {
+  try {
+    const auto capture = FindRun(run);
+    if (capture && capture->output_lags) {
+      const auto row = capture->output_lags->find(
+          core::IoSignalId{core::ControllableComponentId(output.component_id), output.signal_name});
+      if (row != capture->output_lags->end()) return row->second;
+    }
+    return core::MakeError("io_signal_unknown", core::ErrorReason::signal_not_output);
+  } catch (const std::exception &error) {
+    return ExecutionCommandExceptionError(error);
   }
 }
 
@@ -535,6 +553,31 @@ std::optional<engine_elements::MotionEndRead> ExecutionCommandSurface::EngineHos
   }
 }
 
+std::optional<core::ErrorDTO> ExecutionCommandSurface::EngineHostPort::StopMotion(
+    const core::OperationStateDTO &state, const std::string &request_key, const std::string_view reason_text,
+    const link::RequestAttribution *attribution) {
+  auto &fbb = CommandBuilder();
+  const auto written_attribution =
+      attribution == nullptr
+          ? InternalAttribution(fbb)
+          : link::CreateRequestAttribution(
+                fbb, attribution->assurance(),
+                attribution->principal_id() != nullptr ? fbb.CreateString(attribution->principal_id()) : 0,
+                attribution->transport());
+  const auto key = fbb.CreateString(request_key);
+  const auto label = fbb.CreateString(engine_elements::kMotionCancelSourceLabel);
+  const auto context = link::CreateRequestContext(fbb, key, label);
+  const auto target =
+      link::CreateStopOperationTarget(fbb, state.operation_id.value(), state.operation_revision.value());
+  const auto operations = fbb.CreateVector(&target, 1U);
+  const auto reason = fbb.CreateString(reason_text);
+  const auto intent = link::CreateStopIntent(fbb, context, operations, 0, 0, reason);
+  const auto stop = link::CreateStopCommand(fbb, written_attribution, intent);
+  auto outcome = Run(link::Command::stop, Body(fbb, stop), Lane::kStableKernel, ReplyBuilder(), {});
+  if (auto *refusal = std::get_if<ReplyRefusal>(&outcome)) return std::move(refusal->error);
+  return std::nullopt;
+}
+
 std::optional<core::ErrorDTO> ExecutionCommandSurface::EngineHostPort::CancelMotion(
     const std::uint64_t operation_id, const core::RequestKey &submit_key,
     const link::RequestAttribution *attribution) noexcept {
@@ -543,30 +586,33 @@ std::optional<core::ErrorDTO> ExecutionCommandSurface::EngineHostPort::CancelMot
     if (!state.ok()) return state.error();
     // Today's Stop of the operation at its current revision
     // (production_ports.py:3538-3555), with the submitted key's Stop context.
-    auto &fbb = CommandBuilder();
-    const auto written_attribution =
-        attribution == nullptr
-            ? InternalAttribution(fbb)
-            : link::CreateRequestAttribution(
-                  fbb, attribution->assurance(),
-                  attribution->principal_id() != nullptr ? fbb.CreateString(attribution->principal_id()) : 0,
-                  attribution->transport());
-    const auto key = fbb.CreateString(engine_elements::MotionCancelStopKey(submit_key));
-    const auto label = fbb.CreateString(engine_elements::kMotionCancelSourceLabel);
-    const auto context = link::CreateRequestContext(fbb, key, label);
-    const auto target =
-        link::CreateStopOperationTarget(fbb, operation_id, state.value().operation_revision.value());
-    const auto operations = fbb.CreateVector(&target, 1U);
-    const auto reason = fbb.CreateString(engine_elements::kMotionCancelReason);
-    const auto intent = link::CreateStopIntent(fbb, context, operations, 0, 0, reason);
-    const auto stop = link::CreateStopCommand(fbb, written_attribution, intent);
-    auto outcome = Run(link::Command::stop, Body(fbb, stop), Lane::kStableKernel, ReplyBuilder(), {});
-    if (auto *refusal = std::get_if<ReplyRefusal>(&outcome)) return std::move(refusal->error);
-    return std::nullopt;
+    return StopMotion(state.value(), engine_elements::MotionCancelStopKey(submit_key),
+                      engine_elements::kMotionCancelReason, attribution);
   } catch (const std::exception &error) {
     return ExecutionCommandExceptionError(error);
   } catch (...) {
     return core::MakeError("internal_error", core::ErrorReason::motion_cancel_failed);
+  }
+}
+
+bool ExecutionCommandSurface::EngineHostPort::StopForLateFailure(const std::uint64_t operation_id,
+                                                                 const core::RequestKey &submit_key) noexcept {
+  try {
+    const auto state = surface_.StableKernel().get_operation_state(core::OperationNumber(operation_id));
+    if (!state.ok() || Terminal(state.value().state) || state.value().stop_event_id) return false;
+    return !StopMotion(state.value(), engine_elements::LateFailureStopKey(submit_key),
+                       engine_elements::kLateFailureStopReason, nullptr);
+  } catch (...) {
+    return false;
+  }
+}
+
+std::stop_token ExecutionCommandSurface::EngineHostPort::WriteStop(const std::string &device) noexcept {
+  try {
+    const auto &runtime = surface_.composition_access_.component_runtime;
+    return runtime ? runtime->AdapterForEffect(device).stop : std::stop_token{};
+  } catch (...) {
+    return {};
   }
 }
 
@@ -743,19 +789,24 @@ std::variant<engine_elements::OpenRunRead, core::ErrorDTO> ExecutionCommandSurfa
     std::shared_ptr<const engine_elements::ExchangeDevices> devices;
     if (auto refusal = CaptureRunDevices(surface_.composition_access_.current, *capture.value().binding, devices))
       return *refusal;
+    const auto signals = deployment::ResolveCompiledIoSignalCatalog(product->bundle->value().cell_graph);
+    if (!signals.ok()) return signals.error();
+    auto output_lags = std::make_shared<std::map<core::IoSignalId, double>>();
+    for (const auto &row : signals.value())
+      if (row.descriptor.direction == core::IoSignalDirection::kOutput)
+        output_lags->emplace(row.descriptor.signal_id, row.lag_s);
     auto *owner = surface_.composition_access_.current != nullptr
                       ? surface_.composition_access_.current->active_addressed_kernel()
                       : &surface_.StableKernel();
     const auto registered = owner->register_program_run_capture(capture.value());
     if (!registered.ok()) return registered.error();
     reset_counters.armed = true;
-    // TODO(S2.3): Program v5's look-ahead and triggers in the capture.
     capacities = engine_routing::SizeRunCapacities(*capture.value().table, {});
     {
       std::lock_guard lock(runs_mutex_);
       run_captures_[program_run_id] =
           RunCapture{capture.value().binding, capture.value().table, capture.value().claim_generation.value(),
-                     capture.value().program_binding_id.value(), std::move(devices)};
+                     capture.value().program_binding_id.value(), std::move(devices), std::move(output_lags)};
     }
     // OD-429: the run's starting scope (F3's value), read after the
     // registration that created its node holds.
@@ -1207,8 +1258,8 @@ bool ExecutionCommandSurface::EngineHostPort::NodeHeld(const std::uint64_t progr
   }
 }
 
-std::variant<link::ActionOutcome, core::ErrorDTO> ExecutionCommandSurface::EngineHostPort::WriteValve(
-    const std::uint64_t, const engine_elements::NodeKey &, const engine_elements::PneumaticValve &valve) noexcept {
+engine_elements::ValveWriteResult ExecutionCommandSurface::EngineHostPort::WriteValve(
+    const std::uint64_t, const engine_elements::NodeKey &, const engine_elements::PneumaticValve &valve, const std::stop_token &stop) noexcept {
   try {
     // One Program write on the one write path (`set_io_output`, origin
     // program): admitted when it starts, completes with the device's result.
@@ -1221,9 +1272,12 @@ std::variant<link::ActionOutcome, core::ErrorDTO> ExecutionCommandSurface::Engin
     const auto request = link::CreateSetIoOutputRequest(fbb, signal, value, link::IoOutputOrigin::program);
     const auto command = link::CreateSetIoOutputCommand(fbb, request);
     auto &reply = ReplyBuilder();
-    auto outcome = Run(link::Command::set_io_output, Body(fbb, command), Lane::kStableKernel, reply, {});
+    auto outcome = Run(link::Command::set_io_output, Body(fbb, command), Lane::kStableKernel, reply, stop);
     if (auto *refusal = std::get_if<ReplyRefusal>(&outcome)) return std::move(refusal->error);
-    return ReplyTable<link::SetIoOutputReply>(reply, std::get<ReplyValue>(outcome))->result()->outcome();
+    const auto &written = *ReplyTable<link::SetIoOutputReply>(reply, std::get<ReplyValue>(outcome))->result();
+    engine_elements::ValveWriteResult result(written.outcome());
+    if (written.error() != nullptr) written.error()->UnPackTo(&result.error.emplace());
+    return result;
   } catch (const std::exception &error) {
     return ExecutionCommandExceptionError(error);
   } catch (...) {

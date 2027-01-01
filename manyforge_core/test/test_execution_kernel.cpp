@@ -2,6 +2,7 @@
 
 #include <condition_variable>
 #include <future>
+#include <initializer_list>
 #include <stop_token>
 #include <manyforge_core/detail/motion_resume_intent.hpp>
 #include <manyforge_core/execution_event_change_signal.hpp>
@@ -13436,6 +13437,230 @@ TEST_F(PortParticipantKernelTest, ScheduledBlendCommitsOnlyOnExactAcceptance) {
   }
 }
 
+/// What the participant tells a motion's triggers.
+struct RecordedTriggers final : IExecutionMotionEffects {
+  bool HasTriggers() const noexcept override { return true; }
+  void OnTriggerDue(const ExecutionTriggerDue& due) noexcept override { fired.push_back(due); }
+  void OnMotionEnded(double path_s) noexcept override { ended_s = path_s; }
+  std::vector<unsigned> Indices() const {
+    std::vector<unsigned> indices;
+    for (const auto& due : fired) indices.push_back(due.index);
+    return indices;
+  }
+  std::vector<ExecutionTriggerDue> fired;
+  std::optional<double> ended_s;
+};
+
+ExecutionTriggerPoint TriggerAt(const std::uint8_t index, const double path_s, const double lag_s = 0.0,
+                                const std::optional<double> blend_out_path_s = std::nullopt) {
+  return {index, ExecutionTriggerPointUsed::kPoint, path_s, blend_out_path_s, lag_s};
+}
+
+ExecutionTriggerSchedule TriggerSchedule(std::initializer_list<ExecutionTriggerPoint> points) {
+  ExecutionTriggerSchedule schedule;
+  for (const auto& point : points) schedule.points[schedule.count++] = point;
+  return schedule;
+}
+
+TEST_F(PortParticipantKernelTest, TriggersFireOnceInPathOrderAndTheLastBeforeTheResult) {
+  const auto product = DirectBackendProduct();
+  const auto effects = std::make_shared<RecordedTriggers>();
+  participant->SetMotionTriggers(
+      1U, effects,
+      TriggerSchedule({TriggerAt(3U, 0.05, 0.4), TriggerAt(1U, 0.6, 0.4), TriggerAt(0U, 1.0), TriggerAt(2U, 3.99)}));
+  Sample(0.0, 0.0, 0.0, 0.5);
+  const ControllerGoalId key{OperationNumber(1031U), 1U, 1U};
+  const auto handle = participant->Dispatch(product, key);
+  pclock.advance(10'000'000);
+  Executing(key);
+  const auto report = [&](const double cursor, const double factor) {
+    pclock.advance(10'000'000);
+    Sample(cursor, 0.5 * cursor, 0.5, factor);
+    return handle.wait_for_completion(0);
+  };
+  // The lag is time: at half speed the robot covers 0.2 s of its path in it.
+  ASSERT_FALSE(report(0.01, 0.5));
+  ASSERT_EQ(effects->Indices(), (std::vector<unsigned>{3U}));
+  EXPECT_TRUE(effects->fired.front().fired_at_start_by_lag);
+  ASSERT_FALSE(report(0.39, 0.5));
+  EXPECT_EQ(effects->fired.size(), 1U);
+  ASSERT_FALSE(report(0.41, 0.5));
+  ASSERT_EQ(effects->Indices(), (std::vector<unsigned>{3U, 1U}));
+  EXPECT_FALSE(effects->fired.back().fired_at_start_by_lag);
+  EXPECT_EQ(effects->fired.back().decided_local_ns, pclock.now());
+  // One report may pass a point, and the motion may end between two reports.
+  ASSERT_FALSE(report(3.0, 0.5));
+  ASSERT_FALSE(report(3.1, 0.5));
+  EXPECT_EQ(effects->Indices(), (std::vector<unsigned>{3U, 1U, 0U}));
+  EXPECT_FALSE(effects->ended_s);
+  port->FinishGoal(key, ExecutionGoalResult::kSucceeded, std::nullopt, pclock.now());
+  ASSERT_TRUE(handle.wait_for_completion(0));
+  EXPECT_EQ(handle.get_snapshot().state, ExecutionState::kCompleted);
+  EXPECT_EQ(effects->Indices(), (std::vector<unsigned>{3U, 1U, 0U, 2U}));
+  EXPECT_TRUE(effects->ended_s);
+}
+
+TEST_F(PortParticipantKernelTest, AStoppedMotionFiresNoMoreTriggersAndTellsWhereItEnded) {
+  const auto product = DirectBackendProduct();
+  const auto effects = std::make_shared<RecordedTriggers>();
+  participant->SetMotionTriggers(1U, effects, TriggerSchedule({TriggerAt(0U, 0.5), TriggerAt(1U, 1.0)}));
+  Sample(0.0, 0.0, 0.0);
+  const ControllerGoalId key{OperationNumber(1032U), 1U, 1U};
+  const auto handle = participant->Dispatch(product, key);
+  pclock.advance(10'000'000);
+  Executing(key);
+  Sample(0.6, 0.3, 0.5);
+  ASSERT_FALSE(handle.wait_for_completion(0));
+  ASSERT_EQ(effects->Indices(), (std::vector<unsigned>{0U}));
+  ASSERT_TRUE(participant->stop().accepted);
+  // It still passes the next point while it brakes.
+  pclock.advance(10'000'000);
+  Sample(1.1, 0.55, 0.2);
+  ASSERT_FALSE(handle.wait_for_completion(0));
+  port->FinishGoal(key, ExecutionGoalResult::kCanceled, std::nullopt, pclock.now());
+  ASSERT_TRUE(handle.wait_for_completion(0));
+  EXPECT_EQ(handle.get_snapshot().state, ExecutionState::kStopped);
+  EXPECT_EQ(effects->fired.size(), 1U);
+  ASSERT_TRUE(effects->ended_s);
+  EXPECT_NEAR(*effects->ended_s, 1.1, 1e-9);
+}
+
+TEST_F(PortParticipantKernelTest, LagStopsAtTheMotionsOwnStartAndCancelSurvivesNaturalCompletion) {
+  const auto product = DirectBackendProduct();
+  const auto effects = std::make_shared<RecordedTriggers>();
+  auto schedule = TriggerSchedule({TriggerAt(0U, 0.35, 0.2), TriggerAt(1U, 3.99)});
+  schedule.start_s = 0.3;
+  participant->SetMotionTriggers(1U, effects, schedule);
+  Sample(0.0, 0.0, 0.0);
+  const ControllerGoalId key{OperationNumber(1034U), 1U, 1U};
+  const auto handle = participant->Dispatch(product, key);
+  pclock.advance(10'000'000);
+  Executing(key);
+  // A take-over's unchanged predecessor prefix is still playing.
+  Sample(0.2, 0.1, 0.5);
+  ASSERT_FALSE(handle.wait_for_completion(0));
+  EXPECT_TRUE(effects->fired.empty());
+  pclock.advance(10'000'000);
+  Sample(0.3, 0.15, 0.5);
+  ASSERT_FALSE(handle.wait_for_completion(0));
+  ASSERT_EQ(effects->Indices(), (std::vector<unsigned>{0U}));
+  EXPECT_TRUE(effects->fired.front().fired_at_start_by_lag);
+
+  // The controller reached the goal before its cancel took effect.
+  ASSERT_TRUE(participant->stop().accepted);
+  port->FinishGoal(key, ExecutionGoalResult::kSucceeded, std::nullopt, pclock.now());
+  ASSERT_TRUE(handle.wait_for_completion(0));
+  EXPECT_EQ(handle.get_snapshot().state, ExecutionState::kCompleted);
+  EXPECT_EQ(effects->Indices(), (std::vector<unsigned>{0U}));
+  EXPECT_TRUE(effects->ended_s);
+}
+
+TEST_F(PortParticipantKernelTest, TriggersAroundABlendFollowTheControllersAnswer) {
+  using Used = ExecutionTriggerPointUsed;
+  enum class Answer { kAccepted, kRejected, kStopFirst };
+  for (const auto answer : {Answer::kAccepted, Answer::kRejected, Answer::kStopFirst}) {
+    SCOPED_TRACE(static_cast<int>(answer));
+    Reset();
+    auto lane = port->ReadLaneFacts();
+    lane.supports_scheduled_replacement = true;
+    lane.state_rate_hz = 100.0;
+    port->SetLaneFacts(lane);
+    const auto product = DirectBackendProduct();
+    const auto first = std::make_shared<RecordedTriggers>();
+    // 0 has no point for blending out. 1 and 3 have one between the send and
+    // the answer; 1 is by then past its normal point too, 3 is not. 2 is far off.
+    participant->SetMotionTriggers(1U, first,
+                                   TriggerSchedule({TriggerAt(0U, 0.51), TriggerAt(1U, 0.52, 0.0, 0.520),
+                                                    TriggerAt(3U, 0.9, 0.0, 0.522), TriggerAt(2U, 3.5, 0.0, 3.4)}));
+    Sample(0.0, 0.0, 0.0);
+    const ControllerGoalId old{OperationNumber(1033U), 1U, 1U};
+    const auto handle = participant->Dispatch(product, old);
+    pclock.advance(10'000'000);
+    Executing(old);
+    port->SetGoalPhase(old, ExecutionGoalPhase::kExecuting, pclock.now());
+    Sample(0.5, 0.25, 0.5);
+    ASSERT_FALSE(handle.wait_for_completion(0));
+    const auto source = participant->CaptureReplacementSource(
+        1U, handle.execution_generation, old, product.prepared_contract_digest);
+    ASSERT_TRUE(source.ok());
+    // Trigger 1 is wanted before the controller's answer: it moves the send forward.
+    EXPECT_TRUE(participant->BlendDue(source.value(), 3.0));
+    auto successor = DirectSuccessor(product, source.value());
+    auto& motion = std::get<PreparedMotionExecutionDTO>(successor.payload);
+    motion.trajectory = std::get<PreparedMotionExecutionDTO>(product.payload).trajectory;
+    motion.plan_request.moving_replacement.reset();
+    motion.blend_cut_s = 0.535;
+    ASSERT_EQ(participant->PrepareReplacement(successor, 2U, source.value()).state,
+              PrepareParticipantResultStateDTO::kPrepared);
+    const auto second = std::make_shared<RecordedTriggers>();
+    auto cut_off = TriggerAt(0U, 0.0);
+    cut_off.used = Used::kAtCommit;
+    participant->SetMotionTriggers(2U, second,
+                                   TriggerSchedule({cut_off, TriggerAt(1U, 0.54), TriggerAt(2U, 1.5)}));
+    const ControllerGoalId next{successor.operation_id, 1U, 1U};
+    const auto token = std::make_shared<ExecutionDispatchToken>(2U);
+    const auto sent = participant->DispatchBlend(source.value(), 2U, successor, next, 0.535, token, {});
+    ASSERT_EQ(sent.command.dispatch, ExecutionPortDispatch::kDispatched)
+        << (sent.command.error ? ErrorJson(*sent.command.error) : std::string());
+    // Both wait while the answer is open.
+    pclock.advance(5'000'000);
+    Sample(0.525, 0.2625, 0.5);
+    ASSERT_FALSE(handle.wait_for_completion(0));
+    ASSERT_EQ(first->Indices(), (std::vector<unsigned>{0U}));
+    EXPECT_TRUE(second->fired.empty());
+
+    if (answer == Answer::kRejected) {
+      port->FinishGoal(next, ExecutionGoalResult::kRejected, std::nullopt, pclock.now());
+      pclock.advance(10'000'000);
+      Sample(0.535, 0.2675, 0.5);
+      ASSERT_FALSE(handle.wait_for_completion(0));
+      ASSERT_EQ(first->Indices(), (std::vector<unsigned>{0U, 1U}));
+      EXPECT_EQ(first->fired.back().used, Used::kPoint);
+      pclock.advance(10'000'000);
+      Sample(0.91, 0.455, 0.5);
+      ASSERT_FALSE(handle.wait_for_completion(0));
+      ASSERT_EQ(first->Indices(), (std::vector<unsigned>{0U, 1U, 3U}));
+      EXPECT_EQ(first->fired.back().used, Used::kPoint);
+      EXPECT_TRUE(second->fired.empty());
+      continue;
+    }
+    if (answer == Answer::kStopFirst) {
+      // The Kernel won the Stop before its participant stage ran. A report
+      // in this interval must not release trigger 1 as a rejected blend.
+      ASSERT_EQ(token->FenceBlendAcceptance(), ExecutionDispatchToken::BlendDecision::kStopped);
+      pclock.advance(5'000'000);
+      Sample(0.53, 0.265, 0.5);
+      ASSERT_FALSE(handle.wait_for_completion(0));
+      ASSERT_EQ(first->Indices(), (std::vector<unsigned>{0U}));
+      ASSERT_TRUE(participant->stop().accepted);
+      port->SetGoalPhase(next, ExecutionGoalPhase::kAccepted, pclock.now());
+      participant->ApplyBlend(2U);
+      EXPECT_EQ(first->fired.size(), 1U);
+      EXPECT_TRUE(second->fired.empty());
+      continue;
+    }
+    port->FinishGoal(old, ExecutionGoalResult::kPreemptedBy, next, pclock.now());
+    port->SetGoalPhase(next, ExecutionGoalPhase::kExecuting, pclock.now());
+    ASSERT_EQ(token->blend_decision(), ExecutionDispatchToken::BlendDecision::kAccepted);
+    participant->ApplyBlend(2U);
+    ASSERT_EQ(first->Indices(), (std::vector<unsigned>{0U, 1U, 3U, 2U}));
+    EXPECT_EQ(first->fired[1].used, Used::kIfBlendingOut);
+    EXPECT_EQ(first->fired[2].used, Used::kIfBlendingOut);
+    EXPECT_EQ(first->fired[3].used, Used::kAtCommit);
+    EXPECT_TRUE(first->ended_s);
+    ASSERT_EQ(second->Indices(), (std::vector<unsigned>{0U}));
+    EXPECT_EQ(second->fired[0].used, Used::kAtCommit);
+    // The next motion's own triggers count on the joined path, from the first motion's origin.
+    ExecutionGoalFeedbackDTO feedback;
+    feedback.source_stamp_ns = feedback.local_receipt_stamp_ns = pclock.now() - 1;
+    port->SetGoalFeedback(next, feedback);
+    Sample(0.02, 0.275, 0.5);
+    ASSERT_FALSE(sent.handle->wait_for_completion(0));
+    EXPECT_EQ(second->Indices(), (std::vector<unsigned>{0U, 1U}));
+    EXPECT_EQ(first->fired.size(), 4U);
+  }
+}
+
 // The speed override never refuses a blend. A settled factor is unchanged;
 // a ramp in progress continues at the successor's (tighter) rate once the
 // blend is adopted. Malformed successor bounds still refuse before any send.
@@ -13651,10 +13876,11 @@ TEST_F(PortParticipantKernelTest, ScheduledBlendGoalIsBuiltAtPreparationAndItsSt
   // port reads at the send itself. A slowly accepting controller moves the
   // start, the release and the deadline together: the hold is never skipped. A start missed there is the existing
   // no-commit path with the existing code; A runs on to its exact stop.
-  enum class Case { kOnTime, kSlowAcceptance, kMissed };
-  for (const auto test : {Case::kOnTime, Case::kSlowAcceptance, Case::kMissed}) {
+  enum class Case { kOnTime, kSlowAcceptance, kMissed, kBeforeRelease, kDuringSend };
+  for (const auto test : {Case::kOnTime, Case::kSlowAcceptance, Case::kMissed,
+                          Case::kBeforeRelease, Case::kDuringSend}) {
     SCOPED_TRACE(static_cast<int>(test));
-    const bool missed = test == Case::kMissed;
+    const bool missed = test == Case::kMissed || test == Case::kDuringSend;
     const TimePoint acceptance = test == Case::kSlowAcceptance ? 20'000'000 : 10'000'000;
     Reset();
     auto lane = port->ReadLaneFacts();
@@ -13662,6 +13888,12 @@ TEST_F(PortParticipantKernelTest, ScheduledBlendGoalIsBuiltAtPreparationAndItsSt
     lane.state_rate_hz = 100.0;
     port->SetLaneFacts(lane);
     const auto product = DirectBackendProduct();
+    if (test == Case::kBeforeRelease || test == Case::kDuringSend) {
+      // The lag places the alternative 15 or 25 ms ahead of the source.
+      const double alternative = test == Case::kBeforeRelease ? 0.525 : 0.535;
+      participant->SetMotionTriggers(1U, std::make_shared<RecordedTriggers>(),
+                                     TriggerSchedule({TriggerAt(0U, 0.9, 0.01, alternative)}));
+    }
     Sample(0.0, 0.0, 0.0);
     const ControllerGoalId old{OperationNumber(1012U), 1U, 1U};
     const auto handle = participant->Dispatch(product, old);
@@ -13689,12 +13921,25 @@ TEST_F(PortParticipantKernelTest, ScheduledBlendGoalIsBuiltAtPreparationAndItsSt
     // The start is the acceptance time and the 20 ms allowance ahead. The hold
     // ends 11.5 ms before it; the latest send is 1.5 ms before it.
     const auto start_at = decided + acceptance + 20'000'000;
-    if (missed) port->SetPreparedSendClock(&pclock, [&] { pclock.advance(10'000'001); });
+    if (test == Case::kDuringSend)
+      port->SetPreparedSendClock(&pclock, [&] { pclock.advance(7'000'000); });
+    else if (missed)
+      port->SetPreparedSendClock(&pclock, [&] { pclock.advance(10'000'001); });
     const auto token = std::make_shared<ExecutionDispatchToken>(2U);
     const auto sent = participant->DispatchBlend(source.value(), 2U, successor, next, cut, token, {});
     port->SetPreparedSendClock(&pclock);
     EXPECT_EQ(port->prepared_replacements(), 1U);  // nothing is built at send
-    EXPECT_EQ(port->last_latest_send_ns(), start_at - 1'500'000);
+    if (test == Case::kBeforeRelease) {
+      EXPECT_EQ(sent.command.dispatch, ExecutionPortDispatch::kNotDispatched);
+      ASSERT_TRUE(sent.command.error);
+      EXPECT_TRUE(HasReason(*sent.command.error, ErrorReason::motion_replacement_preparation_deadline_expired));
+      EXPECT_TRUE(Calls<testing::FakeExecutionPort::ReplaceCall>().empty());
+      EXPECT_EQ(handle.get_snapshot().state, ExecutionState::kExecuting);
+      EXPECT_TRUE(participant->RetirePreparedExecution(2U).ok());
+      continue;
+    }
+    EXPECT_EQ(port->last_latest_send_ns(),
+              test == Case::kDuringSend ? decided + 24'999'999 : start_at - 1'500'000);
     const auto commands = Calls<testing::FakeExecutionPort::ReplaceCall>();
     if (!missed) {
       ASSERT_EQ(sent.command.dispatch, ExecutionPortDispatch::kDispatched);

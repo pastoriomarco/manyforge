@@ -546,6 +546,7 @@ class RunOwner final : public RunObserver,
                         std::uint64_t number, std::uint64_t limit, const link::RejectedPose *pose = nullptr) override;
   void OnLeafFinished(const NodeAttempt &attempt, LeafEnd end, bool ended_by_parent,
                       const NodeFailure *failure, AttemptInputs *inputs = nullptr) override;
+  [[nodiscard]] bool TakeTriggerFailure(const NodeAttempt &attempt) override;
   /// OD-442, OD-445: a failure hold whose branch the tree ended (its parent
   /// decided without it): its offer and its operation-failure row end; unless
   /// the run is ending, the hold is resolved as Continue resolves it (its
@@ -603,6 +604,15 @@ class RunOwner final : public RunObserver,
     bool active{false};
     RequestPhase phase{RequestPhase::kNone};
     std::optional<RequestRef> request;
+    /// Bit i: the late failure of this request's trigger i arrived while its
+    /// motion ran, so none follows its result.
+    std::uint8_t late_triggers{0U};
+    /// Automatic resubmits are one attempt. A trigger fires at most once
+    /// across all its submits; later results cannot erase an earlier fire.
+    std::array<TriggerRecord, kMaxAttemptTriggers> triggers{};
+    std::size_t trigger_count{};
+    /// First F16 received before this attempt's tree verdict.
+    std::optional<NodeFailure> trigger_failure{};
     /// The node's own request's row: its link (high byte) and type.
     std::uint16_t request_row{};
     /// Its L1 row (NONE for another link's).
@@ -980,6 +990,10 @@ class RunOwner final : public RunObserver,
   /// The assessment the node's hold was recorded with (its deciding row's).
   [[nodiscard]] static const link::RecoveryAssessment *HeldAssessment(const NodeRecord &record) noexcept;
   void RecordStops();
+  /// The host stopped `record`'s motion for an earlier node's late failure
+  /// (its result says so, or that failure waits for its result). Only for a
+  /// record with a request.
+  [[nodiscard]] bool StoppedForLateFailure(const NodeRecord &record) const;
   /// True while only the result of `record`'s motion can tell how a Stop that
   /// is not the operator's ended it, and when that result is no failed Stop.
   [[nodiscard]] static bool EndsByItsResult(const NodeRecord &record);
@@ -1349,7 +1363,8 @@ class RunOwner final : public RunObserver,
     NodeAttempt attempt;
     bool effect{false};
     // A gap effect.
-    /// The tree passed the node (its leaf finished as sent).
+    /// The tree passed the effect as sent, or the motion can still fail
+    /// in its place (success or operator hold, once per attempt).
     bool passed{false};
     /// Its answer arrived: nullopt succeeded, else the node's failure.
     std::optional<std::optional<NodeFailure>> answer{};
@@ -1358,15 +1373,12 @@ class RunOwner final : public RunObserver,
     std::shared_ptr<const AttemptInputs> inputs{};
     // A motion's triggers.
     /// The motion's attempt is recorded (later answers are History's
-    /// `trigger_answers`).
+    /// `motion_trigger_answered` run events).
     bool recorded{false};
     /// Bit i: trigger i fired and its write is not answered yet.
     std::uint8_t pending{0U};
-    /// The answers that arrived before the attempt was recorded (a held
-    /// attempt), merged into its record.
-    std::array<std::optional<TriggerAnswer>, kMaxMotionTriggers> early{};
-    /// A failed or unknown answer: F16 may still follow on this request (R5).
-    bool failure_follows{false};
+    /// One F16 owed per failed trigger, or bit zero for a gap effect.
+    std::uint8_t failure_follows{0U};
   };
   [[nodiscard]] LateAnswer *LateAnswerOf(RequestRef request);
   [[nodiscard]] LateAnswer *GapEffectOf(const NodeAttempt &attempt);
@@ -1375,8 +1387,9 @@ class RunOwner final : public RunObserver,
   [[nodiscard]] bool OnLateAnswerFrame(const LinkFrame &frame);
   void OnTriggerResult(const link::TriggerResultFact &fact);
   void OnLateFailure(const link::LateFailureFact &fact);
-  /// A motion's result: its fired, unanswered triggers are kept (D35).
-  void KeepTriggerAnswers(const NodeRecord &record, const link::SubmitResult &result);
+  /// A motion's result: its fired triggers whose answer (D35) or late failure
+  /// follows are kept.
+  void KeepTriggerAnswers(NodeRecord &record, const link::SubmitResult &result);
   /// A gap effect's record, once the tree passed it and its answer arrived.
   void RecordGapEffect(LateAnswer &late);
   /// Ends the entry once nothing more can arrive on it, and its route with

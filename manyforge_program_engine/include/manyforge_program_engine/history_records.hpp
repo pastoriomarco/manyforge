@@ -29,9 +29,8 @@
 //
 // v5 (phase 5, D35, amended in place): a motion's attempt lists every
 // trigger, fired or not (`triggers`, from its result); a trigger write
-// answered after the attempt was recorded is a batch's `trigger_answers`
-// entry (a committed row is never changed; the Manager completes the
-// motion's entry from it). A gap effect's attempt is recorded once its
+// answered after the attempt was recorded is a `motion_trigger_answered` run
+// event (a committed row is never changed). A gap effect's attempt is recorded once its
 // answer arrives, the tree having passed it as sent. A late failure needs
 // no member of its own: the stopped motion's `stopped_by_earlier_failure`
 // with `caused_by`, the causing node's own failed attempt, and for a
@@ -126,14 +125,6 @@ struct TriggerRecord {
   std::optional<double> lag_s;
   std::optional<bool> fired_at_start_by_lag;
   std::optional<TriggerAnswer> answer;
-};
-
-/// A trigger write answered after its motion's attempt was recorded
-/// (p4.fbs P4TriggerAnswer, D35).
-struct TriggerAnswerFacts {
-  NodeAttempt attempt;
-  std::uint64_t index{0U};
-  TriggerAnswer answer;
 };
 
 /// Keep only the rejected configuration for the asynchronous writer. The
@@ -364,7 +355,16 @@ struct BlendMissFacts {
   BlendCheckFacts check{};
 };
 
-/// One run event: its start, its end, a blend miss or an audit event (diagnostics.py
+/// A trigger write answered after its motion's attempt was recorded (D35);
+/// the run event's outcome and error are the write's.
+struct TriggerAnsweredFacts {
+  std::string node_instance_id;
+  std::uint64_t node_attempt_id{0U};
+  /// The trigger's place in the motion's list (0..7).
+  std::uint64_t index{0U};
+};
+
+/// One run event: its start, its end, a blend miss, a late trigger answer or an audit event (diagnostics.py
 /// `program_run_event`), stamped at production.
 struct RunEventFacts {
   RunId program_run_id{};
@@ -372,7 +372,7 @@ struct RunEventFacts {
   Nanoseconds occurred_at_ns{};
   std::int64_t occurred_at_utc_ns{};
   std::optional<TypedError> error;
-  std::variant<RunStartedFacts, RunFinishedFacts, AuditEvent, BlendMissFacts> facts;
+  std::variant<RunStartedFacts, RunFinishedFacts, AuditEvent, BlendMissFacts, TriggerAnsweredFacts> facts;
 };
 
 /// Why an attempt does not fit the format (nullopt: it fits). Its error is
@@ -380,8 +380,6 @@ struct RunEventFacts {
 [[nodiscard]] std::optional<std::string> AttemptRefusal(const AttemptRecordFacts &facts);
 /// Why a run event does not fit the format.
 [[nodiscard]] std::optional<std::string> RunEventRefusal(const RunEventFacts &facts);
-/// Why a late trigger answer does not fit the format.
-[[nodiscard]] std::optional<std::string> TriggerAnswerRefusal(const TriggerAnswerFacts &facts);
 
 /// One Program Reset's outcome (`manyforge.program_reset_outcome.v1`, the
 /// runner's ProgramResetOutcomeRequest body with its schema): outcome
@@ -577,8 +575,6 @@ class RecordSubmitter {
   /// writing, not yet written); false when it was lost at admission.
   virtual bool SubmitAttempt(const AttemptRecordFacts &attempt) noexcept = 0;
   virtual void SubmitRunEvent(RunEventFacts &&event) noexcept = 0;
-  /// A trigger answer that arrived after its motion's attempt (D35).
-  virtual void SubmitTriggerAnswer(const TriggerAnswerFacts &answer) noexcept = 0;
   /// A standalone record (its own `schema_version`): one encoded
   /// `P4Frame{record}` message (HistoryEncoder).
   virtual void SubmitRecord(std::span<const std::uint8_t> frame) noexcept = 0;
@@ -612,8 +608,7 @@ class HistoryEncoder {
   [[nodiscard]] std::span<const std::uint8_t> Batch(std::string_view application_start_id,
                                                     std::span<const AttemptRecordFacts *const> attempts,
                                                     std::span<const RunEventFacts *const> events,
-                                                    const std::optional<Loss> &loss,
-                                                    std::span<const TriggerAnswerFacts *const> answers = {});
+                                                    const std::optional<Loss> &loss);
   /// Part `part` of `parts` of the window: its nodes [first, last).
   [[nodiscard]] std::span<const std::uint8_t> NodeCounts(const NodeCountsFacts &facts, NodeCountsPart nodes,
                                                          std::uint64_t part, std::uint64_t parts);
@@ -687,7 +682,7 @@ class HistoryRecorder {
   /// An audit event (outcome `recorded`).
   void Audit(RunId run, AuditEvent event);
   /// A trigger write answered after its motion's attempt was recorded (D35).
-  void TriggerAnswered(const TriggerAnswerFacts &facts);
+  void TriggerAnswered(const NodeAttempt &attempt, std::uint64_t index, TriggerAnswer answer);
   /// One blend miss (OD-652): `reason_node`: the node the reason names when
   /// not `attempt`'s; `error_reason`: the original typed refusal behind it;
   /// `error`: the joined path's refusal, or why the next motion could not be

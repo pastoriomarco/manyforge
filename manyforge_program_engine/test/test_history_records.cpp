@@ -300,8 +300,8 @@ TEST(HistoryRecords, AnEntryThatDoesNotFitTheFormatIsRefusedWithItsReason) {
 }
 
 // v5 (D35): a motion's attempt lists every trigger, fired or not; an
-// answer outstanding at the record is null there and comes as a batch's
-// `trigger_answers` entry.
+// answer outstanding at the record is null there and comes as a
+// `motion_trigger_answered` run event.
 TEST(HistoryRecords, AMotionListsEveryTriggerFiredOrNot) {
   AttemptRecordFacts facts = Facts(Outcome::succeeded);
   facts.ended_by = link::P4AttemptEndedBy::commit;
@@ -348,23 +348,19 @@ TEST(HistoryRecords, ATriggerEntryThatDoesNotFitIsRefused) {
   EXPECT_TRUE(std::holds_alternative<std::string>(NodeAttemptRecord(stray)));
 }
 
-TEST(HistoryRecords, ALateTriggerAnswerNamesItsAttemptAndCarriesItsError) {
-  TriggerAnswerFacts facts{NodeAttempt{4U, "move_1", 2U}, 1U,
-                           TriggerAnswer{link::TriggerOutcome::failed, TypedError::Make("motion_trigger_write_failed")}};
-  ASSERT_FALSE(TriggerAnswerRefusal(facts).has_value());
-  const CanonicalValue answer = history_test::StoredTriggerAnswer(facts);
+TEST(HistoryRecords, ALateTriggerAnswerIsARunEventNamingItsAttemptWithTheWritesError) {
+  RunEventFacts facts;
+  facts.program_run_id = 4U;
+  facts.outcome = link::P4RunEventOutcome::unknown;
+  facts.error = TypedError::Make("motion_trigger_write_failed");
+  facts.facts = TriggerAnsweredFacts{"move_1", 2U, 1U};
+  const CanonicalValue answer = history_test::StoredRunEvent(facts);
+  EXPECT_EQ(At(answer, "event"), CanonicalValue("motion_trigger_answered"));
   EXPECT_EQ(At(answer, "program_run_id"), CanonicalValue(4.0));
-  EXPECT_EQ(At(answer, "node_instance_id"), CanonicalValue("move_1"));
-  EXPECT_EQ(At(answer, "node_attempt_id"), CanonicalValue(2.0));
-  EXPECT_EQ(At(answer, "index"), CanonicalValue(1.0));
-  EXPECT_EQ(At(answer, "outcome"), CanonicalValue("failed"));
+  EXPECT_EQ(At(answer, "outcome"), CanonicalValue("unknown"));
   EXPECT_EQ(At(At(answer, "error"), "code"), CanonicalValue("motion_trigger_write_failed"));
-  TriggerAnswerFacts index = facts;
-  index.index = kMaxAttemptTriggers;
-  EXPECT_TRUE(TriggerAnswerRefusal(index).has_value());
-  TriggerAnswerFacts stray = facts;
-  stray.answer.outcome = link::TriggerOutcome::succeeded;
-  EXPECT_TRUE(TriggerAnswerRefusal(stray).has_value());
+  EXPECT_EQ(content_identity::canonical_json(At(answer, "facts")),
+            R"({"index":1,"node_attempt_id":2,"node_instance_id":"move_1"})");
 }
 
 TEST(HistoryRecords, ARunEventIsStampedAtProductionAndKeepsItsShape) {

@@ -584,7 +584,9 @@ def test_ros_image_workflow_runs_on_release_tags_and_hashes_existing_inputs() ->
                           for source in copied), copied
     assert "manyforge_composer" not in dockerfile and "/opt/manyforge-frontend" not in dockerfile
     integration = (_REPO_ROOT / ".github/workflows/ros-integration.yml").read_text(encoding="utf-8")
-    assert "scripts/ci/ros-image-inputs.sh" in integration
+    action = (_REPO_ROOT / ".github/actions/ros-reference-image/action.yml").read_text(encoding="utf-8")
+    assert "uses: ./.github/actions/ros-reference-image" in integration
+    assert "scripts/ci/ros-image-inputs.sh" in action
 
 def test_manyforge_image_builds_from_the_digest_pinned_ros_image() -> None:
     dockerfile = (_REPO_ROOT / "Dockerfile.manyforge").read_text(encoding="utf-8")
@@ -954,7 +956,7 @@ def test_ros_services_share_the_official_full_lyrical_image() -> None:
     assert "EVALUATION ONLY" not in (_REPO_ROOT / "Dockerfile.ros-lyrical-full").read_text()
 
 
-def test_ros_integration_workflow_shards_suites_and_shares_ccache() -> None:
+def test_ros_integration_workflow_shards_suites_and_compiles_once() -> None:
     text = (_REPO_ROOT / ".github/workflows/ros-integration.yml").read_text(encoding="utf-8")
     workflow = yaml.safe_load(text)
     job = workflow["jobs"]["ros"]
@@ -977,17 +979,29 @@ def test_ros_integration_workflow_shards_suites_and_shares_ccache() -> None:
     }
 
     steps = job["steps"]
-    restore = next(s for s in steps if s.get("name") == "Restore ccache")
-    save = next(s for s in steps if s.get("name") == "Save ccache")
     run_step = next(s for s in steps if s.get("name", "").startswith("Run ROS "))
     upload = next(s for s in steps if s.get("name") == "Upload Mock-cell evidence")
 
-    assert restore["with"]["key"] == "ccache-ros-${{ matrix.suite }}-${{ github.run_id }}"
-    assert restore["with"]["restore-keys"] == "ccache-ros-${{ matrix.suite }}-"
-    assert save["with"]["key"] == "ccache-ros-${{ matrix.suite }}-${{ github.run_id }}"
-    assert "matrix.shard == 1" in save["if"]
-    assert "matrix.shard" not in restore["with"]["key"]
-    assert "matrix.shard" not in save["with"]["key"]
+    # The suites start from the objects the compile job built, one part per runner.
+    compile_job = workflow["jobs"]["compile"]
+    assert "compile" in job["needs"] and workflow["jobs"]["publish-ccache"]["needs"] == "compile"
+    compile_step = next(s for s in compile_job["steps"] if s.get("name", "").startswith("Compile "))
+    parts = compile_job["strategy"]["matrix"]["part"]
+    assert parts == list(range(1, compile_step["env"]["MANYFORGE_TEST_SHARD_COUNT"] + 1))
+    assert compile_step["env"]["MANYFORGE_TEST_SHARD_INDEX"] == "${{ matrix.part }}"
+    assert "scripts/test-all.sh ros-compile" in compile_step["run"]
+    assert any(s.get("uses", "").startswith("actions/download-artifact") for s in steps)
+    # Every job tests the same commit, and only dev and main write the shared cache.
+    for name in ("compile", "ros"):
+        checkout = workflow["jobs"][name]["steps"][0]
+        assert checkout["with"]["ref"].endswith("|| needs.dev-changed.outputs.sha }}")
+    publish = workflow["jobs"]["publish-ccache"]
+    assert "head_branch == 'dev'" in publish["if"] and "refs/heads/main" in publish["if"]
+    assert [n for n, j in workflow["jobs"].items() if j.get("permissions", {}).get("packages") == "write"] == ["publish-ccache"]
+    # A different compiler setting would miss every object.
+    for setting in ("CMAKE_GENERATOR=Ninja", "CCACHE_BASEDIR=/tmp/manyforge-build", "CCACHE_COMPILERCHECK=content",
+                    "MANYFORGE_BUILD_DIR=/tmp/manyforge-build"):
+        assert setting in compile_step["run"] and setting in run_step["run"]
 
     assert run_step["env"]["MANYFORGE_TEST_SHARD_INDEX"] == "${{ matrix.shard }}"
     assert run_step["env"]["MANYFORGE_TEST_SHARD_COUNT"] == "${{ matrix.shards }}"
