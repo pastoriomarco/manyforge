@@ -64,7 +64,7 @@ catalog:
   api_version: manyforge.node_catalog.v4
   content_version: 5.3.0
 program_profile: manyforge-cell-v1
-program_revision: sha256:e2bfc4f8db441ece3ab26275efeddb5c66364db057c0e5e469f090128762cff4
+program_revision: sha256:19aa936ef2c3d4c882a85f70f3c8466e4fe93e3d1320e8ea88deed3b77da0195
 scene:
 - pose:
     frame_ref:
@@ -276,12 +276,13 @@ tree:
                       reference: pick_place.pick
                 - children: []
                   instance_id: pick_part.descend
-                  node_id: motion.follow_cartesian_path
+                  node_id: motion.move_to_pose
                   parameters:
                     base_frame:
                       component_id: lite6_robot
                       frame_id: base
                     execution_timeout_s: 30.0
+                    motion_type: linear
                     target:
                       command_target_id: arm
                       component_id: lite6_robot
@@ -289,8 +290,8 @@ tree:
                       kind: current
                     velocity_scale: 0.2
                   value_sources:
-                    path:
-                      field: descend_path
+                    goal:
+                      field: pick_pose
                       kind: blackboard_field
                       reference: pick_place.pick
                 - children: []
@@ -329,12 +330,13 @@ tree:
                       reference: pick_place.pick
                 - children: []
                   instance_id: pick_part.retreat
-                  node_id: motion.follow_cartesian_path
+                  node_id: motion.move_to_pose
                   parameters:
                     base_frame:
                       component_id: lite6_robot
                       frame_id: base
                     execution_timeout_s: 30.0
+                    motion_type: linear
                     target:
                       command_target_id: arm
                       component_id: lite6_robot
@@ -342,8 +344,8 @@ tree:
                       kind: current
                     velocity_scale: 0.4
                   value_sources:
-                    path:
-                      field: retreat_path
+                    goal:
+                      field: retreat_pose
                       kind: blackboard_field
                       reference: pick_place.pick
                 instance_id: pick_part
@@ -420,12 +422,13 @@ tree:
                       reference: pick_place.place
                 - children: []
                   instance_id: place_part.descend
-                  node_id: motion.follow_cartesian_path
+                  node_id: motion.move_to_pose
                   parameters:
                     base_frame:
                       component_id: lite6_robot
                       frame_id: base
                     execution_timeout_s: 30.0
+                    motion_type: linear
                     target:
                       command_target_id: arm
                       component_id: lite6_robot
@@ -433,8 +436,8 @@ tree:
                       kind: current
                     velocity_scale: 0.2
                   value_sources:
-                    path:
-                      field: descend_path
+                    goal:
+                      field: pick_pose
                       kind: blackboard_field
                       reference: pick_place.place
                 - children: []
@@ -467,12 +470,13 @@ tree:
                       reference: pick_place.place
                 - children: []
                   instance_id: place_part.retreat
-                  node_id: motion.follow_cartesian_path
+                  node_id: motion.move_to_pose
                   parameters:
                     base_frame:
                       component_id: lite6_robot
                       frame_id: base
                     execution_timeout_s: 30.0
+                    motion_type: linear
                     target:
                       command_target_id: arm
                       component_id: lite6_robot
@@ -480,8 +484,8 @@ tree:
                       kind: current
                     velocity_scale: 0.4
                   value_sources:
-                    path:
-                      field: retreat_path
+                    goal:
+                      field: retreat_pose
                       kind: blackboard_field
                       reference: pick_place.place
                 instance_id: place_part

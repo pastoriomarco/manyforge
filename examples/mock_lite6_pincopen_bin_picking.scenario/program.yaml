@@ -320,7 +320,7 @@
                                     {
                                       "children": [],
                                       "instance_id": "pick_part.descend",
-                                      "node_id": "motion.follow_cartesian_path",
+                                      "node_id": "motion.move_to_pose",
                                       "parameters": {
                                         "base_frame": {
                                           "component_id": "lite6_robot",
@@ -347,6 +347,7 @@
                                           }
                                         ],
                                         "execution_timeout_s": 30.0,
+                                        "motion_type": "linear",
                                         "target": {
                                           "command_target_id": "arm",
                                           "component_id": "lite6_robot"
@@ -357,8 +358,8 @@
                                         "velocity_scale": 0.2
                                       },
                                       "value_sources": {
-                                        "path": {
-                                          "field": "descend_path",
+                                        "goal": {
+                                          "field": "pick_pose",
                                           "kind": "blackboard_field",
                                           "reference": "pick_place.pick"
                                         }
@@ -424,13 +425,14 @@
                                     {
                                       "children": [],
                                       "instance_id": "pick_part.retreat",
-                                      "node_id": "motion.follow_cartesian_path",
+                                      "node_id": "motion.move_to_pose",
                                       "parameters": {
                                         "base_frame": {
                                           "component_id": "lite6_robot",
                                           "frame_id": "base"
                                         },
                                         "execution_timeout_s": 30.0,
+                                        "motion_type": "linear",
                                         "target": {
                                           "command_target_id": "arm",
                                           "component_id": "lite6_robot"
@@ -441,8 +443,8 @@
                                         "velocity_scale": 0.4
                                       },
                                       "value_sources": {
-                                        "path": {
-                                          "field": "retreat_path",
+                                        "goal": {
+                                          "field": "retreat_pose",
                                           "kind": "blackboard_field",
                                           "reference": "pick_place.pick"
                                         }
@@ -553,13 +555,14 @@
                                     {
                                       "children": [],
                                       "instance_id": "place_part.descend",
-                                      "node_id": "motion.follow_cartesian_path",
+                                      "node_id": "motion.move_to_pose",
                                       "parameters": {
                                         "base_frame": {
                                           "component_id": "lite6_robot",
                                           "frame_id": "base"
                                         },
                                         "execution_timeout_s": 30.0,
+                                        "motion_type": "linear",
                                         "target": {
                                           "command_target_id": "arm",
                                           "component_id": "lite6_robot"
@@ -570,8 +573,8 @@
                                         "velocity_scale": 0.2
                                       },
                                       "value_sources": {
-                                        "path": {
-                                          "field": "descend_path",
+                                        "goal": {
+                                          "field": "pick_pose",
                                           "kind": "blackboard_field",
                                           "reference": "pick_place.place"
                                         }
@@ -621,13 +624,14 @@
                                     {
                                       "children": [],
                                       "instance_id": "place_part.retreat",
-                                      "node_id": "motion.follow_cartesian_path",
+                                      "node_id": "motion.move_to_pose",
                                       "parameters": {
                                         "base_frame": {
                                           "component_id": "lite6_robot",
                                           "frame_id": "base"
                                         },
                                         "execution_timeout_s": 30.0,
+                                        "motion_type": "linear",
                                         "target": {
                                           "command_target_id": "arm",
                                           "component_id": "lite6_robot"
@@ -638,8 +642,8 @@
                                         "velocity_scale": 0.4
                                       },
                                       "value_sources": {
-                                        "path": {
-                                          "field": "retreat_path",
+                                        "goal": {
+                                          "field": "retreat_pose",
                                           "kind": "blackboard_field",
                                           "reference": "pick_place.place"
                                         }

@@ -99,7 +99,7 @@ catalog:
   api_version: manyforge.node_catalog.v4
   content_version: 5.3.0
 program_profile: manyforge-cell-v1
-program_revision: sha256:057cbee64e9db5846424b2f8819b06a88545ab89881a9e44a03018a5c1ba4282
+program_revision: sha256:6b545b5a181735039bf3de6a08d4dbce1ecee10c87a92558ba6e9d20e879571f
 scene:
 - pose:
     frame_ref:
@@ -312,7 +312,7 @@ tree:
               field: approach_pose
               kind: blackboard_field
               reference: pick_place.pick_left_part
-        - node_id: motion.follow_cartesian_path
+        - node_id: motion.move_to_pose
           instance_id: pick_left_part.descend
           parameters:
             base_frame:
@@ -331,6 +331,7 @@ tree:
                 end_from_fraction: 0.8
                 max_penetration_m: 0.002
               rule_id: selected_object_grasp
+            motion_type: linear
             target:
               component_id: ur5_robot
               command_target_id: arm
@@ -340,8 +341,8 @@ tree:
             execution_timeout_s: 30.0
           children: []
           value_sources:
-            path:
-              field: descend_path
+            goal:
+              field: pick_pose
               kind: blackboard_field
               reference: pick_place.pick_left_part
         - node_id: gripper.command_position
@@ -375,12 +376,13 @@ tree:
               field: selected_object_id
               kind: blackboard_field
               reference: pick_place.pick_left_part
-        - node_id: motion.follow_cartesian_path
+        - node_id: motion.move_to_pose
           instance_id: pick_left_part.retreat
           parameters:
             base_frame:
               component_id: ur5_robot
               frame_id: base
+            motion_type: linear
             target:
               component_id: ur5_robot
               command_target_id: arm
@@ -390,8 +392,8 @@ tree:
             execution_timeout_s: 30.0
           children: []
           value_sources:
-            path:
-              field: retreat_path
+            goal:
+              field: retreat_pose
               kind: blackboard_field
               reference: pick_place.pick_left_part
       - node_id: sequence
@@ -464,12 +466,13 @@ tree:
               field: approach_pose
               kind: blackboard_field
               reference: pick_place.place_left_part
-        - node_id: motion.follow_cartesian_path
+        - node_id: motion.move_to_pose
           instance_id: place_left_part.descend
           parameters:
             base_frame:
               component_id: ur5_robot
               frame_id: base
+            motion_type: linear
             target:
               component_id: ur5_robot
               command_target_id: arm
@@ -479,8 +482,8 @@ tree:
             execution_timeout_s: 30.0
           children: []
           value_sources:
-            path:
-              field: descend_path
+            goal:
+              field: pick_pose
               kind: blackboard_field
               reference: pick_place.place_left_part
         - node_id: gripper.command_position
@@ -508,12 +511,13 @@ tree:
               field: selected_object_id
               kind: blackboard_field
               reference: pick_place.place_left_part
-        - node_id: motion.follow_cartesian_path
+        - node_id: motion.move_to_pose
           instance_id: place_left_part.retreat
           parameters:
             base_frame:
               component_id: ur5_robot
               frame_id: base
+            motion_type: linear
             target:
               component_id: ur5_robot
               command_target_id: arm
@@ -523,8 +527,8 @@ tree:
             execution_timeout_s: 30.0
           children: []
           value_sources:
-            path:
-              field: retreat_path
+            goal:
+              field: retreat_pose
               kind: blackboard_field
               reference: pick_place.place_left_part
     - node_id: sequence
@@ -644,7 +648,7 @@ tree:
               field: approach_pose
               kind: blackboard_field
               reference: pick_place.pick_right_part
-        - node_id: motion.follow_cartesian_path
+        - node_id: motion.move_to_pose
           instance_id: pick_right_part.descend
           parameters:
             base_frame:
@@ -663,6 +667,7 @@ tree:
                 end_from_fraction: 0.8
                 max_penetration_m: 0.002
               rule_id: selected_object_grasp
+            motion_type: linear
             target:
               component_id: ur5_robot
               command_target_id: arm
@@ -672,8 +677,8 @@ tree:
             execution_timeout_s: 30.0
           children: []
           value_sources:
-            path:
-              field: descend_path
+            goal:
+              field: pick_pose
               kind: blackboard_field
               reference: pick_place.pick_right_part
         - node_id: gripper.command_position
@@ -707,12 +712,13 @@ tree:
               field: selected_object_id
               kind: blackboard_field
               reference: pick_place.pick_right_part
-        - node_id: motion.follow_cartesian_path
+        - node_id: motion.move_to_pose
           instance_id: pick_right_part.retreat
           parameters:
             base_frame:
               component_id: ur5_robot
               frame_id: base
+            motion_type: linear
             target:
               component_id: ur5_robot
               command_target_id: arm
@@ -722,8 +728,8 @@ tree:
             execution_timeout_s: 30.0
           children: []
           value_sources:
-            path:
-              field: retreat_path
+            goal:
+              field: retreat_pose
               kind: blackboard_field
               reference: pick_place.pick_right_part
       - node_id: sequence
@@ -796,12 +802,13 @@ tree:
               field: approach_pose
               kind: blackboard_field
               reference: pick_place.place_right_part
-        - node_id: motion.follow_cartesian_path
+        - node_id: motion.move_to_pose
           instance_id: place_right_part.descend
           parameters:
             base_frame:
               component_id: ur5_robot
               frame_id: base
+            motion_type: linear
             target:
               component_id: ur5_robot
               command_target_id: arm
@@ -811,8 +818,8 @@ tree:
             execution_timeout_s: 30.0
           children: []
           value_sources:
-            path:
-              field: descend_path
+            goal:
+              field: pick_pose
               kind: blackboard_field
               reference: pick_place.place_right_part
         - node_id: gripper.command_position
@@ -840,12 +847,13 @@ tree:
               field: selected_object_id
               kind: blackboard_field
               reference: pick_place.place_right_part
-        - node_id: motion.follow_cartesian_path
+        - node_id: motion.move_to_pose
           instance_id: place_right_part.retreat
           parameters:
             base_frame:
               component_id: ur5_robot
               frame_id: base
+            motion_type: linear
             target:
               component_id: ur5_robot
               command_target_id: arm
@@ -855,7 +863,7 @@ tree:
             execution_timeout_s: 30.0
           children: []
           value_sources:
-            path:
-              field: retreat_path
+            goal:
+              field: retreat_pose
               kind: blackboard_field
               reference: pick_place.place_right_part

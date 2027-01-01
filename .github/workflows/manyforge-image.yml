@@ -197,8 +197,6 @@ jobs:
             MANYFORGE_REVISION=${{ needs.inputs.outputs.sha }}
             MANYFORGE_SOURCE=${{ github.server_url }}/${{ github.repository }}
           outputs: type=image,name=${{ needs.inputs.outputs.image }},push-by-digest=true,name-canonical=true,push=true
-          cache-from: type=gha,scope=manyforge-${{ matrix.arch }}
-          cache-to: type=gha,scope=manyforge-${{ matrix.arch }},mode=max,ignore-error=true
 
       - name: Wait until the registry serves the image
         env:

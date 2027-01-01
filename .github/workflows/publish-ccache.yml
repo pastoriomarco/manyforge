@@ -1,0 +1,52 @@
+name: publish-ccache
+
+# Merge the compiler cache parts a run uploaded and publish them as the image tag
+# manyforge-ros:<tag>, which later runs start from (scripts/ci/pull-ccache.sh).
+# Callers run this for dev and main only, and grant `packages: write` to it alone.
+on:
+  workflow_call:
+    inputs:
+      tag:
+        description: Image tag to publish
+        type: string
+        required: true
+      parts:
+        description: Names of all parts; each is the artifact and tar <tag>-<part>
+        type: string
+        required: true
+
+jobs:
+  publish:
+    name: Publish the ccache for the next run
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      packages: write
+    env:
+      TAG: ${{ inputs.tag }}
+      PARTS: ${{ inputs.parts }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: ${{ inputs.tag }}-*
+          path: ${{ runner.temp }}/parts
+          merge-multiple: true
+
+      - name: Merge the parts
+        run: |
+          mkdir -p "$RUNNER_TEMP/image/ccache"
+          for part in $PARTS; do tar -C "$RUNNER_TEMP/image/ccache" -xf "$RUNNER_TEMP/parts/$TAG-$part.tar"; done
+          du -sh "$RUNNER_TEMP/image/ccache"
+
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Push them as an image
+        run: |
+          ref="ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/manyforge-ros:$TAG"
+          printf 'FROM scratch\nCOPY ccache /ccache\n' > "$RUNNER_TEMP/image/Dockerfile"
+          docker build -t "$ref" "$RUNNER_TEMP/image"
+          docker push "$ref"

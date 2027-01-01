@@ -54,18 +54,21 @@ COPY --chown=1000:1000 . /workspace
 ENV HOME=/runner/home
 ENV MANYFORGE_BUILD_DIR=/runner/build
 # The seed is read-only. Keep the updated cache in the build stage's filesystem
-# so the ccache-export target can persist it across builders.
+# so the ccache-export target can persist it across builders. What this build did
+# not use is evicted: a full cache would evict objects the next build needs.
 # Two compiles at a time: some files need about 6 GB, and GitHub's runners have
 # 16 GB. With four, a build without a warm cache lost its runner.
 RUN --mount=type=bind,from=ccache-seed,target=/ccache-seed \
     set -eu; \
-    export CCACHE_DIR=/runner/ccache CCACHE_MAXSIZE=2G CCACHE_COMPILERCHECK=content \
+    export CCACHE_DIR=/runner/ccache CCACHE_MAXSIZE=5G CCACHE_COMPILERCHECK=content \
            MANYFORGE_DEV_BUILD_JOBS=2 \
            CMAKE_C_COMPILER_LAUNCHER=ccache CMAKE_CXX_COMPILER_LAUNCHER=ccache; \
     if [ -d /ccache-seed/ccache ]; then cp -a /ccache-seed/ccache/. "$CCACHE_DIR/"; fi; \
+    start=$(date +%s); \
     ccache --zero-stats; \
     /usr/local/bin/docker-entrypoint.ros-jazzy-full.sh python3 scripts/dev-workbench.py build --frontend; \
-    ccache --show-stats
+    ccache --show-stats; \
+    ccache --evict-older-than "$(( $(date +%s) - start + 60 ))s"
 
 FROM scratch AS ccache-export
 COPY --from=compile /runner/ccache/ /ccache/

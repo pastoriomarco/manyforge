@@ -1469,10 +1469,6 @@ plan_cartesian_candidate(const std::shared_ptr<roboplan::Scene> &scene,
     return fail<roboplan::JointTrajectory>(core::MakeError(
         "invalid_request", core::ErrorReason::cartesian_numeric_option_invalid));
   }
-  auto dense = detail::densify_cartesian_path(path, control);
-  if (!dense.ok()) {
-    return core::Result<roboplan::JointTrajectory>::Err(dense.error());
-  }
   auto start = core::angular_position_projection(request.start_state);
   if (!start.ok()) {
     return core::Result<roboplan::JointTrajectory>::Err(start.error());
@@ -1483,13 +1479,25 @@ plan_cartesian_candidate(const std::shared_ptr<roboplan::Scene> &scene,
   const Eigen::Matrix4d actual_start = scene->forwardKinematics(
       full_start, core::compiled_frame_name(request.tcp_frame),
       core::compiled_frame_name(request.base_frame));
+  // The Deployment's `cartesian_timing` applies when the move sets none.
+  core::CartesianPathDTO timed = path;
+  timed.speed_mode = path.speed_mode.value_or(config.cartesian_timing);
+  // Keep the authored start for the tolerance check. Build the first leg
+  // and its rounded corner from the same FK pose as a linear pose move.
+  // Leave malformed waypoints for the usual densification errors.
+  if (!path.waypoints.empty() && valid_pose(path.waypoints.front())) {
+    timed.waypoints.front() = portable_pose(actual_start);
+  }
+  auto dense = detail::densify_cartesian_path(timed, control);
+  if (!dense.ok()) {
+    return core::Result<roboplan::JointTrajectory>::Err(dense.error());
+  }
+  const Eigen::Matrix4d authored_start = native_pose(path.waypoints.front());
   const double start_translation_error =
-      (actual_start.block<3, 1>(0, 3) -
-       dense.value().poses.front().block<3, 1>(0, 3))
-          .norm();
+      (actual_start.block<3, 1>(0, 3) - authored_start.block<3, 1>(0, 3)).norm();
   const double start_rotation_error =
       rotation_distance(actual_start.block<3, 3>(0, 0),
-                        dense.value().poses.front().block<3, 3>(0, 0));
+                        authored_start.block<3, 3>(0, 0));
   if (start_translation_error > request.tolerances.translation_tol_m ||
       start_rotation_error > request.tolerances.rotation_tol_rad) {
     link::ErrorDetailsInvalidRequestT details;
@@ -1520,9 +1528,6 @@ plan_cartesian_candidate(const std::shared_ptr<roboplan::Scene> &scene,
 
   const auto contract = cartesian_contract_input(binding, request, caps);
   const auto contract_control = cartesian_control(control);
-  // The Deployment's `cartesian_timing` applies when the move sets none.
-  core::CartesianPathDTO timed = path;
-  timed.speed_mode = path.speed_mode.value_or(config.cartesian_timing);
   const bool time_optimal =
       *timed.speed_mode == core::CartesianSpeedModeDTO::kTimeOptimal;
 

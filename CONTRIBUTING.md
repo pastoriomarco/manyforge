@@ -91,8 +91,10 @@ GitHub Actions runs in two tiers. Superseded runs on the same ref are cancelled.
   (`test-all.sh ros` and `ros-e2e`) in that image on the same commit. Four
   runners first compile a quarter of the code each (`test-all.sh ros-compile`),
   starting from the compiler cache the last run published as the image tag
-  `manyforge-ros:ccache-amd64`; the test runners reuse their objects. It never
-  builds the image. A push to `dev` or `main` runs a short selection of suites;
+  `manyforge-ros:ccache-amd64`; the test runners reuse their objects. `cpp-asan`
+  and `cpp-tsan` keep their own caches the same way (`ccache-asan-amd64`,
+  `ccache-tsan-amd64`). Only runs on `dev` and `main` publish a cache.
+  `ros-integration` never builds the image. A push to `dev` or `main` runs a short selection of suites;
   the nightly run on `dev`, a release tag and a manual run do all of them.
 - **Release candidate image:** `manyforge-image` also runs by hand on `dev`
   (`gh workflow run manyforge-image.yml --ref dev`) and publishes
@@ -134,12 +136,13 @@ without explicit authorization.
 3. Check the companion pins: the xArm driver fork commit
    (`XARM_SOURCE_COMMIT` in `Dockerfile.ros-lyrical-full`, the same commit in
    `manyforge_xarm_control/vendor/driver.yaml`) is on the fork's
-   `lyrical-no-gazebo` branch. For `v0.5.2`:
+   `lyrical-no-gazebo` branch. For `v0.5.3`:
    `3654c9afef9c51c3bd6723d65ccecca166bc38b0`.
 4. Build a release candidate and run the gates on it (below), then merge `dev`
    into `main` with a merge commit (never a squash, which would cut the link
    between the two branches) and tag
-   `vX.Y.Z` (for this release `v0.5.2`; `v0.5.1` is `main` at `90655009`,
+   `vX.Y.Z` (for this release `v0.5.3`; `v0.5.2` is `main` at `5edded78`,
+   `v0.5.1` is `main` at `90655009`,
    `v0.5.0` is `main` at `463a7d02`,
    `v0.4.2` is `main` at `c901004b`,
    `v0.4.1` is `main` at `15609ff5`,

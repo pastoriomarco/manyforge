@@ -3363,6 +3363,70 @@ TEST(CartesianCornerBlendTest, RejectsBlendRadiiThatDoNotMatchTheWaypoints) {
   }
 }
 
+TEST(RoboPlanCandidateComputerTest, JointIntoCartesianPathStartsAtTheJointTarget) {
+  auto fixture = make_fixture();
+  const SpeedProfileDTO speed{0.5, 0.5, 0.3};
+  const Eigen::VectorXd ready = ready_positions(fixture);
+  Eigen::VectorXd target = ready;
+  target[0] += 0.4;
+  for (const auto mode : {CartesianSpeedModeDTO::kConstantSpeed,
+                          CartesianSpeedModeDTO::kTimeOptimal}) {
+    SCOPED_TRACE(core::cartesian_speed_mode_name(mode));
+    RoboPlanCandidateComputerConfig config{0x1234U, 65'536U, 0.01};
+    config.cartesian_timing = mode;
+    RoboPlanCandidateComputer computer(fixture.scene, fixture.binding, config);
+    const auto active = plan_from(
+        computer, fixture,
+        ResolvedJointGoalDTO{fixture.binding.resources,
+                             fixture.binding.compiled_joint_names, values(target)},
+        ready, speed);
+    ASSERT_TRUE(active.ok()) << core::ErrorJson(active.error());
+    const Eigen::VectorXd corner = end_of(active.value());
+    const Eigen::Matrix4d start = fixture.scene->forwardKinematics(
+        fixture.scene->toFullJointPositions(fixture.group, corner),
+        fixture.tcp, fixture.base);
+    Eigen::Matrix4d authored = start;
+    authored(0, 3) += 0.001;  // Within the request's 5 mm start tolerance.
+    Eigen::Matrix4d middle = start;
+    middle(2, 3) -= 0.10;
+    Eigen::Matrix4d end = middle;
+    end(0, 3) += 0.05;
+    auto path = corner_path({pose(authored), pose(middle), pose(end)},
+                            {0.0, 0.01, 0.0});
+    const auto successor = plan_from(computer, fixture, path, corner, speed);
+    ASSERT_TRUE(successor.ok()) << core::ErrorJson(successor.error());
+    const auto &times = successor.value().cartesian_waypoint_times_s;
+    ASSERT_EQ(times.size(), path.waypoints.size());
+    EXPECT_EQ(times.front(), 0.0);
+    EXPECT_GT(times[1], times.front());
+    EXPECT_LT(times[1], times.back());
+    EXPECT_TRUE(successor.value().cartesian_fidelity_metrics.has_value());
+    ASSERT_FALSE(successor.value().waypoints.empty());
+    const auto &first = successor.value().waypoints.front().positions_rad;
+    ASSERT_EQ(first.size(), active.value().waypoints.back().positions_rad.size());
+    const Eigen::Map<const Eigen::VectorXd> q(first.data(), corner.size());
+    SCOPED_TRACE(::testing::Message()
+                 << "max joint offset (rad) " << (q - corner).cwiseAbs().maxCoeff()
+                 << ", TCP offset (m) "
+                 << (tcp_of(fixture, first) - start.block<3, 1>(0, 3)).norm());
+    EXPECT_EQ(first, active.value().waypoints.back().positions_rad);
+    const auto input = blend_request(fixture, path, active.value(),
+                                     successor.value(), 0.03, speed, speed);
+    std::optional<core::BlendSplitDTO> split;
+    const auto joined = computer.compute(input, {}, nullptr, &split);
+    EXPECT_TRUE(joined.ok()) << core::ErrorJson(joined.error());
+    EXPECT_TRUE(split.has_value());
+
+    authored(0, 3) = start(0, 3) + 0.006;
+    path.waypoints.front() = pose(authored);
+    const auto outside = plan_from(computer, fixture, path, corner, speed);
+    ASSERT_FALSE(outside.ok());
+    EXPECT_TRUE(core::HasReason(
+        outside.error(), core::ErrorReason::cartesian_start_waypoint_mismatch))
+        << core::ErrorJson(outside.error());
+  }
+}
+
 // -- Cartesian timing --------------------------------------------------------
 
 TEST(RoboPlanCandidateComputerTest,

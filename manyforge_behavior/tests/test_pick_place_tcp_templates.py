@@ -120,7 +120,9 @@ def test_template_puts_each_leg_rule_on_the_plan_and_on_its_move(kind):
     ]
     assert children["descend"]["parameters"]["collision_rules"] == [without_leg[0]]
     assert children["retreat"]["parameters"]["collision_rules"] == [without_leg[1]]
-    assert set(children["descend"]["value_sources"]) == {"path"}
+    for leg in ("descend", "retreat"):
+        assert children[leg]["parameters"]["motion_type"] == "linear"
+        assert set(children[leg]["value_sources"]) == {"goal"}
 
 
 def test_pick_template_needs_no_collision_rule():

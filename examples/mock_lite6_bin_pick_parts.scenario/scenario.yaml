@@ -7,13 +7,13 @@
   "description": "Mock UFACTORY Lite6 bin picking with the lite pneumatic gripper and a Mock perception component. Load and Execute the Program: it observes the markers in the bin, picks and places them one by one, and ends when the bin is empty.",
   "members": {
     "deployment.yaml": "sha256:b6eabf076b6ab261511f7bdf9b6b508f19ffb41f555435e154ce08ddd599d69b",
-    "program.yaml": "sha256:ce7e6c45a0b91ede09c2bce8b2bdce4e3e6f969706042278c3a04d7b9ad2357b"
+    "program.yaml": "sha256:d1b9bf60ebfd9b5a5251983bb1ea22cc42b923ae255af1c5fd23ba34a8095bb1"
   },
   "name": "mock_lite6_bin_pick_parts",
   "saved_status": {
-    "checked_content_digest": "sha256:fd30a9ba2af422fc7bd3c0bd28a3482280970c8e556470fa5c9220a4c22ce217",
+    "checked_content_digest": "sha256:20e4fed7937292a9dd1fc1ab98196e71d36accfd9b9c4cd2a6d3ae69ab25425c",
     "last_known_status": "unknown",
-    "manyforge_version": "0.5.2"
+    "manyforge_version": "0.5.3"
   },
   "scenario_id": "mock_lite6_bin_pick_parts",
   "source_snapshot": {

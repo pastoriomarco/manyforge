@@ -996,6 +996,7 @@ def test_ros_integration_workflow_shards_suites_and_compiles_once() -> None:
         checkout = workflow["jobs"][name]["steps"][0]
         assert checkout["with"]["ref"].endswith("|| needs.dev-changed.outputs.sha }}")
     publish = workflow["jobs"]["publish-ccache"]
+    assert publish["with"] == {"tag": "ccache-amd64", "parts": " ".join(map(str, parts))}
     assert "head_branch == 'dev'" in publish["if"] and "refs/heads/main" in publish["if"]
     assert [n for n, j in workflow["jobs"].items() if j.get("permissions", {}).get("packages") == "write"] == ["publish-ccache"]
     # A different compiler setting would miss every object.
@@ -1075,3 +1076,19 @@ def test_ros_e2e_shard_plugin_partitions_every_test_exactly_once(tmp_path: Path)
     assert len(seen) == len(expected)
     assert sorted(seen) == sorted(expected)
 
+
+@pytest.mark.parametrize("sanitizer", ["asan", "tsan"])
+def test_sanitizer_workflows_reuse_and_publish_their_compiler_cache(sanitizer: str) -> None:
+    workflow = yaml.safe_load(
+        (_REPO_ROOT / f".github/workflows/cpp-{sanitizer}.yml").read_text(encoding="utf-8"))
+    tag = f"ccache-{sanitizer}-amd64"
+    publish = workflow["jobs"]["publish-ccache"]
+    job = workflow["jobs"][publish["needs"]]
+    # Every suite hands over its part, and only dev and main write the shared cache.
+    assert publish["with"] == {"tag": tag, "parts": " ".join(job["strategy"]["matrix"]["suite"])}
+    assert publish["if"] == "github.ref == 'refs/heads/dev' || github.ref == 'refs/heads/main'"
+    assert [n for n, j in workflow["jobs"].items() if j.get("permissions", {}).get("packages") == "write"] == ["publish-ccache"]
+    runs = "\n".join(step.get("run", "") for step in job["steps"])
+    assert f"scripts/ci/pull-ccache.sh {tag} " in runs
+    assert "CMAKE_CXX_COMPILER_LAUNCHER=ccache" in runs and "unset CCACHE_DISABLE" in runs
+    assert f"$RUNNER_TEMP/{tag}-$SANITIZER_SUITE.tar" in runs

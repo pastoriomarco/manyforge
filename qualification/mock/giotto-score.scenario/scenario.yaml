@@ -13,7 +13,7 @@
   "saved_status": {
     "checked_content_digest": "sha256:7da0d998d20a4918994125bf5ff595092c71f896d1349e6fee3dda03adcf58d2",
     "last_known_status": "unknown",
-    "manyforge_version": "0.5.2"
+    "manyforge_version": "0.5.3"
   },
   "scenario_id": "giotto-score",
   "source_snapshot": {

@@ -13,7 +13,7 @@
   "saved_status": {
     "checked_content_digest": "sha256:4ad92fbbc7bca180e7cd3eee238ae75a015c899979104f92a8cafc8477fdab67",
     "last_known_status": "unknown",
-    "manyforge_version": "0.5.2"
+    "manyforge_version": "0.5.3"
   },
   "scenario_id": "mock_lite6_pneumatic_grasp_confirmation",
   "source_snapshot": {

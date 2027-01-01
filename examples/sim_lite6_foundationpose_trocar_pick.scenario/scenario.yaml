@@ -13,7 +13,7 @@
   "saved_status": {
     "checked_content_digest": "sha256:b1a363cb6a2a7b9fe7cbee1ea9f0a5db79627c605f93a0654de8cb810d5a3b49",
     "last_known_status": "unknown",
-    "manyforge_version": "0.5.2"
+    "manyforge_version": "0.5.3"
   },
   "scenario_id": "sim_lite6_foundationpose_trocar_pick",
   "source_snapshot": {

@@ -265,14 +265,14 @@ def build_pick_place_subtree(
             "children": [],
         },
         {
-            "node_id": "motion.follow_cartesian_path",
+            "node_id": "motion.move_to_pose",
             "instance_id": f"{generated_prefix}.descend",
-            "parameters": descend_parameters,
+            "parameters": {**descend_parameters, "motion_type": "linear"},
             "value_sources": {
-                "path": {
+                "goal": {
                     "kind": "blackboard_field",
                     "reference": result_key,
-                    "field": "descend_path",
+                    "field": "pick_pose",
                 }
             },
             "children": [],
@@ -312,14 +312,14 @@ def build_pick_place_subtree(
             "children": [],
         },
         {
-            "node_id": "motion.follow_cartesian_path",
+            "node_id": "motion.move_to_pose",
             "instance_id": f"{generated_prefix}.retreat",
-            "parameters": retreat_parameters,
+            "parameters": {**retreat_parameters, "motion_type": "linear"},
             "value_sources": {
-                "path": {
+                "goal": {
                     "kind": "blackboard_field",
                     "reference": result_key,
-                    "field": "retreat_path",
+                    "field": "retreat_pose",
                 }
             },
             "children": [],
