@@ -55,9 +55,12 @@ ENV HOME=/runner/home
 ENV MANYFORGE_BUILD_DIR=/runner/build
 # The seed is read-only. Keep the updated cache in the build stage's filesystem
 # so the ccache-export target can persist it across builders.
+# Two compiles at a time: some files need about 6 GB, and GitHub's runners have
+# 16 GB. With four, a build without a warm cache lost its runner.
 RUN --mount=type=bind,from=ccache-seed,target=/ccache-seed \
     set -eu; \
     export CCACHE_DIR=/runner/ccache CCACHE_MAXSIZE=2G CCACHE_COMPILERCHECK=content \
+           MANYFORGE_DEV_BUILD_JOBS=2 \
            CMAKE_C_COMPILER_LAUNCHER=ccache CMAKE_CXX_COMPILER_LAUNCHER=ccache; \
     if [ -d /ccache-seed/ccache ]; then cp -a /ccache-seed/ccache/. "$CCACHE_DIR/"; fi; \
     ccache --zero-stats; \
